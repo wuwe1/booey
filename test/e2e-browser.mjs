@@ -1,6 +1,7 @@
 // Hermetic real-browser test: own daemon on a free port + own headless Chromium
 // (temp profile) with a port-baked copy of the extension. Never touches 9224.
-// Needs Playwright's Chromium; skips (exit 0) when none is found.
+// Needs Playwright's Chromium; fails (exit 1) when none is found: a test that
+// didn't run must never read as a pass.
 //
 //   node test/e2e-browser.mjs        (npm run test:e2e)
 //   BOOEY_CHROME=<binary> BOOEY_PLAYWRIGHT=<playwright-core entry> to override
@@ -51,8 +52,12 @@ function findChrome() {
 const pw = await loadPlaywright();
 const chrome = findChrome();
 if (!pw || !chrome) {
-  console.log(`SKIP e2e-browser: ${!pw ? "playwright-core" : "Chromium"} not found`);
-  process.exit(0);
+  console.error(
+    `FAIL e2e-browser: ${!pw ? "playwright-core" : "Chromium"} not found. ` +
+      "Set BOOEY_PLAYWRIGHT=<playwright-core entry> / BOOEY_CHROME=<binary>, " +
+      "or install them (npx playwright install chromium).",
+  );
+  process.exit(1);
 }
 const { chromium } = pw.chromium ? pw : pw.default;
 

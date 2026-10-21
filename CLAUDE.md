@@ -37,7 +37,7 @@ node daemon/test-mock-ext.ts <port> <id> <label> # a fake browser (protocol test
 node cli/booey.ts <command> [--browser <id|label>] [--port N]   # the CLI; `cli/booey help`
 node cli/booey.ts ext path                   # where to point "Load unpacked"
 node cli/booey.ts ext prepare --port N       # copy of extension/ with booey.json {port}; prints the dir
-npm run test:e2e                             # real headless Chromium + own daemon on a free port (skips w/o Playwright)
+npm run test:e2e                             # real headless Chromium + own daemon on a free port (fails w/o Playwright)
 node cli/booey.ts doctor                     # daemon/extension/protocol-version check
 ```
 
