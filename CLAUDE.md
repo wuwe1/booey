@@ -36,6 +36,8 @@ node daemon/server.ts [port]                     # run the daemon (default 9224)
 node daemon/test-mock-ext.ts <port> <id> <label> # a fake browser (protocol test double)
 node cli/booey.ts <command> [--browser <id|label>] [--port N]   # the CLI; `cli/booey help`
 node cli/booey.ts ext path                   # where to point "Load unpacked"
+node cli/booey.ts ext prepare --port N       # copy of extension/ with booey.json {port}; prints the dir
+npm run test:e2e                             # real headless Chromium + own daemon on a free port (skips w/o Playwright)
 node cli/booey.ts doctor                     # daemon/extension/protocol-version check
 ```
 
@@ -62,6 +64,7 @@ daemon/
   server.ts        standalone entry; port/signals/exit over createDaemon
   test-mock-ext.ts protocol test double; pass id/label to simulate a browser
 extension/          MV3: background.js (identity + WS client + debugger bridge),
+                    port.js (resolvePort; booey.json port beats DEFAULT_PORT 9224),
                     offscreen-heartbeat.{html,js}, popup.{html,js}, manifest.json
 cli/booey.ts        Node CLI over the HTTP API
 scripts/check-versions.mjs  the one number that lives in five files

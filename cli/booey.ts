@@ -5,7 +5,8 @@ import { Buffer } from "node:buffer";
 // Multi-browser: pick a target with --browser <id|label>. When exactly one
 // browser is connected the flag is optional (the daemon auto-selects).
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -276,7 +277,20 @@ const cmds: Record<string, () => Promise<void>> = {
         fail(`ext zip: needs the \`zip\` command (${error?.message || `exit ${status}`})`);
       return out({ ok: true, zip: dest });
     }
-    fail(`ext: expected path|zip, got ${sub}`);
+    // A copy of the extension with the daemon port baked in (booey.json), for a
+    // browser that must talk to a daemon on a non-default port. Prints the dir.
+    if (sub === "prepare") {
+      const port = Number(flags.port || process.env.BOOEY_PORT);
+      if (!Number.isInteger(port) || port < 1 || port > 65535)
+        fail("ext prepare: needs --port <1-65535>");
+      const dest = flags.out
+        ? resolve(String(flags.out))
+        : mkdtempSync(resolve(tmpdir(), "booey-ext-"));
+      cpSync(EXTENSION_DIR, dest, { recursive: true });
+      writeFileSync(resolve(dest, "booey.json"), `${JSON.stringify({ port })}\n`);
+      return out(dest);
+    }
+    fail(`ext: expected path|zip|prepare, got ${sub}`);
   },
 
   // Version drift is this system's characteristic failure: the daemon updates
@@ -686,6 +700,7 @@ ESCAPE
 SETUP
   booey ext path                       # where to point chrome://extensions "Load unpacked"
   booey ext zip [<out.zip>]            # package extension/ for distribution
+  booey ext prepare --port N [--out <dir>]  # copy of extension/ that dials daemon port N; prints the dir
   booey doctor                         # daemon / extension / protocol-version check
 
 GLOBAL

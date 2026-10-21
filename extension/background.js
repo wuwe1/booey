@@ -16,6 +16,7 @@
 
 const PROTOCOL_VERSION = 6;
 const DEFAULT_PORT = 9224; // must match daemon/config.mjs; 9223 is the legacy v1 relay
+importScripts("port.js"); // resolvePort(config, fallback)
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 15_000;
 const TABS_CHANGED_DEBOUNCE_MS = 150;
@@ -165,12 +166,30 @@ let wsReconnectAttempt = 0;
 let wsReconnectTimer = null;
 let stoppedReconnecting = false;       // version mismatch → permanent stop
 
+// Optional `booey.json` next to this file overrides DEFAULT_PORT (see port.js).
+// Absent in a normal install: the fetch fails and we keep DEFAULT_PORT. It is
+// read once per SW start; the SW restarts often, so an edit lands soon enough.
+let configuredPort = DEFAULT_PORT;
+let portLoaded = false;
+const portReady = fetch(chrome.runtime.getURL("booey.json"))
+  .then((r) => (r.ok ? r.json() : null))
+  .catch(() => null)
+  .then((config) => {
+    configuredPort = resolvePort(config, DEFAULT_PORT);
+    portLoaded = true;
+  });
+
 function daemonPort() {
-  return DEFAULT_PORT;
+  return configuredPort;
 }
 
 function connectDaemon() {
   if (stoppedReconnecting) return;
+  if (!portLoaded) {
+    // Never dial before we know the port: a wrong first dial would hit 9224.
+    portReady.then(connectDaemon);
+    return;
+  }
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   const port = daemonPort();
   const url = `ws://127.0.0.1:${port}/ext`;

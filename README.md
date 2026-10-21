@@ -91,6 +91,19 @@ npx booey ext path      # → …/node_modules/@wuwe1/booey/extension
 `chrome://extensions` → enable Developer mode → "Load unpacked" → that path. Open
 the popup and set a **label**. Repeat per browser or profile.
 
+By default the extension dials the daemon on port 9224. To point a browser at a
+daemon on another port (a throwaway headless Chromium, say), load a prepared copy
+instead:
+
+```sh
+npx booey ext prepare --port 9299 [--out <dir>]   # → a dir to pass to --load-extension
+```
+
+It copies `extension/` and adds `booey.json` (`{"port": 9299}`). Port precedence:
+`booey.json` in the extension directory, then the built-in 9224. The popup has no
+port setting. Without the file nothing changes. `npm run test:e2e` runs this
+end to end (own daemon, own headless Chromium) and never touches 9224.
+
 The manifest pins a `key`, so the extension ID is fixed
 (`dnjdeckelhabngmngmmmhgjnkfhadabl`) whatever directory you load it from. This
 matters because the browser's persistent id and its label live in
