@@ -399,6 +399,35 @@ try {
   );
   await relay.send(1001, "Test.page", { name: "base" });
 
+  // Twins share an elementHash, so an exact heal must not just take the first.
+  await relay.send(1001, "Test.page", { name: "twins" });
+  await relay.send(1001, "Test.clicks");
+  const twins = (await relay.snapshot(1001)).selectorMap;
+  chk("twins share an elementHash", twins[1].elementHash, twins[2].elementHash);
+  const twinFp = {
+    tag: twins[1].tag,
+    role: twins[1].role,
+    name: twins[1].name,
+    attrs: twins[1].attrs,
+    tagPath: twins[1].xp.replace(/\[\d+\]/g, ""),
+    parentBranchHash: twins[1].parentBranchHash,
+  };
+  const twinAct = await relay.act(1001, [
+    {
+      method: "click",
+      xpath: "/html[1]/body[1]/STALE[1]",
+      elementHash: twins[1].elementHash,
+      fingerprint: twinFp,
+    },
+  ]);
+  chk("a heal with twins defers to inference", twinAct[0].needsInference, true);
+  chk(
+    "...and clicks neither twin",
+    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
+    "[]",
+  );
+  await relay.send(1001, "Test.page", { name: "base" });
+
   // An index means something only against the snapshot it came from.
   await relay.snapshot(1001);
   await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });

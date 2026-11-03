@@ -529,6 +529,10 @@ mismatch counts as "not found", so the heal runs. Without a `fingerprint`, level
 checks nothing beyond the XPath. Identical twins (same attributes, same text)
 cannot be told apart here.
 
+Level 2 accepts only a unique `elementHash` match. Identical twins share a hash,
+so with more than one match the daemon goes on to level 2.5, whose margin guard
+sends a tie to level 3.
+
 Level 2.5 scores every visible or interactive node against the fingerprint
 (Sørensen–Dice on name, attrs, and tag path, weighted toward the AX name and the
 stable attrs). It uses the top match only when the match clears `0.72` **and**

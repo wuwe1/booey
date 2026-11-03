@@ -95,7 +95,10 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
       const r = await tab.captureSnapshot();
       if (r.ok) {
         const nodes = (r.result?.nodes ?? []) as NodeRecord[];
-        let node: NodeRecord | undefined = nodes.find((n) => n.elementHash === action.elementHash);
+        // Twins share a hash; only a unique match is an identity. Otherwise the
+        // fuzzy level's margin guard (or inference) decides.
+        const exact = nodes.filter((n) => n.elementHash === action.elementHash);
+        let node: NodeRecord | undefined = exact.length === 1 ? exact[0] : undefined;
         let method: "exact" | "fuzzy" = "exact";
         let score: number | undefined;
         if (!node && action.fingerprint) {

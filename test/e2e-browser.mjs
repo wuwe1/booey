@@ -130,7 +130,8 @@ try {
   // its sibling-index XPath onto the neighbour.
   const relay = new RelayClient({ base: `http://127.0.0.1:${port}` });
   const html = `<title>booey-l3</title>
-    <ul id=list>${["A", "B", "C"].map((x) => `<li><button class=add onclick="this.dataset.clicked=1">Add ${x}</button></li>`).join("")}</ul>`;
+    <ul id=list>${["A", "B", "C"].map((x) => `<li><button class=add onclick="this.dataset.clicked=1">Add ${x}</button></li>`).join("")}</ul>
+    <div>${'<button class=buy onclick="this.dataset.clicked=1">Buy</button>'.repeat(2)}</div>`;
   await page.goto(`data:text/html,${encodeURIComponent(html)}`);
   const l3 = await until(async () =>
     (await relay.tabs()).find((t) => String(t.title).includes("booey-l3")),
@@ -158,6 +159,33 @@ try {
   );
   ok("...by healing, not by trusting level 1", moved[0].healed === true, JSON.stringify(moved[0]));
   const cachedB = (await relay.snapshotRead(l3.tabId)).snapshot.selectorMap[idxB];
+  const buy = Object.values(snap.selectorMap).filter((n) => n.name === "Buy");
+  ok(
+    "identical twins share an elementHash in a real page",
+    buy.length === 2 && buy[0].elementHash === buy[1].elementHash,
+  );
+  const twinAct = await relay.act(l3.tabId, [
+    {
+      method: "click",
+      xpath: "/html[1]/body[1]/div[1]/button[9]",
+      elementHash: buy[0].elementHash,
+      fingerprint: {
+        tag: buy[0].tag,
+        role: buy[0].role,
+        name: buy[0].name,
+        attrs: buy[0].attrs,
+        tagPath: buy[0].xp.replace(/\[\d+\]/g, ""),
+        parentBranchHash: buy[0].parentBranchHash,
+      },
+    },
+  ]);
+  console.log("  act needing a heal among twins:", JSON.stringify(twinAct[0]));
+  ok("a heal among twins defers to inference", twinAct[0].needsInference === true);
+  ok(
+    "...and clicks neither twin",
+    !(await clicked()).includes("Buy"),
+    JSON.stringify(await clicked()),
+  );
   ok(
     "...and the cached snapshot still maps that index to Add B",
     cachedB?.name === "Add B",
