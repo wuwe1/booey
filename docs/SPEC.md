@@ -382,7 +382,8 @@ held. `filter` is a regex matched against `method`.
 
 The event cache is per `(browserId, tabId)`, a ring buffer (cap 1000; override
 with `BOOEY_EVENT_CACHE_CAP`). It is cleared on `attach`, `detach`, an ext
-`detached` push, and `events/clear`.
+`detached` push, and `events/clear`. `events/clear` clears only the event cache.
+The revision, the session pool, and the cached snapshot stay.
 
 ## Page model (snapshot)
 

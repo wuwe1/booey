@@ -242,7 +242,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       }
       if (path === "/events/clear") {
         const conn = registry.resolve(body.browser);
-        conn.clearTabCache(num(body.tabId));
+        conn.clearEvents(num(body.tabId));
         return sendJson(res, 200, { ok: true });
       }
       if (path === "/snapshot") {

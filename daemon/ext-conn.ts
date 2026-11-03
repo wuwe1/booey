@@ -704,8 +704,13 @@ export class ExtConn {
     return rb.readSince(since, filterRe ? (e) => filterRe.test(e.method) : undefined);
   }
 
-  clearTabCache(tabId: number): void {
+  /** `POST /events/clear`: the event cache only. The page model is not an event. */
+  clearEvents(tabId: number): void {
     this.events.delete(tabId);
+  }
+
+  clearTabCache(tabId: number): void {
+    this.clearEvents(tabId);
     // The revision counts changes to a page we were watching. Detaching or
     // re-attaching ends that observation, so the count starts over rather than
     // letting a stale baseline look valid across the gap.

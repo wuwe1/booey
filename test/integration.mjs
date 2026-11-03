@@ -326,6 +326,28 @@ try {
     snapCached.snapshot.nodes.length,
     snap.body.result.nodes.length,
   );
+  await sendA(1001, "Test.dirty", {});
+  await wait(100);
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
+  const revBeforeClear = (await jget("/page?browser=shopee-A&tabId=1001")).body.revision;
+  chk("revision moved before the clear", revBeforeClear > 0, true);
+  await jpost("/events/clear", { browser: "shopee-A", tabId: 1001 });
+  chk(
+    "events/clear empties the event cache",
+    (await jget("/events?browser=shopee-A&tabId=1001")).body.events.length,
+    0,
+  );
+  chk(
+    "events/clear keeps the page revision",
+    (await jget("/page?browser=shopee-A&tabId=1001")).body.revision,
+    revBeforeClear,
+  );
+  const actAfterClear = await jpost("/act", {
+    browser: "shopee-A",
+    tabId: 1001,
+    actions: [{ index: 1, method: "click" }],
+  });
+  chk("events/clear keeps the cached snapshot: act by index still runs", actAfterClear.status, 200);
 
   // ---- v7: tab operations ----
   const tabIdsA = async () => (await jget("/tabs?browser=shopee-A")).body.tabs.map((t) => t.tabId);
