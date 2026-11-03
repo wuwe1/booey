@@ -511,11 +511,23 @@ is valid; that action just skips the fuzzy level.
 Four-level fallback (design doc §6.2). Levels 2 and 2.5 cost no LLM round-trip:
 
 ```
-1.   xpath locates the element            → execute                      zero cost
+1.   xpath locates the element, identity checks out → execute           zero cost
 2.   xpath stale → re-snapshot, find by elementHash → new xpath          ★ zero LLM
 2.5  elementHash gone → fuzzy-match fingerprint (similarity) → new xpath  ★ zero LLM
 3.   fuzzy below threshold                → needsInference    one LLM (caller re-infers)
 ```
+
+Level 1 checks identity in the page, because a sibling-index XPath names a
+neighbour once a same-tag sibling is inserted before the target. It compares the
+identity attributes the action recorded in `fingerprint.attrs` (`id`, `name`,
+`type`, `role`, `data-testid`, `data-test`, `data-cy`, `data-selenium`,
+`aria-label`, `placeholder`, `alt`, `for`), and, for a role whose name comes from
+its content (`button`, `link`, `tab`, `option`, and so on), the element's text
+against the recorded name (case- and whitespace-insensitive, either contains the
+other). State attributes such as `class` or `aria-pressed` are not compared. A
+mismatch counts as "not found", so the heal runs. Without a `fingerprint`, level 1
+checks nothing beyond the XPath. Identical twins (same attributes, same text)
+cannot be told apart here.
 
 Level 2.5 scores every visible or interactive node against the fingerprint
 (Sørensen–Dice on name, attrs, and tag path, weighted toward the AX name and the
@@ -539,9 +551,17 @@ Batch guard (design doc §6.4): after every action the daemon re-checks the page
 `revision`. If it moved (navigation, dialog, async refresh), the daemon runs none
 of the remaining actions. Each of them gets
 `{ok: false, skipped: true, interrupted: true, error}`. The action that moved the
-page keeps its own result. `POST /act` needs a cached snapshot when any action uses `index` (409 otherwise). The LLM
-side (`observe`/`extract`) is the caller's: the daemon supplies the snapshot and
-resolves indices; it does not call an LLM.
+page keeps its own result.
+
+An `index` means something only against the snapshot it came from. When any
+action uses `index`, `POST /act` needs the tab's cached snapshot (409
+`NO_SNAPSHOT` otherwise), and that snapshot must be at the page's current
+`revision` (409 `STALE_SNAPSHOT` otherwise: take a new snapshot and re-infer). The
+daemon runs none of the batch in either case. A full action (`xpath` +
+`elementHash`) needs no snapshot.
+
+The LLM side (`observe`/`extract`) is the caller's: the daemon supplies the
+snapshot and resolves indices; it does not call an LLM.
 
 ## Idempotency
 
@@ -589,7 +609,9 @@ Every error response carries three fields:
 | `TIMEOUT` | 504 | no answer within the command budget | ✓ |
 | `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex, unknown action method | |
 | `NOT_FOUND` | 404 | unknown path | |
-| `CONFLICT` | 409 | no cached snapshot for an index action; stale selectorMap | |
+| `NO_SNAPSHOT` | 409 | `/act` by `index` with no cached snapshot of the tab | |
+| `STALE_SNAPSHOT` | 409 | `/act` by `index` on a snapshot older than the page's revision | |
+| `CONFLICT` | 409 | `/act` `index` not in the cached `selectorMap` | |
 | `INTERNAL` | 500 | | |
 | `DEBUGGER_ERROR` | **200** | chrome.debugger refused the command | |
 

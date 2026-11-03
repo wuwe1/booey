@@ -292,6 +292,7 @@ try {
 
   // ---- v6: actions (L3) ----
   await relay.subscribe(1001, ["nav", "dom"]);
+  await wait(300); // the mock's burst for the new subscription bumps the revision
   const snapForAct = await relay.snapshot(1001);
   const results = await relay.act(1001, [{ index: 1, method: "click" }]);
   chk("act click succeeds", results[0].ok, true);
@@ -375,6 +376,43 @@ try {
     true,
   );
   await relay.send(1001, "Test.page", { name: "base" });
+
+  // Level 1 must not trust a sibling XPath that now names a different element.
+  await relay.snapshot(1001);
+  await relay.send(1001, "Test.page", { name: "shifted" });
+  await relay.send(1001, "Test.clicks");
+  const moved = await relay.act(1001, [{ index: 1, method: "click" }]);
+  chk(
+    "an XPath that now names another element is healed, not trusted",
+    moved[0].ok === true && moved[0].healed === true,
+    true,
+  );
+  chk(
+    "...and the click lands on the element the index meant",
+    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
+    '["add-cart"]',
+  );
+  await relay.send(1001, "Test.page", { name: "base" });
+
+  // An index means something only against the snapshot it came from.
+  await relay.snapshot(1001);
+  await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });
+  await wait(100);
+  for (const [name, tabId, want] of [
+    ["act by index on a stale snapshot", 1001, "409 STALE_SNAPSHOT"],
+    ["act by index with no snapshot", 1002, "409 NO_SNAPSHOT"],
+  ]) {
+    if (tabId === 1002) {
+      await relay.detach(1002);
+      await relay.attach(1002);
+    }
+    try {
+      await relay.act(tabId, [{ index: 1, method: "click" }]);
+      chk(`${name} throws`, false, true);
+    } catch (e) {
+      chk(`${name} is ${want}`, `${e.status} ${e.code}`, want);
+    }
+  }
 
   try {
     await relay.act(1001, [

@@ -25,6 +25,7 @@
 // the /events cursor without reattaching. tabs.* edit FAKE_TABS for real, and
 // tabs.close of an attached tab pushes `detached` after it answers.
 import WebSocket from "ws";
+import { sameElement } from "./act.ts";
 
 const PROTOCOL_VERSION = 7;
 const PORT = Number(process.argv[2] || 9229);
@@ -221,12 +222,23 @@ function resultFor(m: any): any {
         };
       }
       // Action 执行器发来的表达式：locate 返回坐标，其它（fill/scroll/select）返回 true。
-      // xpath 含 "STALE" 时返回 null，模拟「页面改版、xpath 失效」，触发三级回退。
+      // xpath 含 "STALE" 时返回 null，模拟「页面改版、xpath 失效」，触发回退。xpath 命中
+      // 当前页面（PAGES）里的按钮时，返回它的中心，身份对不上时返回 null。
       if (expr.includes("getBoundingClientRect")) {
         if (expr.includes("STALE")) return { result: { type: "object", value: null } };
-        const i = page.findIndex((_, k) => xpathOf(k) === xpathIn(expr));
-        const el = page[i];
-        return { result: { type: "object", value: el ? center(el) : { x: 10, y: 10 } } };
+        const el = page.find((_, k) => xpathOf(k) === xpathIn(expr));
+        if (!el) return { result: { type: "object", value: { x: 10, y: 10 } } };
+        // The identity check is the daemon's own predicate, run on what the page
+        // holds: the attributes it asks for, and the button text.
+        const want = JSON.parse(/const want = (.*);$/m.exec(expr)?.[1] ?? "null");
+        if (want) {
+          const attrs = Object.fromEntries(
+            Object.keys(want.attrs).map((k) => [k, el.attrs[k] ?? null]),
+          );
+          const got = { attrs, text: el.name, labelled: "aria-label" in el.attrs };
+          if (!sameElement(want, got)) return { result: { type: "object", value: null } };
+        }
+        return { result: { type: "object", value: center(el) } };
       }
       if (expr.includes("document.evaluate")) {
         return { result: { type: "boolean", value: true } };

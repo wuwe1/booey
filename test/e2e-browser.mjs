@@ -10,6 +10,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { RelayClient } from "../clients/ts/index.ts";
 import { createDaemon } from "../daemon/create.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -124,6 +125,38 @@ try {
   });
   ok("navigated tab appears in /tabs", !!tabs, "tab not listed");
   console.log("  tabs:", JSON.stringify(tabs));
+
+  // L3 against a real page: a same-tag sibling inserted above the target shifts
+  // its sibling-index XPath onto the neighbour.
+  const relay = new RelayClient({ base: `http://127.0.0.1:${port}` });
+  const html = `<title>booey-l3</title>
+    <ul id=list>${["A", "B", "C"].map((x) => `<li><button class=add onclick="this.dataset.clicked=1">Add ${x}</button></li>`).join("")}</ul>`;
+  await page.goto(`data:text/html,${encodeURIComponent(html)}`);
+  const l3 = await until(async () =>
+    (await relay.tabs()).find((t) => String(t.title).includes("booey-l3")),
+  );
+  await relay.attach(l3.tabId);
+  const clicked = () =>
+    relay.evalFn(l3.tabId, () =>
+      [...document.querySelectorAll("button[data-clicked]")].map((b) => b.textContent),
+    );
+  const snap = await relay.snapshot(l3.tabId);
+  const idxB = Number(
+    Object.keys(snap.selectorMap).find((k) => snap.selectorMap[k].name === "Add B"),
+  );
+  ok("snapshot indexes the target button", idxB > 0, snap.indexedText);
+  await relay.eval(
+    l3.tabId,
+    `document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button class=add onclick="this.dataset.clicked=1">Add X</button></li>')`,
+  );
+  const moved = await relay.act(l3.tabId, [{ index: idxB, method: "click" }]);
+  console.log("  act on the shifted index:", JSON.stringify(moved[0]));
+  ok(
+    "act by an index whose XPath now names the neighbour clicks the meant button",
+    JSON.stringify(await clicked()) === '["Add B"]',
+    JSON.stringify(await clicked()),
+  );
+  ok("...by healing, not by trusting level 1", moved[0].healed === true, JSON.stringify(moved[0]));
 } finally {
   await ctx?.close().catch(() => {});
   await daemon.close();

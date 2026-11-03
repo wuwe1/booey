@@ -12,7 +12,13 @@ import {
 } from "./actions.ts";
 import type { ExtResult } from "./ext-conn.ts";
 import { httpError } from "./http-error.ts";
-import { fingerprintOf, fuzzyRelocate, type NodeRecord, type Snapshot } from "./page-model.ts";
+import {
+  type ElementFingerprint,
+  fingerprintOf,
+  fuzzyRelocate,
+  type NodeRecord,
+  type Snapshot,
+} from "./page-model.ts";
 
 /** L3 要从一个 tab 拿的全部能力。 */
 export interface ActTab {
@@ -41,8 +47,14 @@ export function resolveActions(tab: ActTab, drafts: ActionDraft[]): Action[] {
   const cached = tab.cachedSnapshot();
   if (needsMap && !cached)
     throw httpError(409, `no snapshot cached for tab ${tab.tabId}; POST /snapshot first`, {
-      code: "CONFLICT",
+      code: "NO_SNAPSHOT",
     });
+  if (needsMap && cached && cached.revision !== tab.revision())
+    throw httpError(
+      409,
+      `snapshot of tab ${tab.tabId} is from revision ${cached.revision}, page is at ${tab.revision()}; re-snapshot`,
+      { code: "STALE_SNAPSHOT" },
+    );
   const actions = resolveDrafts(drafts, cached?.selectorMap ?? {});
   if (!actions)
     throw httpError(409, "selectorMap stale; re-snapshot and re-infer", { code: "CONFLICT" });
@@ -76,7 +88,7 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
       continue;
     }
     const originalXpath = action.xpath;
-    let loc = await locate(tab, originalXpath);
+    let loc = await locate(tab, originalXpath, action.fingerprint);
     let heal: { method: "exact" | "fuzzy"; node: NodeRecord; score?: number } | null = null;
     if (!loc) {
       // 定位失败：重新取树，先按 elementHash 精确找回，再按指纹模糊找回。
@@ -96,7 +108,7 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
         }
         if (node && node.xp !== originalXpath) {
           action.xpath = node.xp;
-          loc = await locate(tab, node.xp);
+          loc = await locate(tab, node.xp, fingerprintOf(node));
           if (loc) heal = { method, node, score };
         }
       }
@@ -135,14 +147,100 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
   return { ok: true, result: { results } };
 }
 
+// ---- 第一级的身份核对 ----
+//
+// 兄弟序号 XPath 在页面插入一个同类兄弟后会指向邻居。第一级只在页面里核对能廉价
+// 读到、又不随交互变化的身份：动作记下的身份属性，以及名字来自内容的元素的文本。
+// 对不上就当作没找到，让回退去找。完全相同的孪生元素这里分不出来。
+
+/** 名字来自内容的 role：页面文本就是 accessible name，可以拿来核对。 */
+const NAME_FROM_CONTENT = new Set([
+  "button",
+  "link",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "tab",
+  "option",
+  "treeitem",
+  "switch",
+  "heading",
+  "cell",
+  "gridcell",
+  "columnheader",
+  "rowheader",
+]);
+
+/** 身份属性。class、aria-pressed 之类随交互变化，核对它们会把同一个元素认错。 */
+const IDENTITY_ATTRS = [
+  "id",
+  "name",
+  "type",
+  "role",
+  "data-testid",
+  "data-test",
+  "data-cy",
+  "data-selenium",
+  "aria-label",
+  "placeholder",
+  "alt",
+  "for",
+];
+
+/** 第一级要在页面里核对的身份。 */
+export interface ElementIdentity {
+  attrs: Record<string, string>;
+  /** 期望的文本（小写、空白折叠）；空串表示不核对文本。 */
+  text: string;
+}
+
+export function identityOf(fp: ElementFingerprint): ElementIdentity {
+  const attrs: Record<string, string> = {};
+  for (const k of IDENTITY_ATTRS) if (fp.attrs[k] != null) attrs[k] = fp.attrs[k];
+  const text = NAME_FROM_CONTENT.has(fp.role) ? fp.name.replace(/\s+/g, " ").trim() : "";
+  return { attrs, text: text.toLowerCase() };
+}
+
+/**
+ * 页面里读到的元素是不是动作记下的那个。它被序列化进 Runtime.evaluate 在页面里
+ * 跑（mock 也直接调用它），所以必须自包含，不能引用模块里的任何东西。
+ */
+export function sameElement(
+  want: ElementIdentity,
+  got: { attrs: Record<string, string | null>; text: string; labelled: boolean },
+): boolean {
+  for (const k of Object.keys(want.attrs)) if (got.attrs[k] !== want.attrs[k]) return false;
+  if (!want.text || got.labelled) return true;
+  const text = got.text.replace(/\s+/g, " ").trim().toLowerCase();
+  return text === "" || text.includes(want.text) || want.text.includes(text);
+}
+
+const SAME_ELEMENT_SRC = sameElement.toString().replace(/\s+/g, " ");
+
 // ---- 动作的 CDP 执行 ----
 
-/** xpath → 元素中心坐标（先 scrollIntoView）。找不到返回 null。 */
-async function locate(tab: ActTab, xpath: string): Promise<{ x: number; y: number } | null> {
+/**
+ * xpath → 元素中心坐标（先 scrollIntoView）。找不到、或身份对不上指纹，都返回
+ * null。
+ */
+async function locate(
+  tab: ActTab,
+  xpath: string,
+  fp?: ElementFingerprint,
+): Promise<{ x: number; y: number } | null> {
+  const want = fp ? identityOf(fp) : null;
   const r = await tab.sendCdp("Runtime.evaluate", {
     expression: `(() => {
         const el = document.evaluate(${JSON.stringify(xpath)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
         if (!el) return null;
+        const want = ${JSON.stringify(want)};
+        if (want) {
+          const attrs = {};
+          for (const k of Object.keys(want.attrs)) attrs[k] = el.getAttribute(k);
+          const text = el.innerText ?? el.textContent ?? "";
+          const labelled = el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
+          if (!(${SAME_ELEMENT_SRC})(want, { attrs, text, labelled })) return null;
+        }
         if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(); else if (el.scrollIntoView) el.scrollIntoView();
         const rect = el.getBoundingClientRect();
         return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };

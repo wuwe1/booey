@@ -45,6 +45,8 @@ export type RelayErrorCode =
   | "BAD_REQUEST"
   | "NOT_FOUND"
   | "CONFLICT"
+  | "NO_SNAPSHOT" // act by index before any snapshot of the tab
+  | "STALE_SNAPSHOT" // act by index on a snapshot the page has since moved past
   | "UNAVAILABLE"
   | "INTERNAL"
   | "DEBUGGER_ERROR" // chrome.debugger refused the command
