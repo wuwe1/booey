@@ -115,10 +115,9 @@ function elementAt(x: number, y: number): MockEl | undefined {
   );
 }
 
-/** The quoted XPath a locate expression hands to document.evaluate. */
-function xpathIn(expr: string): string | null {
-  const m = /document\.evaluate\(("(?:[^"\\]|\\.)*")/.exec(expr);
-  return m ? JSON.parse(m[1]!) : null;
+/** A locate expression ends in a call with JSON arguments: `…})(xpath,want)`. */
+function locateArgs(expr: string): [string, any] {
+  return JSON.parse(`[${expr.slice(expr.lastIndexOf("})(") + 3, -1)}]`);
 }
 let nextFakeTabId = 2001;
 const FRESH_ONLY_TAB = { tabId: 1999, url: "mock://fresh-only", title: "only via tabs.list" };
@@ -231,11 +230,11 @@ function resultFor(m: any): any {
       // 当前页面（PAGES）里的按钮时，返回它的中心，身份对不上时返回 null。
       if (expr.includes("getBoundingClientRect")) {
         if (expr.includes("STALE")) return { result: { type: "object", value: null } };
-        const el = page.find((_, k) => xpathOf(k) === xpathIn(expr));
+        const [xpath, want] = locateArgs(expr);
+        const el = page.find((_, k) => xpathOf(k) === xpath);
         if (!el) return { result: { type: "object", value: { x: 10, y: 10 } } };
         // The identity check is the daemon's own predicate, run on what the page
         // holds: the attributes it asks for, and the button text.
-        const want = JSON.parse(/const want = (.*);$/m.exec(expr)?.[1] ?? "null");
         if (want) {
           const attrs = Object.fromEntries(
             Object.keys(want.attrs).map((k) => [k, el.attrs[k] ?? null]),

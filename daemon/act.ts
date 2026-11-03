@@ -218,14 +218,27 @@ export function sameElement(
   return text === "" || text.includes(want.text) || want.text.includes(text);
 }
 
-const SAME_ELEMENT_SRC = sameElement.toString().replace(/\s+/g, " ");
+/**
+ * 在页面里跑：xpath → 元素中心坐标（先 scrollIntoView）。找不到、或身份对不上
+ * `want`，都返回 null。源码在加载时压一次空白，每次 locate 只付参数的字节。
+ */
+const LOCATE_IN_PAGE = `(xpath, want) => {
+  const el = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+  if (!el) return null;
+  if (want) {
+    const attrs = {};
+    for (const k of Object.keys(want.attrs)) attrs[k] = el.getAttribute(k);
+    const text = el.innerText ?? el.textContent ?? "";
+    const labelled = el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
+    if (!(${sameElement.toString()})(want, { attrs, text, labelled })) return null;
+  }
+  if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(); else if (el.scrollIntoView) el.scrollIntoView();
+  const rect = el.getBoundingClientRect();
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+}`.replace(/\s+/g, " ");
 
 // ---- 动作的 CDP 执行 ----
 
-/**
- * xpath → 元素中心坐标（先 scrollIntoView）。找不到、或身份对不上指纹，都返回
- * null。
- */
 async function locate(
   tab: ActTab,
   xpath: string,
@@ -233,21 +246,7 @@ async function locate(
 ): Promise<{ x: number; y: number } | null> {
   const want = fp ? identityOf(fp) : null;
   const r = await tab.sendCdp("Runtime.evaluate", {
-    expression: `(() => {
-        const el = document.evaluate(${JSON.stringify(xpath)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-        if (!el) return null;
-        const want = ${JSON.stringify(want)};
-        if (want) {
-          const attrs = {};
-          for (const k of Object.keys(want.attrs)) attrs[k] = el.getAttribute(k);
-          const text = el.innerText ?? el.textContent ?? "";
-          const labelled = el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby");
-          if (!(${SAME_ELEMENT_SRC})(want, { attrs, text, labelled })) return null;
-        }
-        if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(); else if (el.scrollIntoView) el.scrollIntoView();
-        const rect = el.getBoundingClientRect();
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-      })()`,
+    expression: `(${LOCATE_IN_PAGE})(${JSON.stringify(xpath)},${JSON.stringify(want)})`,
     returnByValue: true,
   });
   if (!r.ok) return null;
