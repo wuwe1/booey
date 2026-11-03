@@ -642,9 +642,11 @@ export class ExtConn {
       if (s.type !== "iframe" && s.type !== "frame") continue;
       frames.push({ frameOrdinal: frames.length, sessionId: s.sessionId });
     }
+    // The revision the trees can vouch for is the one before the fetch. A change
+    // during the round trip then leaves the snapshot stale, never falsely fresh.
+    const revision = this.pageState.get(tabId)?.revision ?? 0;
     const r = await this.callExt({ type: "snapshot", tabId, frames });
     if (!r.ok) return r;
-    const revision = this.pageState.get(tabId)?.revision ?? 0;
     const prev = this.snapshots.get(tabId)?.snapshot;
     const prevIds = prev ? new Set(prev.nodes.map((n) => n.id)) : undefined;
     const snap = buildSnapshot(r.result?.frames ?? [], revision, prevIds);

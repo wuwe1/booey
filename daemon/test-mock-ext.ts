@@ -18,6 +18,7 @@
 //   Test.noReply          never reply
 //   Test.detach           push `detached` for the tab, then never reply
 //   Test.strayEvent {tabId, method, params}  push an event for any tab, unfiltered
+//   Test.dirtyOnSnapshot  the tab's next snapshot emits a dirtying event mid-capture
 // Every subscription change re-emits the fake event burst, so a test can advance
 // the /events cursor without reattaching. tabs.* edit FAKE_TABS for real, and
 // tabs.close of an attached tab pushes `detached` after it answers.
@@ -40,6 +41,8 @@ const FAKE_TABS = [
 ];
 
 const attached = new Set();
+/** Tabs whose next snapshot sees the page change mid-capture (Test.dirtyOnSnapshot). */
+const dirtyOnSnapshot = new Set<number>();
 let nextFakeTabId = 2001;
 const FRESH_ONLY_TAB = { tabId: 1999, url: "mock://fresh-only", title: "only via tabs.list" };
 /** tabId → {exact:Set, wild:Set, domains:Set} — mirrors the real ext's filter */
@@ -221,6 +224,10 @@ function runCdp(m: any): any {
     if (subscribed(m.tabId, method)) send({ type: "event", tabId: m.tabId, method, params: {} });
     return { emitted: method };
   }
+  if (m.method === "Test.dirtyOnSnapshot") {
+    dirtyOnSnapshot.add(m.tabId);
+    return {};
+  }
   if (m.method === "Test.strayEvent") {
     // An event for another tab that slipped onto the wire around a detach.
     const { tabId, method, params } = m.params;
@@ -292,6 +299,10 @@ async function handleCommand(m: any): Promise<any> {
     case "cdp":
       return await runCdp(m);
     case "snapshot": {
+      // The page navigates while the trees are being fetched: the event reaches
+      // the daemon before the trees do, exactly the order the wire guarantees.
+      if (dirtyOnSnapshot.delete(m.tabId) && subscribed(m.tabId, "Page.loadEventFired"))
+        send({ type: "event", tabId: m.tabId, method: "Page.loadEventFired", params: {} });
       // 主 frame：button + iframe 宿主（src 指向子 frame url）；带 sessionId 的子 frame：
       // 一个 input。这样 daemon 的 stitchFrames 能把子 frame 根挂到 iframe 下、XPath 加前缀。
       const frames = (Array.isArray(m.frames) ? m.frames : [{ frameOrdinal: 0 }]).map((f: any) => {

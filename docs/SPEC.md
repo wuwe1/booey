@@ -461,7 +461,8 @@ fingerprints. Both follow browser-use's `compute_stable_hash` /
 because a Python `__hash__` must return one).
 
 A `Snapshot` is a picture of the page at one `revision`. `POST /snapshot` stores
-it keyed to the revision at capture time. `GET /snapshot` returns the cached one
+it keyed to the revision read before the tree fetch starts, so a page that changes
+during the fetch is stored stale. `GET /snapshot` returns the cached one
 and sets `stale` when the revision has since advanced: the page moved after the
 snapshot, so any `index`/`xp` a caller holds may be wrong. The cache is cleared on
 attach, detach, and `detached` (the same as the event cache).

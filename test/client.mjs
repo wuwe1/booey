@@ -270,6 +270,13 @@ try {
   await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });
   await wait(200);
   chk("snapshotRead stale after a dirty event", (await relay.snapshotRead(1001)).stale, true);
+  await relay.send(1001, "Test.dirtyOnSnapshot");
+  await relay.snapshot(1001);
+  chk(
+    "a page that changed during capture is cached as stale",
+    (await relay.snapshotRead(1001)).stale,
+    true,
+  );
 
   // ---- cross-frame snapshot（OOPIF 拼到宿主 iframe 下）----
   await relay.attach(1002, { events: ["nav"], sessions: true });
