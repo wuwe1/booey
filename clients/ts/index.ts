@@ -15,6 +15,16 @@
  * code in it, read what came back. `send()` is the escape hatch for the rest.
  */
 
+import type { Action, ActionDraft, ActionMethod, ActionResult } from "../../daemon/actions.ts";
+import {
+  type ElementFingerprint,
+  fingerprintOf,
+  type NodeRecord,
+  type Snapshot,
+} from "../../daemon/page-model.ts";
+
+export type { ActionDraft, ActionMethod, ActionResult, ElementFingerprint, NodeRecord, Snapshot };
+
 // ---- errors ----
 
 /**
@@ -95,6 +105,10 @@ export interface TabInfo {
   title: string;
 }
 
+/**
+ * Same shape as BrowserInfo in daemon/registry.ts. Importing it from there would
+ * pull ExtConn and the `ws` types into this entry's .d.ts graph.
+ */
 export interface BrowserInfo {
   id: string;
   label: string;
@@ -154,44 +168,6 @@ export interface PageState {
   url: string;
 }
 
-/** 一个合并后的元素节点（设计文档 §5.2 的 NodeRecord）。 */
-export interface NodeRecord {
-  /** `${frameOrdinal}-${backendNodeId}`，单次快照内的稳定地址。 */
-  id: string;
-  /** 父节点的 id；根元素为 null。 */
-  parent: string | null;
-  tag: string;
-  /** AX role，无则空串。 */
-  role: string;
-  /** AX accessible name，无则空串。 */
-  name: string;
-  /** 白名单属性（id/class/type/aria-* 等）。 */
-  attrs: Record<string, string>;
-  /** [x, y, width, height]，来自 DOMSnapshot；无几何则为 null。 */
-  rect: [number, number, number, number] | null;
-  /** 可见（有几何，或 AX 非 ignored）。 */
-  vis: boolean;
-  /** 可交互（可见且 role 属于交互集合）。 */
-  int: boolean;
-  /** frame 内相对 XPath（兄弟序号，如 /html[1]/body[1]/button[1]）。 */
-  xp: string;
-  /** 稳定身份：跨快照/跨会话认出「同一个元素」。sha256 前 16 hex。 */
-  elementHash: string;
-  /** 只基于父分支路径（rootTag/.../selfTag）的哈希，用于结构指纹。 */
-  parentBranchHash: string;
-}
-
-export interface Snapshot {
-  revision: number;
-  url: string;
-  frames: Array<{ frameOrdinal: number; url: string }>;
-  nodes: NodeRecord[];
-  /** 给 LLM 的带索引文本（`[12]<button …>`，`*` 标新节点）。 */
-  indexedText: string;
-  /** index → NodeRecord。LLM 说 index，查这个拿 xp/elementHash。 */
-  selectorMap: Record<number, NodeRecord>;
-}
-
 export interface SnapshotState {
   tabId: number;
   snapshot: Snapshot;
@@ -199,70 +175,11 @@ export interface SnapshotState {
   stale: boolean;
 }
 
-/** 动作词表（stagehand 元素动作里已实现的 8 个）。 */
-export type ActionMethod =
-  | "click"
-  | "fill"
-  | "type"
-  | "press"
-  | "scrollTo"
-  | "selectOption"
-  | "hover"
-  | "doubleClick";
-
-/**
- * 元素指纹：elementHash 精确命中失败后用来模糊重定位（§6.2 的 2.5 级）。
- * 字段都来自 NodeRecord，可存可重放，随动作走。
- */
-export interface ElementFingerprint {
-  tag: string;
-  role: string;
-  name: string;
-  attrs: Record<string, string>;
-  /** 纯 tag 的祖先路径（xp 去掉兄弟序号）。 */
-  tagPath: string;
-  parentBranchHash: string;
-}
-
-/** 调用方给的动作：给 `index` 或直接给 `xpath`+`elementHash`（可选 `fingerprint`）。 */
-export interface ActionDraft {
-  index?: number;
-  method: ActionMethod;
-  args?: string[];
-  description?: string;
-  xpath?: string;
-  elementHash?: string;
-  /** 带上它，elementHash 失配时才能走模糊重定位（§6.2 的 2.5 级）。 */
-  fingerprint?: ElementFingerprint;
-}
-
 /** 一个可缓存、可重放的完整动作（指纹齐全，replay 时直接当 ActionDraft 发）。 */
-export interface CachedAction {
-  method: ActionMethod;
-  args: string[];
-  xpath: string;
-  elementHash: string;
+export type CachedAction = Omit<Action, "description" | "fingerprint"> & {
   fingerprint: ElementFingerprint;
   description?: string;
-}
-
-export interface ActionResult {
-  ok: boolean;
-  method: ActionMethod;
-  /** 定位时发生了重定位（第二/2.5 级，零 LLM）。 */
-  healed?: boolean;
-  /** 重定位方式：elementHash 精确 或 相似度模糊。 */
-  healMethod?: "exact" | "fuzzy";
-  /** 模糊重定位的置信分 ∈ [0,1]（仅 healMethod==="fuzzy"）。 */
-  score?: number;
-  /** 愈合后元素的新身份——调用方据此迁移缓存，下次直接命中。 */
-  relocated?: { xpath: string; elementHash: string; fingerprint: ElementFingerprint };
-  /** 批量守卫中断了剩余动作。 */
-  interrupted?: boolean;
-  /** 定位失败、需要调用方重新推理（最后一级）。 */
-  needsInference?: boolean;
-  error?: string;
-}
+};
 
 export interface EventPage {
   events: RelayEvent[];
@@ -1070,17 +987,6 @@ const EMPTY_FINGERPRINT: ElementFingerprint = {
   parentBranchHash: "",
 };
 
-function fingerprintFromNode(n: NodeRecord): ElementFingerprint {
-  return {
-    tag: n.tag,
-    role: n.role,
-    name: n.name,
-    attrs: n.attrs,
-    tagPath: n.xp.replace(/\[\d+\]/g, ""),
-    parentBranchHash: n.parentBranchHash,
-  };
-}
-
 function cachedToDraft(a: CachedAction): ActionDraft {
   return {
     method: a.method,
@@ -1105,7 +1011,7 @@ function buildCached(
       args: d.args ?? [],
       xpath: node?.xp ?? d.xpath ?? "",
       elementHash: node?.elementHash ?? d.elementHash ?? "",
-      fingerprint: node ? fingerprintFromNode(node) : (d.fingerprint ?? EMPTY_FINGERPRINT),
+      fingerprint: node ? fingerprintOf(node) : (d.fingerprint ?? EMPTY_FINGERPRINT),
       ...(d.description ? { description: d.description } : {}),
     };
     const r = results[i];

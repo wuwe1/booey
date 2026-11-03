@@ -53,15 +53,24 @@ export interface FrameTrees {
 
 /** 合并后的单个元素节点。`id` 抄 stagehand 的 `${frameOrdinal}-${backendNodeId}`。 */
 export interface NodeRecord {
+  /** `${frameOrdinal}-${backendNodeId}`，单次快照内的稳定地址。 */
   id: string;
+  /** 父节点的 id；根元素为 null。 */
   parent: string | null;
   tag: string;
+  /** AX role，无则空串。 */
   role: string;
+  /** AX accessible name，无则空串。 */
   name: string;
+  /** 白名单属性（id/class/type/aria-* 等）。 */
   attrs: Record<string, string>;
+  /** [x, y, width, height]，来自 DOMSnapshot；无几何则为 null。 */
   rect: [number, number, number, number] | null;
+  /** 可见（有几何，或 AX 非 ignored）。 */
   vis: boolean;
+  /** 可交互（可见且 role 属于交互集合）。 */
   int: boolean;
+  /** frame 内相对 XPath（兄弟序号，如 /html[1]/body[1]/button[1]）。 */
   xp: string;
   /** 稳定身份：跨快照/跨会话认出「同一个元素」。sha256 前 16 hex。 */
   elementHash: string;
@@ -89,7 +98,7 @@ export interface Snapshot {
   url: string;
   frames: Array<{ frameOrdinal: number; url: string }>;
   nodes: NodeRecord[];
-  /** 给 LLM 的带索引文本（设计文档 §5.3a）。 */
+  /** 给 LLM 的带索引文本（`[12]<button …>`，`*` 标新节点；设计文档 §5.3a）。 */
   indexedText: string;
   /** index → NodeRecord。LLM 说 index，daemon 查这个拿 xpath/elementHash。 */
   selectorMap: Record<number, NodeRecord>;
