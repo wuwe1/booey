@@ -208,7 +208,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         const conn = registry.resolve(body.browser);
         const cdpMethod = String(body.method || "");
         if (!cdpMethod) throw httpError(400, "missing method");
-        // `ordered` overrides the read/write classification in config.mjs: force a
+        // `ordered` overrides the read/write classification in config.ts: force a
         // read to take the tab exclusively, or let a caller that knows better
         // overlap something we default to serializing.
         const ordered = typeof body.ordered === "boolean" ? body.ordered : undefined;

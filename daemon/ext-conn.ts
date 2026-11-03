@@ -24,11 +24,11 @@
 
 import type { WebSocket } from "ws";
 import {
+  ACTION_METHODS,
   type Action,
   type ActionDraft,
   type ActionResult,
   resolveDrafts,
-  TERMINATES_SEQUENCE,
 } from "./actions.ts";
 import {
   CMD_TIMEOUT_MS,
@@ -678,6 +678,8 @@ export class ExtConn {
    * snapshot + 重新推理。
    */
   resolveActions(tabId: number, drafts: ActionDraft[]): Action[] {
+    const unknown = drafts.find((d) => !(ACTION_METHODS as readonly string[]).includes(d.method));
+    if (unknown) throw httpError(400, `unknown action method ${JSON.stringify(unknown.method)}`);
     // 只有按 index 的草稿才需要 selectorMap。全量草稿（xpath+elementHash，缓存重放
     // 的形态）不需要快照，这样「命中缓存就重放」不必先拍一张快照（零往返）。
     const needsMap = drafts.some((d) => typeof d.index === "number");
@@ -703,8 +705,8 @@ export class ExtConn {
    *
    * 愈合成功时结果带 relocated（新 xpath/hash/指纹），调用方据此迁移自己的缓存。
    *
-   * 批量守卫：terminatesSequence 的动作执行后丢弃队列剩余；每个动作后 revision
-   * 变了（页面动了）也中断——URL 变化会通过 frameNavigated 反映成 revision bump。
+   * 批量守卫：每个动作后 revision 变了（页面动了）就中断——URL 变化会通过
+   * frameNavigated 反映成 revision bump。
    */
   async act(tabId: number, actions: Action[]): Promise<ExtResult> {
     if (!this.attachedTabs.has(tabId))
@@ -767,7 +769,6 @@ export class ExtConn {
           : {}),
         ...(r.ok ? {} : { error: r.error }),
       });
-      if (TERMINATES_SEQUENCE.has(action.method)) break;
       // 运行时守卫：页面动了就停，保留已成功的部分结果。
       if ((this.pageState.get(tabId)?.revision ?? 0) !== baseline) {
         results.push({
@@ -826,8 +827,6 @@ export class ExtConn {
         return this._scrollTo(tabId, action.xpath);
       case "selectOption":
         return this._selectOption(tabId, action.xpath, action.args[0] ?? "");
-      default:
-        return { ok: false, error: `unsupported method: ${action.method}` };
     }
   }
 
@@ -987,12 +986,6 @@ export class ExtConn {
     this.sessions.delete(tabId);
     // A snapshot is a picture of a page at one revision; drop it with the rest.
     this.snapshots.delete(tabId);
-  }
-
-  eventCount(): number {
-    let n = 0;
-    for (const rb of this.events.values()) n += rb.length;
-    return n;
   }
 
   // ---- lifecycle ----

@@ -199,7 +199,7 @@ export interface SnapshotState {
   stale: boolean;
 }
 
-/** 动作词表（抄 stagehand 的 11 个元素动作）。 */
+/** 动作词表（stagehand 元素动作里已实现的 8 个）。 */
 export type ActionMethod =
   | "click"
   | "fill"
@@ -208,10 +208,7 @@ export type ActionMethod =
   | "scrollTo"
   | "selectOption"
   | "hover"
-  | "doubleClick"
-  | "dragAndDrop"
-  | "nextChunk"
-  | "prevChunk";
+  | "doubleClick";
 
 /**
  * 元素指纹：elementHash 精确命中失败后用来模糊重定位（§6.2 的 2.5 级）。

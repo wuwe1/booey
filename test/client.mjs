@@ -331,6 +331,17 @@ try {
   chk("missing element reports needsInference", gone[0].needsInference, true);
   chk("...and fails", gone[0].ok, false);
 
+  try {
+    await relay.act(1001, [
+      { index: 1, method: "click" },
+      { index: 1, method: "dragAndDrop" },
+    ]);
+    chk("a batch naming an unknown method is rejected whole", false, true);
+  } catch (e) {
+    chk("a batch naming an unknown method is rejected whole", e.status, 400);
+    chk("...code BAD_REQUEST", e.code, "BAD_REQUEST");
+  }
+
   // ---- orchestrator: 注入 llm + cache 的自维护循环 ----
   let inferCalls = 0;
   const llm = {

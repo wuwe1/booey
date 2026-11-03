@@ -72,20 +72,4 @@ export class RingBuffer {
     }
     return { events, nextSeq: this.pushed, dropped: this.dropped, truncated };
   }
-
-  /** Elements oldest→newest. */
-  toArray(): any[] {
-    const out = new Array(this.length);
-    for (let i = 0; i < this.length; i++) {
-      out[i] = this.buf[(this.start + i) % this.cap];
-    }
-    return out;
-  }
-
-  clear(): void {
-    this.buf = new Array(this.cap);
-    this.start = 0;
-    this.length = 0;
-    this.pushed = 0;
-  }
 }

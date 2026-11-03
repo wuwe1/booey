@@ -15,7 +15,7 @@
 // extension build id is identical across browsers and can't tell them apart.
 
 const PROTOCOL_VERSION = 7;
-const DEFAULT_PORT = 9224; // must match daemon/config.mjs; 9223 is the legacy v1 relay
+const DEFAULT_PORT = 9224; // must match daemon/config.ts; 9223 is the legacy v1 relay
 importScripts("port.js"); // resolvePort(config, fallback)
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 15_000;

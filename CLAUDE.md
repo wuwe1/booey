@@ -190,7 +190,7 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=78` (protocol) and `PASS=99`
+`npm test` runs two suites in order. Expect `PASS=78` (protocol) and `PASS=101`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=13`) because it builds a tarball — see
 Distribution. `npm run test:unit` runs the pure-function unit tests.

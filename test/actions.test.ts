@@ -1,12 +1,7 @@
-// actions 的纯逻辑单测：resolveDraft 补齐、三级回退的决策数据、terminatesSequence。
+// actions 的纯逻辑单测：resolveDraft 补齐。
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  type ActionMethod,
-  resolveDraft,
-  resolveDrafts,
-  TERMINATES_SEQUENCE,
-} from "../daemon/actions.ts";
+import { resolveDraft, resolveDrafts } from "../daemon/actions.ts";
 import type { NodeRecord } from "../daemon/page-model.ts";
 
 const node: NodeRecord = {
@@ -65,13 +60,4 @@ test("resolveDrafts 任一失效整体返回 null", () => {
     )?.length,
     2,
   );
-});
-
-test("TERMINATES_SEQUENCE 含导航/提交类，不含元素动作", () => {
-  for (const m of ["navigate", "goBack", "goForward", "switchTab", "submit"]) {
-    assert.ok(TERMINATES_SEQUENCE.has(m), m);
-  }
-  for (const m of ["click", "fill", "type", "hover"] as ActionMethod[]) {
-    assert.ok(!TERMINATES_SEQUENCE.has(m), m);
-  }
 });

@@ -1,7 +1,7 @@
 // actions — L3 动作层的类型 + 纯逻辑（设计文档 §6）。
 //
 // LLM 只返回 { index, method, args }（ActionDraft）；daemon 查 selectorMap 补齐
-// xpath / elementHash / description。动作词表封闭（抄 stagehand 的 11 个元素动作）。
+// xpath / elementHash / description。动作词表封闭（stagehand 元素动作里已实现的 8 个）。
 // 三级回退和批量守卫的决策在这里，CDP 执行在 ExtConn（有 sendCdp）。
 
 import { type ElementFingerprint, fingerprintOf, type NodeRecord } from "./page-model.ts";
@@ -15,9 +15,6 @@ export const ACTION_METHODS = [
   "selectOption",
   "hover",
   "doubleClick",
-  "dragAndDrop",
-  "nextChunk",
-  "prevChunk",
 ] as const;
 
 export type ActionMethod = (typeof ACTION_METHODS)[number];
@@ -72,18 +69,6 @@ export interface ActionResult {
   needsInference?: boolean;
   error?: string;
 }
-
-/**
- * 执行后应丢弃队列剩余的动作（批量守卫第一层，静态）。navigate/goBack/… 不在
- * 11 个元素动作里，但批量执行时遇到它们（或 submit）就该停。
- */
-export const TERMINATES_SEQUENCE: ReadonlySet<string> = new Set([
-  "navigate",
-  "goBack",
-  "goForward",
-  "switchTab",
-  "submit",
-]);
 
 /**
  * 把调用方的动作补成完整 Action：给 index 就查 selectorMap；给 xpath+elementHash

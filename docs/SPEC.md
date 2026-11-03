@@ -484,9 +484,9 @@ LLM needs to say; the daemon resolves it to `xp`/`elementHash`.
 is either `{index, method, args}` (the daemon resolves the index to
 `xpath`/`elementHash`/`fingerprint`) or a full
 `{method, xpath, elementHash, args, fingerprint?}`. The method vocabulary is
-closed (stagehand's eleven element actions): `click / fill / type / press /
-scrollTo / selectOption / hover / doubleClick / dragAndDrop / nextChunk /
-prevChunk`.
+closed: `click / fill / type / press / scrollTo / selectOption / hover /
+doubleClick`. A batch that names any other method is a 400 `BAD_REQUEST`, and the
+daemon runs none of its actions.
 
 `fingerprint` carries the element's fuzzy-matchable identity:
 `{tag, role, name, attrs, tagPath, parentBranchHash}`. It enables the fuzzy
@@ -519,11 +519,9 @@ element's new identity `{xpath, elementHash, fingerprint}`. The caller writes it
 back to its cached action, so the identity migrates with the site and the next run
 hits level 1 directly. `needsInference` marks the final level.
 
-Batch guards (design doc §6.4): a `terminatesSequence` method (`navigate` /
-`goBack` / `goForward` / `switchTab` / `submit`) discards the rest of the queue.
-After every action the daemon re-checks the page `revision`. If it moved
-(navigation, dialog, async refresh), the daemon drops the remaining actions and
-marks them `interrupted: true`. It keeps the successful results so far. `POST /act`
+Batch guard (design doc §6.4): after every action the daemon re-checks the page
+`revision`. If it moved (navigation, dialog, async refresh), the daemon drops the
+remaining actions and marks them `interrupted: true`. It keeps the successful results so far. `POST /act`
 needs a cached snapshot when any action uses `index` (409 otherwise). The LLM
 side (`observe`/`extract`) is the caller's: the daemon supplies the snapshot and
 resolves indices; it does not call an LLM.
@@ -572,7 +570,7 @@ Every error response carries three fields:
 | `TAB_DETACHED` | 409 | debugger taken away (DevTools opened, tab closed) | ✓ |
 | `TAB_NOT_FOUND` | 404 | no tab with that id (`/tabs/close`, `/tabs/activate`) | |
 | `TIMEOUT` | 504 | no answer within the command budget | ✓ |
-| `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex | |
+| `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex, unknown action method | |
 | `NOT_FOUND` | 404 | unknown path | |
 | `CONFLICT` | 409 | no cached snapshot for an index action; stale selectorMap | |
 | `INTERNAL` | 500 | | |

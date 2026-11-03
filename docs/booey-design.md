@@ -335,6 +335,10 @@ Page.loadEventFired      → 脏
 **LLM 只返回 `{index, method, args}`**，其余字段由 daemon 查 selectorMap 补齐。动作词表封闭（抄 stagehand 的 11 个）：
 `click / fill / type / press / scrollTo / selectOption / hover / doubleClick / dragAndDrop / nextChunk / prevChunk`
 
+> **2026-11-03 修订：词表缩到已实现的 8 个。** `dragAndDrop / nextChunk / prevChunk` 一直在词表里，
+> 但 daemon 从没实现过：`/act` 会先滚动定位元素，再报 `unsupported method`。现在它们从词表删掉，
+> 词表外的方法在动作执行前就是 400 `BAD_REQUEST`。
+
 ### 6.2 四级回退 —— 比 stagehand 多两级
 
 > **2026-10-03 修订：中间那级已实现，并拆成两小级（精确 elementHash + 模糊指纹）。**
@@ -423,6 +427,7 @@ KV 存在调用方手里，daemon 只管把动作原语做到无状态、可重�
 ```
 第一层（静态）：动作声明 terminatesSequence
   navigate / goBack / goForward / switchTab / submit → 执行后丢弃队列剩余
+  （2026-11-03 修订：已删。这五个都不在动作词表里，这层守卫永远不会触发。）
 
 第二层（运行时）：每个动作后检查
   url 变了            → 中断      （browser-use 有）

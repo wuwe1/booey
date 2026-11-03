@@ -172,8 +172,3 @@ export function expandEventSelectors(input: unknown): string[] {
   }
   return [...out].sort();
 }
-
-/** The CDP domains that must be enabled to produce these selectors. */
-export function domainsForSelectors(selectors: string[]): string[] {
-  return [...new Set(selectors.map((s) => s.slice(0, s.indexOf("."))))].sort();
-}
