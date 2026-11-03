@@ -16,15 +16,22 @@ export class RingBuffer {
   start: number;
   /** Number of live elements (≤ cap). */
   length: number;
-  /** Total ever pushed; also the seq of the newest element. */
+  /** Seq of the newest element (starts at `base`). */
   pushed: number;
+  /** Seq this ring started after. */
+  base: number;
 
-  constructor(cap: number) {
+  /**
+   * @param base start numbering after this seq. A ring that replaces another
+   *   continues its numbering, so a cursor from the old ring stays comparable.
+   */
+  constructor(cap: number, base = 0) {
     this.cap = cap;
     this.buf = new Array(cap);
     this.start = 0;
     this.length = 0;
-    this.pushed = 0;
+    this.pushed = base;
+    this.base = base;
   }
 
   push(x: any): void {
@@ -42,10 +49,10 @@ export class RingBuffer {
 
   /** How many elements were overwritten before a reader could see them. */
   get dropped(): number {
-    return this.pushed - this.length;
+    return this.pushed - this.base - this.length;
   }
 
-  /** Sequence number of the oldest element still held (1-based; 1 when empty). */
+  /** Sequence number of the oldest element still held (`base + 1` when empty). */
   get oldestSeq(): number {
     return this.pushed - this.length + 1;
   }
@@ -61,9 +68,12 @@ export class RingBuffer {
   ): { events: any[]; nextSeq: number; dropped: number; truncated: boolean } {
     const oldest = this.oldestSeq;
     // The reader wanted everything after `since`, but the oldest we still hold is
-    // newer than that: the gap in between is gone for good.
-    const truncated = oldest > since + 1;
-    const from = Math.max(0, since - oldest + 1); // index offset into live elements
+    // newer than that: the gap in between is gone for good. `since` 0 asks for
+    // what this ring holds, so only its own overwrites count. A cursor past
+    // `pushed` was never issued by this timeline, so nothing it implies holds.
+    const floor = since === 0 ? this.base : since;
+    const truncated = since > this.pushed || oldest > floor + 1;
+    const from = truncated ? 0 : Math.max(0, since - oldest + 1); // index into live elements
     const events = [];
     for (let i = from; i < this.length; i++) {
       const x = this.buf[(this.start + i) % this.cap];

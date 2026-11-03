@@ -380,6 +380,15 @@ held. `filter` is a regex matched against `method`.
 - `truncated` — **the ring overwrote events this caller had not read yet.**
   Without it, lost events and silence look the same.
 
+A tab's `seq` keeps counting across a reset of its cache (`attach`, `detach`,
+`detached`, `events/clear`) for as long as the browser stays connected. So a
+cursor from before a reset stays comparable. If it had read everything, it reads
+on with no gap. If it had not, it gets `truncated: true`. A cursor larger than
+`nextSeq` comes from another timeline (an earlier connection or an earlier
+daemon). It gets `truncated: true` and everything still held. After a reconnect,
+restart from `since=0`: a new connection numbers from 0 again, so an old cursor
+that the new count has already passed cannot be told apart.
+
 The event cache is per `(browserId, tabId)`, a ring buffer (cap 1000; override
 with `BOOEY_EVENT_CACHE_CAP`). It is cleared on `attach`, `detach`, an ext
 `detached` push, and `events/clear`. `events/clear` clears only the event cache.

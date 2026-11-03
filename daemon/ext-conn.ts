@@ -148,6 +148,12 @@ export class ExtConn {
   /** tabId → event ring buffer. */
   events: Map<number, RingBuffer>;
   /**
+   * tabId → the last seq of that tab's previous ring. A new ring continues from
+   * it, so a tab's seq is monotonic for the life of this connection and a cursor
+   * from before a reset can never read as "nothing missed".
+   */
+  eventSeqFloor: Map<number, number>;
+  /**
    * tabId → the expanded selector list in force for that tab. One owner per tab,
    * last writer wins: no refcounting, because a tab already has a single owner
    * for everything else that matters (focus, navigation, dialogs).
@@ -205,6 +211,7 @@ export class ExtConn {
     this.inflight = new Map();
     this.lanes = new Map();
     this.events = new Map();
+    this.eventSeqFloor = new Map();
     this.subscriptions = new Map();
     this.stats = null;
     this.pageState = new Map();
@@ -686,7 +693,7 @@ export class ExtConn {
   cacheEvent(tabId: number, ev: CachedEvent): void {
     let rb = this.events.get(tabId);
     if (!rb) {
-      rb = new RingBuffer(EVENT_CACHE_CAP);
+      rb = new RingBuffer(EVENT_CACHE_CAP, this.eventSeqFloor.get(tabId) ?? 0);
       this.events.set(tabId, rb);
     }
     rb.push(ev);
@@ -701,13 +708,15 @@ export class ExtConn {
     tabId: number,
     { since = 0, filterRe = null }: { since?: number; filterRe?: RegExp | null } = {},
   ): { events: any[]; nextSeq: number; dropped: number; truncated: boolean } {
-    const rb = this.events.get(tabId);
-    if (!rb) return { events: [], nextSeq: 0, dropped: 0, truncated: false };
+    // No ring yet answers exactly like an empty ring at the floor.
+    const rb = this.events.get(tabId) ?? new RingBuffer(1, this.eventSeqFloor.get(tabId) ?? 0);
     return rb.readSince(since, filterRe ? (e) => filterRe.test(e.method) : undefined);
   }
 
   /** `POST /events/clear`: the event cache only. The page model is not an event. */
   clearEvents(tabId: number): void {
+    const rb = this.events.get(tabId);
+    if (rb) this.eventSeqFloor.set(tabId, rb.pushed);
     this.events.delete(tabId);
   }
 

@@ -252,6 +252,29 @@ try {
     0,
   );
 
+  // A cursor must stay honest across a reattach, which replaces the ring.
+  const evB = (q) => jget(`/events?browser=shopee-B&tabId=1002${q}`).then((r) => r.body);
+  await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1002, events: ["nav"] });
+  await wait(350);
+  const beforeReset = await evB("");
+  chk("two bursts held before the reset", beforeReset.nextSeq, 2);
+  await jpost("/detach", { browser: "shopee-B", tabId: 1002 });
+  await jpost("/attach", { browser: "shopee-B", tabId: 1002 });
+  await wait(350);
+  const caughtUp = await evB(`&since=${beforeReset.nextSeq}`);
+  chk("a caught-up cursor sees the post-reattach event", caughtUp.events.length, 1);
+  chk("...not reported as a loss", caughtUp.truncated, false);
+  chk(
+    "a cursor with unread events before the reattach is told they are gone",
+    (await evB(`&since=${beforeReset.nextSeq - 1}`)).truncated,
+    true,
+  );
+  chk(
+    "a cursor from another timeline (ahead of nextSeq) reads as truncated",
+    (await evB("&since=100")).truncated,
+    true,
+  );
+
   // concurrency
   const [ra, rb] = await Promise.all([evalReq(1001, "shopee-A"), evalReq(1002, "shopee-B")]);
   chkc("parallel A", ra.body.result.result.value, "shopee-A (mock)");
