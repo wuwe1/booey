@@ -40,6 +40,7 @@ node cli/booey.ts <command> [--browser <id|label>] [--port N]   # the CLI; `cli/
 node cli/booey.ts ext path                   # where to point "Load unpacked"
 node cli/booey.ts ext prepare --port N       # copy of extension/ with booey.json {port}; prints the dir
 npm run test:e2e                             # real headless Chromium + own daemon on a free port (fails w/o Playwright)
+npm run bench -- --mode mock|real [--root <checkout>]...  # counts + wall time per scenario; not in check
 node cli/booey.ts doctor                     # daemon/extension/protocol-version check
 ```
 
@@ -74,6 +75,8 @@ test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
 test/*.test.ts        unit tests (page-model, actions, fuzzy, agent, create-daemon)
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
+test/bench.mjs        old-vs-new benchmark: any checkout via counting HTTP/WS proxies
+                      (fixture page in test/fixtures/bench/)
 docs/SPEC.md        protocol contract (authoritative)
 docs/booey-design.md  why it is shaped this way + measured numbers (Chinese)
 .github/workflows/  ci (checks on push) + release (tag → GH release + ext zip)

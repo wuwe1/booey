@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Booey Bench Shop</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; }
+  header { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #ddd; padding: 8px 16px; display: flex; gap: 16px; align-items: center; }
+  main { padding: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
+  .card { border: 1px solid #eee; border-radius: 6px; padding: 8px; }
+  .card img { width: 100%; height: 80px; background: #f3f3f3; display: block; }
+  table { border-collapse: collapse; margin: 16px 0; }
+  td, th { border: 1px solid #ddd; padding: 4px 8px; }
+  .added { background: #dfd; }
+</style>
+</head>
+<body>
+<header>
+  <a href="#top">Booey Bench Shop</a>
+  <nav><a href="#products">Products</a> <a href="#orders">Orders</a> <a href="#account">Account</a> <a href="#reviews">Reviews</a></nav>
+  <input type="search" placeholder="Search products" aria-label="Search products">
+  <span id="cart-count" role="status">Cart (0)</span>
+</header>
+<main>
+  <section id="reviews">
+    <h2>Customer reviews</h2>
+    <button id="load-reviews" type="button">Load reviews</button>
+    <ul id="review-list"></ul>
+  </section>
+
+  <section id="account">
+    <h2>Shipping details</h2>
+    <form id="ship-form" onsubmit="event.preventDefault()">
+      <label>Full name <input name="name" required></label>
+      <label>Email <input name="email" type="email"></label>
+      <label>Country
+        <select name="country"><option>Taiwan</option><option>Japan</option><option>Germany</option></select>
+      </label>
+      <label>Notes <textarea name="notes"></textarea></label>
+      <label><input type="checkbox" name="gift"> Gift wrap</label>
+      <button type="submit">Save address</button>
+    </form>
+    <bench-rating></bench-rating>
+    <iframe id="help-frame" src="frame.html" title="Help center" width="400" height="160"></iframe>
+  </section>
+
+  <section id="orders">
+    <h2>Recent orders</h2>
+    <table id="orders-table"><thead><tr><th>Order</th><th>Date</th><th>Items</th><th>Total</th><th>Status</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="products">
+    <h2>Products</h2>
+    <div class="grid" id="grid"></div>
+  </section>
+</main>
+<script>
+  // Built at parse time from a fixed recipe, so every load yields the same DOM.
+  const grid = document.getElementById("grid");
+  const cards = [];
+  for (let i = 1; i <= 500; i++) {
+    cards.push(
+      `<article class="card"><img alt="Product ${i} photo"><h3>Product ${i}</h3>` +
+        `<p class="price">$${(i * 7.31 % 200 + 5).toFixed(2)}</p>` +
+        `<p>Durable everyday item number ${i}, ships in ${1 + (i % 5)} days.</p>` +
+        `<button type="button" class="add">Add to cart</button></article>`,
+    );
+  }
+  grid.innerHTML = cards.join("");
+  let count = 0;
+  grid.addEventListener("click", (e) => {
+    const b = e.target.closest("button.add");
+    if (!b || b.classList.contains("added")) return;
+    b.classList.add("added");
+    b.textContent = "Added";
+    document.getElementById("cart-count").textContent = `Cart (${++count})`;
+  });
+
+  const rows = [];
+  for (let i = 1; i <= 50; i++) {
+    rows.push(
+      `<tr><td>#${10000 + i}</td><td>2026-10-${String(1 + (i % 28)).padStart(2, "0")}</td>` +
+        `<td>${1 + (i % 4)}</td><td>$${(i * 13.7).toFixed(2)}</td><td>${i % 3 ? "Shipped" : "Pending"}</td></tr>`,
+    );
+  }
+  document.querySelector("#orders-table tbody").innerHTML = rows.join("");
+
+  document.getElementById("load-reviews").addEventListener("click", async () => {
+    const pages = await Promise.all(
+      [1, 2, 3, 4, 5].map((p) => fetch(`/api/reviews?page=${p}`).then((r) => r.json())),
+    );
+    const list = document.getElementById("review-list");
+    for (const pg of pages)
+      for (const r of pg.reviews) list.insertAdjacentHTML("beforeend", `<li>${r.author}: ${r.text}</li>`);
+  });
+
+  customElements.define(
+    "bench-rating",
+    class extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        root.innerHTML =
+          `<fieldset><legend>Rate your last order</legend>` +
+          [1, 2, 3, 4, 5].map((n) => `<button type="button" aria-label="${n} stars">${"*".repeat(n)}</button>`).join("") +
+          `</fieldset>`;
+      }
+    },
+  );
+</script>
+</body>
+</html>
