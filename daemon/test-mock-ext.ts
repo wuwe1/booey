@@ -17,6 +17,7 @@
 // Target.enable is rejected, because the real browser has no such method.
 //   Test.noReply          never reply
 //   Test.detach           push `detached` for the tab, then never reply
+//   Test.strayEvent {tabId, method, params}  push an event for any tab, unfiltered
 // Every subscription change re-emits the fake event burst, so a test can advance
 // the /events cursor without reattaching. tabs.* edit FAKE_TABS for real, and
 // tabs.close of an attached tab pushes `detached` after it answers.
@@ -219,6 +220,12 @@ function runCdp(m: any): any {
     const method = m.params?.method || "Page.loadEventFired";
     if (subscribed(m.tabId, method)) send({ type: "event", tabId: m.tabId, method, params: {} });
     return { emitted: method };
+  }
+  if (m.method === "Test.strayEvent") {
+    // An event for another tab that slipped onto the wire around a detach.
+    const { tabId, method, params } = m.params;
+    send({ type: "event", tabId, method, params: params ?? {} });
+    return {};
   }
   if (m.method === "Test.detach") {
     send({ type: "detached", tabId: m.tabId, reason: "canceled_by_user" });

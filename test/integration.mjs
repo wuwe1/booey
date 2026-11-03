@@ -220,6 +220,38 @@ try {
     "Network.responseReceived",
   );
 
+  // An event that lands for a tab nobody attached (a late one, after a detach)
+  // must not bring that tab's state back.
+  for (const ev of [
+    {
+      method: "Target.attachedToTarget",
+      params: { sessionId: "S-STRAY", targetInfo: { targetId: "T-STRAY", type: "iframe" } },
+    },
+    { method: "Page.frameNavigated", params: {} },
+  ])
+    await jpost("/send", {
+      browser: "shopee-A",
+      tabId: 1001,
+      method: "Test.strayEvent",
+      params: { tabId: 1999, ...ev },
+    });
+  await wait(100);
+  chk(
+    "stray event for an unattached tab is not cached",
+    (await jget("/events?browser=shopee-A&tabId=1999")).body.events.length,
+    0,
+  );
+  chk(
+    "...does not open a session pool",
+    (await jget("/sessions?browser=shopee-A&tabId=1999")).body.sessions.length,
+    0,
+  );
+  chk(
+    "...does not move a revision",
+    (await jget("/page?browser=shopee-A&tabId=1999")).body.revision,
+    0,
+  );
+
   // concurrency
   const [ra, rb] = await Promise.all([evalReq(1001, "shopee-A"), evalReq(1002, "shopee-B")]);
   chkc("parallel A", ra.body.result.result.value, "shopee-A (mock)");

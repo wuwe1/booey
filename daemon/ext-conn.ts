@@ -504,15 +504,17 @@ export class ExtConn {
       case "tabs-changed":
         this.tabs = Array.isArray(m.tabs) ? m.tabs : [];
         return;
-      case "event":
-        if (typeof m.tabId === "number") {
-          this._trackSession(m.tabId, m.method, m.params);
-          const ev: CachedEvent = { method: m.method, params: m.params, ts: Date.now() };
-          if (m.sessionId) ev.sessionId = m.sessionId; // came from an OOPIF/worker session
-          this.cacheEvent(m.tabId, ev);
-          if (DIRTY_EVENT_METHODS.has(m.method)) this.bumpRevision(m.tabId, m.method, ev.ts);
-        }
+      case "event": {
+        // Per-tab state lives exactly as long as the attachment. An event can
+        // still be on the wire after a detach; it must not bring that state back.
+        if (!this.attachedTabs.has(m.tabId)) return;
+        this._trackSession(m.tabId, m.method, m.params);
+        const ev: CachedEvent = { method: m.method, params: m.params, ts: Date.now() };
+        if (m.sessionId) ev.sessionId = m.sessionId; // came from an OOPIF/worker session
+        this.cacheEvent(m.tabId, ev);
+        if (DIRTY_EVENT_METHODS.has(m.method)) this.bumpRevision(m.tabId, m.method, ev.ts);
         return;
+      }
       case "detached":
         if (typeof m.tabId === "number")
           this.dropTab(m.tabId, `tab ${m.tabId} detached: ${m.reason || "unknown"}`);
