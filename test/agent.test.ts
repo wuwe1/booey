@@ -50,7 +50,11 @@ test("summarizeActions: 统计 healed / needsInference / interrupted / allOk", (
   assert.equal(bad.allOk, false);
   assert.equal(bad.needsInference, true);
 
-  const cut = summarizeActions([r({ ok: true }), r({ ok: false, interrupted: true })]);
+  const cut = summarizeActions([
+    r({ ok: true }),
+    r({ ok: false, skipped: true, interrupted: true }),
+  ]);
   assert.equal(cut.interrupted, true);
   assert.equal(cut.allOk, false);
+  assert.equal(cut.ran, 1, "a skipped action did not run");
 });

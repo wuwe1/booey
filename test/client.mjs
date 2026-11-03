@@ -338,6 +338,44 @@ try {
   chk("missing element reports needsInference", gone[0].needsInference, true);
   chk("...and fails", gone[0].ok, false);
 
+  // /act answers one entry per requested action, in order, ran or not.
+  await relay.send(1001, "Test.page", { name: "form" });
+  await relay.send(1001, "Test.clicks");
+  await relay.snapshot(1001);
+  const batch = await relay.act(1001, [
+    { index: 1, method: "click" },
+    { index: 1, method: "click" },
+    { index: 1, method: "hover" },
+  ]);
+  chk("act answers one result per requested action", batch.length, 3);
+  chk("...in request order", batch.map((r) => r.method).join(), "click,click,hover");
+  chk(
+    "...the navigating click is its own success, not the interruption",
+    batch[0].ok === true && batch[0].interrupted === undefined,
+    true,
+  );
+  chk(
+    "...the actions it cut off are marked skipped + interrupted",
+    batch.slice(1).every((r) => r.ok === false && r.skipped === true && r.interrupted === true),
+    true,
+  );
+  chk(
+    "...and were never dispatched",
+    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
+    '["submit"]',
+  );
+  await relay.snapshot(1001);
+  const cutShort = await relay.act(1001, [
+    { method: "click", xpath: "/html[1]/body[1]/STALE[1]", elementHash: "0000000000000000" },
+    { index: 1, method: "hover" },
+  ]);
+  chk(
+    "an action after a needsInference break gets a skipped entry",
+    cutShort.length === 2 && cutShort[0].needsInference && cutShort[1].skipped === true,
+    true,
+  );
+  await relay.send(1001, "Test.page", { name: "base" });
+
   try {
     await relay.act(1001, [
       { index: 1, method: "click" },

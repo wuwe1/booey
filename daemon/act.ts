@@ -68,7 +68,13 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
     throw httpError(409, `tab ${tab.tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
   const baseline = tab.revision();
   const results: ActionResult[] = [];
+  // Once set, every later action is answered as skipped with this, not run.
+  let skip: { error: string; interrupted?: true } | null = null;
   for (const action of actions) {
+    if (skip) {
+      results.push({ ok: false, method: action.method, skipped: true, ...skip });
+      continue;
+    }
     const originalXpath = action.xpath;
     let loc = await locate(tab, originalXpath);
     let heal: { method: "exact" | "fuzzy"; node: NodeRecord; score?: number } | null = null;
@@ -102,7 +108,8 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
         needsInference: true,
         error: "element not found",
       });
-      break;
+      skip = { error: "an earlier action needs inference" };
+      continue;
     }
     const r = await dispatchAction(tab, action, loc);
     results.push({
@@ -122,16 +129,8 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
         : {}),
       ...(r.ok ? {} : { error: r.error }),
     });
-    // 运行时守卫：页面动了就停，保留已成功的部分结果。
-    if (tab.revision() !== baseline) {
-      results.push({
-        ok: false,
-        method: action.method,
-        interrupted: true,
-        error: "page changed",
-      });
-      break;
-    }
+    // 运行时守卫：页面动了，剩下的动作都不跑。
+    if (tab.revision() !== baseline) skip = { error: "page changed", interrupted: true };
   }
   return { ok: true, result: { results } };
 }

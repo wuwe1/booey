@@ -524,18 +524,22 @@ leads the runner-up by `0.12`. This is stricter than a scraper, because to click
 the wrong element is not reversible; an unclear match defers to the LLM instead of
 a guess.
 
-A result is
-`{ok, method, healed?, healMethod?, score?, relocated?, interrupted?, needsInference?, error?}`.
+`result.results` holds exactly one entry per requested action, in request order.
+An entry is
+`{ok, method, healed?, healMethod?, score?, relocated?, needsInference?, skipped?, interrupted?, error?}`.
 `healed` marks a relocation (level 2 or 2.5). `healMethod` is `"exact"` or
 `"fuzzy"`. `score` is the fuzzy confidence. On any heal, `relocated` carries the
 element's new identity `{xpath, elementHash, fingerprint}`. The caller writes it
 back to its cached action, so the identity migrates with the site and the next run
-hits level 1 directly. `needsInference` marks the final level.
+hits level 1 directly. `needsInference` marks the final level. The daemon runs
+no action after one that needs inference. Each later action gets
+`{ok: false, skipped: true, error}`.
 
 Batch guard (design doc §6.4): after every action the daemon re-checks the page
-`revision`. If it moved (navigation, dialog, async refresh), the daemon drops the
-remaining actions and marks them `interrupted: true`. It keeps the successful results so far. `POST /act`
-needs a cached snapshot when any action uses `index` (409 otherwise). The LLM
+`revision`. If it moved (navigation, dialog, async refresh), the daemon runs none
+of the remaining actions. Each of them gets
+`{ok: false, skipped: true, interrupted: true, error}`. The action that moved the
+page keeps its own result. `POST /act` needs a cached snapshot when any action uses `index` (409 otherwise). The LLM
 side (`observe`/`extract`) is the caller's: the daemon supplies the snapshot and
 resolves indices; it does not call an LLM.
 

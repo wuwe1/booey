@@ -63,7 +63,9 @@ export interface ActionResult {
    * 跟着漂，下次直接命中，不再触发愈合）。
    */
   relocated?: { xpath: string; elementHash: string; fingerprint: ElementFingerprint };
-  /** 批量守卫中断了剩余动作。 */
+  /** 没有执行：前面的动作需要重新推理，或页面变了（此时同时带 interrupted）。 */
+  skipped?: boolean;
+  /** 前面某个动作执行后页面变了，这个动作因此被跳过。 */
   interrupted?: boolean;
   /** 定位失败、需要调用方重新推理（三级回退的最后一级）。 */
   needsInference?: boolean;

@@ -599,8 +599,9 @@ export class RelayClient {
    *
    * 四级回退：xpath → elementHash 精确（`healMethod:"exact"`）→ 指纹模糊
    * （`healMethod:"fuzzy"`）→ `needsInference`。任何愈合都带 `relocated`，调用方据此
-   * 迁移缓存。批量守卫：terminatesSequence 的动作执行后丢弃剩余；revision 变了也
-   * 中断（`interrupted: true`）。想要模糊这级，草稿里带上 `fingerprint`
+   * 迁移缓存。结果与 `drafts` 一一对应、同序：没执行的动作（前面的动作
+   * `needsInference`，或执行后 revision 变了）带 `skipped: true`，后者还带
+   * `interrupted: true`。想要模糊这级，草稿里带上 `fingerprint`
    * （按 index 时 daemon 自动填；重放时自己带）。多数情况用 `agent()` 编排器更省事。
    */
   async act(tabId: number, drafts: ActionDraft[]): Promise<ActionResult[]> {
@@ -968,14 +969,16 @@ export function summarizeActions(results: ActionResult[]): ActSummary {
   let needsInference = false;
   let interrupted = false;
   let allOk = true;
+  let ran = 0;
   for (const r of results) {
+    if (!r.skipped) ran++;
     if (r.healMethod === "exact") exact++;
     if (r.healMethod === "fuzzy") fuzzy++;
     if (r.needsInference) needsInference = true;
     if (r.interrupted) interrupted = true;
     if (!r.ok) allOk = false;
   }
-  return { allOk, ran: results.length, healed: { exact, fuzzy }, needsInference, interrupted };
+  return { allOk, ran, healed: { exact, fuzzy }, needsInference, interrupted };
 }
 
 const EMPTY_FINGERPRINT: ElementFingerprint = {
