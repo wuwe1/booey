@@ -558,7 +558,8 @@ action uses `index`, `POST /act` needs the tab's cached snapshot (409
 `NO_SNAPSHOT` otherwise), and that snapshot must be at the page's current
 `revision` (409 `STALE_SNAPSHOT` otherwise: take a new snapshot and re-infer). The
 daemon runs none of the batch in either case. A full action (`xpath` +
-`elementHash`) needs no snapshot.
+`elementHash`) needs no snapshot. The heal takes its own snapshot and does not
+replace the cached one, so an index the caller holds keeps its meaning.
 
 The LLM side (`observe`/`extract`) is the caller's: the daemon supplies the
 snapshot and resolves indices; it does not call an LLM.

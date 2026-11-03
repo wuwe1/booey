@@ -25,8 +25,8 @@ export interface ActTab {
   tabId: number;
   attached(): boolean;
   sendCdp(method: string, params: unknown): Promise<ExtResult>;
-  /** 重新拍快照（会刷新缓存）。 */
-  snapshot(): Promise<ExtResult>;
+  /** 重新拍一张快照，不动缓存（缓存属于调用方）。 */
+  captureSnapshot(): Promise<ExtResult>;
   cachedSnapshot(): Snapshot | undefined;
   revision(): number;
 }
@@ -92,7 +92,7 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
     let heal: { method: "exact" | "fuzzy"; node: NodeRecord; score?: number } | null = null;
     if (!loc) {
       // 定位失败：重新取树，先按 elementHash 精确找回，再按指纹模糊找回。
-      const r = await tab.snapshot();
+      const r = await tab.captureSnapshot();
       if (r.ok) {
         const nodes = (r.result?.nodes ?? []) as NodeRecord[];
         let node: NodeRecord | undefined = nodes.find((n) => n.elementHash === action.elementHash);

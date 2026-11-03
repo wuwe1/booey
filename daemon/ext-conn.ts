@@ -631,6 +631,16 @@ export class ExtConn {
    * dirty 事件 bump 了 revision，这张照片就 stale 了。
    */
   async snapshot(tabId: number): Promise<ExtResult> {
+    const r = await this.captureSnapshot(tabId);
+    if (r.ok) this.snapshots.set(tabId, { revision: r.result.revision, snapshot: r.result });
+    return r;
+  }
+
+  /**
+   * 拍一张快照但不进缓存。L3 的愈合用它：缓存是调用方拿 index 时看到的那张，
+   * 换掉它会让调用方手上的 index 指向别的元素。
+   */
+  async captureSnapshot(tabId: number): Promise<ExtResult> {
     if (!this.attachedTabs.has(tabId))
       throw httpError(409, `tab ${tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
     // 主 frame 是 frameOrdinal 0；session 池里的每个 OOPIF 各占一个 frame，带着
@@ -649,9 +659,7 @@ export class ExtConn {
     if (!r.ok) return r;
     const prev = this.snapshots.get(tabId)?.snapshot;
     const prevIds = prev ? new Set(prev.nodes.map((n) => n.id)) : undefined;
-    const snap = buildSnapshot(r.result?.frames ?? [], revision, prevIds);
-    this.snapshots.set(tabId, { revision, snapshot: snap });
-    return { ok: true, result: snap };
+    return { ok: true, result: buildSnapshot(r.result?.frames ?? [], revision, prevIds) };
   }
 
   /**

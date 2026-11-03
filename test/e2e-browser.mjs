@@ -157,6 +157,12 @@ try {
     JSON.stringify(await clicked()),
   );
   ok("...by healing, not by trusting level 1", moved[0].healed === true, JSON.stringify(moved[0]));
+  const cachedB = (await relay.snapshotRead(l3.tabId)).snapshot.selectorMap[idxB];
+  ok(
+    "...and the cached snapshot still maps that index to Add B",
+    cachedB?.name === "Add B",
+    cachedB?.name,
+  );
 } finally {
   await ctx?.close().catch(() => {});
   await daemon.close();

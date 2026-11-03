@@ -110,7 +110,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       tabId,
       attached: () => conn.attachedTabs.has(tabId),
       sendCdp: (method, params) => conn.sendCdp(tabId, method, params),
-      snapshot: () => conn.snapshot(tabId),
+      captureSnapshot: () => conn.captureSnapshot(tabId),
       cachedSnapshot: () => conn.snapshots.get(tabId)?.snapshot,
       revision: () => conn.pageState.get(tabId)?.revision ?? 0,
     };

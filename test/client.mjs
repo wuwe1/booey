@@ -392,6 +392,11 @@ try {
     JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
     '["add-cart"]',
   );
+  chk(
+    "the heal leaves the caller's cached snapshot alone: index 1 still means add-cart",
+    (await relay.snapshotRead(1001)).snapshot.selectorMap[1]?.attrs.id,
+    "add-cart",
+  );
   await relay.send(1001, "Test.page", { name: "base" });
 
   // An index means something only against the snapshot it came from.
