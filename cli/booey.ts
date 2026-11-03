@@ -458,11 +458,22 @@ const cmds: Record<string, () => Promise<void>> = {
             "BEFORE the traffic you want to capture (subscriptions are not retroactive)",
         );
       }
-      const parts = [`tabId=${tabId}`];
-      if (flags.filter) parts.push(`filter=${encodeURIComponent(flags.filter)}`);
+      let urlRe: RegExp | null = null;
+      if (flags.filter) {
+        try {
+          urlRe = new RegExp(flags.filter);
+        } catch (e) {
+          fail(`net list: --filter is not a valid regex: ${(e as Error).message}`);
+        }
+      }
+      const parts = [`tabId=${tabId}`, `filter=${encodeURIComponent("^Network\\.")}`];
       if (flags.since) parts.push(`since=${encodeURIComponent(flags.since)}`);
       const body = ensureOk(await get(`/events${browserQuery(parts.join("&"))}`), "net list");
-      const requests = aggregateRequests(body.events || []);
+      // Filter whole requests by URL, after the events are folded together: the
+      // event that carries the URL need not be the one that matched.
+      const requests = aggregateRequests(body.events || []).filter(
+        (r) => !urlRe || (r.url != null && urlRe.test(r.url)),
+      );
       if (body.truncated) {
         process.stderr.write(
           `warning: the event ring overwrote ${body.dropped} events on tab ${tabId} before this pull — the list below has holes\n`,
@@ -688,6 +699,7 @@ function aggregateRequests(events: any[]): any[] {
       r.status = p.response?.status;
       r.mimeType = p.response?.mimeType;
       r.statusText = p.response?.statusText;
+      r.url ??= p.response?.url;
     } else if (ev.method === "Network.loadingFinished") {
       r.encodedDataLength = p.encodedDataLength;
       r.t1 = ev.ts;
@@ -731,7 +743,7 @@ TABS / ATTACH        (add --browser <id|label> when >1 browser is connected)
 
 INSPECT
   booey eval <tabId> <js> [--await]
-  booey net <tabId> list [--filter <re>] [--since <seq>]
+  booey net <tabId> list [--filter <url-re>] [--since <seq>]
   booey net <tabId> body <requestId>
   booey net <tabId> clear
   booey screenshot <tabId> [<path>]

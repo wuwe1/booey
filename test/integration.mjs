@@ -220,6 +220,27 @@ try {
     "Network.responseReceived",
   );
 
+  // `net list --filter` filters requests by URL, which is what a caller means.
+  const netList = (...a) => JSON.parse(cli("net", "1001", "list", ...a, "--browser", "shopee-A"));
+  const byUrl = netList("--filter", "get_product_extensive");
+  chk(
+    "CLI net list --filter matches the request URL",
+    byUrl.requests.length === 1 && byUrl.requests[0].url.includes("get_product_extensive"),
+    true,
+  );
+  chk(
+    "...and drops requests whose URL does not match",
+    netList("--filter", "no-such-api").requests.length,
+    0,
+  );
+  const held = (await jget("/events?browser=shopee-A&tabId=1001")).body.events;
+  const sent = held.findLast((e) => e.method === "Network.requestWillBeSent");
+  chk(
+    "CLI net list takes the URL from the response when requestWillBeSent is not in view",
+    netList("--since", String(sent.seq)).requests[0]?.url,
+    "https://seller.shopee.tw/api/v3/opt/mpsku/list/v2/get_product_extensive_info",
+  );
+
   // An event that lands for a tab nobody attached (a late one, after a detach)
   // must not bring that tab's state back.
   for (const ev of [

@@ -763,7 +763,7 @@ booey attach <tabId> [--events nav,net] [--browser <id|label>]
 booey detach <tabId> [--browser <id|label>]
 booey events show|subscribe <tabId> [<selectors>]
 booey eval <tabId> <js> [--await] [--browser <id|label>]
-booey net <tabId> {list|body|clear} [--filter <re>] [--since <seq>] [<requestId>] [--browser <id|label>]
+booey net <tabId> {list|body|clear} [--filter <url-re>] [--since <seq>] [<requestId>] [--browser <id|label>]
 booey screenshot <tabId> [<path>] [--browser <id|label>]
 booey nav <tabId> <url> [--browser <id|label>]
 booey reload|back|forward <tabId> [--browser <id|label>]
@@ -782,6 +782,11 @@ booey doctor                                  # daemon + extension + protocol-ve
 `reload`, `back`, and `forward` go through `/send` (`Page.reload`, and
 `Page.getNavigationHistory` + `Page.navigateToHistoryEntry`), so the tab must be
 attached first, the same as `nav`.
+
+`booey net list` folds the tab's `Network.*` events into one record per request.
+`--filter` is a regex on the request URL. The URL comes from
+`requestWillBeSent`, or from `responseReceived` when the ring no longer holds the
+former. (`GET /events?filter=` stays a regex on the event method.)
 
 `booey act` uses the daemon's cached snapshot (run `booey snapshot <tabId>` first,
 or pass `--snapshot` to refresh one now). The single-action form takes everything

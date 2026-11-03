@@ -195,7 +195,12 @@ function pushFakeEvents(tabId: number): void {
     });
     emit("Network.responseReceived", {
       requestId: "REQ-001",
-      response: { status: 200, statusText: "OK", mimeType: "application/json" },
+      response: {
+        url: "https://seller.shopee.tw/api/v3/opt/mpsku/list/v2/get_product_extensive_info",
+        status: 200,
+        statusText: "OK",
+        mimeType: "application/json",
+      },
     });
     emit("Network.loadingFinished", { requestId: "REQ-001", encodedDataLength: 4321 });
     // Never subscribed by any preset: proves the filter drops rather than that
