@@ -14,7 +14,7 @@
 // daemon address multiple browsers. Do NOT bake an id into the build — the
 // extension build id is identical across browsers and can't tell them apart.
 
-const PROTOCOL_VERSION = 6;
+const PROTOCOL_VERSION = 7;
 const DEFAULT_PORT = 9224; // must match daemon/config.mjs; 9223 is the legacy v1 relay
 importScripts("port.js"); // resolvePort(config, fallback)
 const RECONNECT_BASE_MS = 1_000;
@@ -276,7 +276,11 @@ async function sendHelloToDaemon() {
 
 async function listTabsForDaemon() {
   const tabs = await new Promise((r) => chrome.tabs.query({}, r));
-  return tabs.map((t) => ({ tabId: t.id, url: t.url || "", title: t.title || "" }));
+  return tabs.map(tabInfo);
+}
+
+function tabInfo(t) {
+  return { tabId: t.id, url: t.url || "", title: t.title || "" };
 }
 
 // Coalesced: chrome.tabs.onUpdated fires on every title change, and each push
@@ -324,15 +328,27 @@ async function handleDaemonMessage(raw) {
 
 async function runCommand(m) {
   switch (m.type) {
-    case "list-tabs":
+    case "tabs.list":
       return { tabs: await listTabsForDaemon() };
-    case "open-tab": {
+    case "tabs.open": {
       // active:false is the point. Chrome activates and foregrounds any tab
       // opened via a page's window.open (it counts as a user gesture), which
       // interrupts whoever is actually using the browser. chrome.tabs.create is
       // an extension API: no debugger attachment needed, and no focus stolen.
       const t = await chrome.tabs.create({ url: m.url, active: false });
-      return { tab: { tabId: t.id, url: t.url || "", title: t.title || "" } };
+      return { tab: tabInfo(t) };
+    }
+    case "tabs.close":
+      // An attached tab also fires chrome.debugger.onDetach (target_closed),
+      // which sends the daemon its `detached` push.
+      await chrome.tabs.remove(m.tabId);
+      return {};
+    case "tabs.activate": {
+      // Selecting a tab in its window is quiet. Raising the window takes OS focus
+      // from whatever the human is doing, so that is opt-in.
+      const t = await chrome.tabs.update(m.tabId, { active: true });
+      if (m.focus === true) await chrome.windows.update(t.windowId, { focused: true });
+      return { tab: tabInfo(t) };
     }
     case "attach": {
       await attach(m.tabId);
@@ -456,6 +472,10 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId;
   attachedTabs.delete(tabId);
+  // The domains died with the session. Left in place, a reattach would diff
+  // against them and skip the enable calls it needs.
+  subs.delete(tabId);
+  enabledDomains.delete(tabId);
   log(`debugger detached from tab ${tabId}: ${reason}`);
   sendToDaemon({ type: "detached", tabId, reason: String(reason) });
 });

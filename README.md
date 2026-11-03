@@ -79,7 +79,8 @@ Each release states its protocol in `package.json` → `booey.protocolVersion`:
 
 | package | protocol |
 |---|---|
-| 1.x | v6 |
+| 1.x, 2.x | v6 |
+| 3.x | v7 |
 
 Then load the extension **in each browser**. It cannot ride along with npm,
 because Chrome needs a human to point at a directory:
@@ -132,6 +133,11 @@ npx booey eval 1734 "document.title" --browser shopee-A
 
 # 4. another browser, in parallel — independent scheduler
 npx booey eval 980 "location.href" --browser shopee-B
+
+# 5. manage tabs (no attach needed): open in the background, select, close
+npx booey open https://example.com/ --browser shopee-A   # → {"tabId":1801, …}
+npx booey activate 1801 --browser shopee-A               # --focus also raises the window
+npx booey close 1801 --browser shopee-A
 ```
 
 When only **one** browser is connected, `--browser` is optional. Set
@@ -199,7 +205,7 @@ Package entry points:
 
 ## Docs
 
-- [`docs/SPEC.md`](docs/SPEC.md) — protocol v6: the WS/HTTP contract, the
+- [`docs/SPEC.md`](docs/SPEC.md) — protocol v7: the WS/HTTP contract, the
   concurrency model, event subscriptions, sessions, the page model, actions, and
   the error codes.
 - [`docs/booey-design.md`](docs/booey-design.md) — why it is shaped this way, with

@@ -312,7 +312,7 @@ try {
     "id" in (await sendA(1001, "Runtime.evaluate", {})).body,
     false,
   );
-  chk("status version", (await jget("/status")).body.version, 6);
+  chk("status version", (await jget("/status")).body.version, 7);
 
   // ---- v6: snapshot (page model) ----
   const snap = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
@@ -327,6 +327,56 @@ try {
     snap.body.result.nodes.length,
   );
 
+  // ---- v7: tab operations ----
+  const tabIdsA = async () => (await jget("/tabs?browser=shopee-A")).body.tabs.map((t) => t.tabId);
+  const opened = await jpost("/tabs/open", { browser: "shopee-A", url: "https://example.com/new" });
+  const newTab = opened.body.result.tab;
+  chk("tabs/open answers the new tab", newTab.url, "https://example.com/new");
+  chk("opened tab appears in /tabs", (await tabIdsA()).includes(newTab.tabId), true);
+  const activated = await jpost("/tabs/activate", { browser: "shopee-A", tabId: newTab.tabId });
+  chk("tabs/activate returns the tab", activated.body.result.tab.tabId, newTab.tabId);
+
+  await jpost("/attach", { browser: "shopee-A", tabId: newTab.tabId });
+  const wedged = sendA(newTab.tabId, "Test.noReply", {});
+  await wait(20);
+  t = now();
+  const closed = await jpost("/tabs/close", { browser: "shopee-A", tabId: newTab.tabId });
+  chk("tabs/close does not queue behind the tab's wedged command", msSince(t) < 250, true);
+  chk("tabs/close answers {ok:true}", JSON.stringify(closed.body), '{"ok":true}');
+  const afterClose = await sendA(newTab.tabId, "Runtime.evaluate", {});
+  chk(
+    "send right after close is 409 TAB_NOT_ATTACHED, before the ext's detached push",
+    `${afterClose.status} ${afterClose.body.code}`,
+    "409 TAB_NOT_ATTACHED",
+  );
+  const browserA = (await jget("/browsers")).body.browsers.find((b) => b.label === "shopee-A");
+  chk("closed tab leaves the attached list", browserA.attached.includes(newTab.tabId), false);
+  const wedgedR = await wedged;
+  chk(
+    "closing fails the tab's in-flight command as detached",
+    `${wedgedR.status} ${wedgedR.body.code}`,
+    "409 TAB_DETACHED",
+  );
+  chk("closed tab leaves /tabs", (await tabIdsA()).includes(newTab.tabId), false);
+  for (const op of ["close", "activate"]) {
+    const r = await jpost(`/tabs/${op}`, { browser: "shopee-A", tabId: 4242 });
+    chk(
+      `tabs/${op} of an unknown id is 404 TAB_NOT_FOUND`,
+      `${r.status} ${r.body.code} ${r.body.retriable}`,
+      "404 TAB_NOT_FOUND false",
+    );
+  }
+  chk(
+    "tabs/open without url is 400",
+    (await jpost("/tabs/open", { browser: "shopee-A" })).status,
+    400,
+  );
+  chk(
+    "/open-tab is gone",
+    (await jpost("/open-tab", { browser: "shopee-A", url: "https://example.com/" })).status,
+    404,
+  );
+
   // CLI layer
   chkc("CLI eval A", cli("eval", "1001", "x", "--browser", "shopee-A"), "shopee-A (mock)");
   chkc("CLI browsers lists B", cli("browsers"), "shopee-B");
@@ -339,6 +389,31 @@ try {
   );
   chkc("CLI page shows revision", cli("page", "1001", "--browser", "shopee-A"), "revision");
   chkc("CLI act clicks by index", cli("act", "1001", "1 click", "--browser", "shopee-A"), "click");
+
+  const cliTab = JSON.parse(cli("open", "https://example.com/cli", "--browser", "shopee-A"));
+  chk("CLI open prints the new tab", cliTab.url, "https://example.com/cli");
+  chkc(
+    "CLI activate prints the tab",
+    cli("activate", String(cliTab.tabId), "--focus", "--browser", "shopee-A"),
+    `"tabId":${cliTab.tabId}`,
+  );
+  chkc("CLI close", cli("close", String(cliTab.tabId), "--browser", "shopee-A"), '"ok":true');
+  chk("CLI close removed the tab", (await tabIdsA()).includes(cliTab.tabId), false);
+  chkc(
+    "CLI reload sends Page.reload",
+    cli("reload", "1001", "--browser", "shopee-A"),
+    "Page.reload",
+  );
+  chkc(
+    "CLI back goes to the previous history entry",
+    cli("back", "1001", "--browser", "shopee-A"),
+    '"sawEntryId":11',
+  );
+  chkc(
+    "CLI forward goes to the next history entry",
+    cli("forward", "1001", "--browser", "shopee-A"),
+    '"sawEntryId":13',
+  );
 
   // same-id reconnect keeps identity (kicks stale, updates label)
   spawnNode(["daemon/test-mock-ext.ts", String(PORT), "browser-A", "shopee-A-renamed"]);

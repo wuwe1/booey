@@ -91,6 +91,15 @@ dist/               build output, gitignored, publish only
   is in `UNORDERED_CDP_METHODS` (`daemon/config.ts`). A command is ordered by
   default. Add a method to that list only if it is a pure read with no focus,
   input, or navigation effect. Do not add a shared or global command queue.
+- **Tab operations use `chrome.tabs`, not the debugger.** `POST /tabs/<op>`
+  (open, close, activate) routes through the `TAB_OPS` table in
+  `daemon/create.ts`. Add an op there and as a `tabs.<op>` case in the
+  extension's `runCommand`; do not grow the POST if-chain. The `tabs.*` wire
+  commands run on the browser lane even when they name a tab, so a close never
+  waits behind a hung command in that tab. A successful close drops the tab's
+  state at once (`ExtConn.dropTab`) and does not wait for the `detached` push.
+  The extension maps nothing: the daemon turns Chrome's `No tab with id: N.` into
+  a 404 `TAB_NOT_FOUND` where it reads responses (`ExtConn._onMessage`).
 - **Every command carries a message id.** `_settle(id, …)` is the one exit path
   for a command in flight (response, timeout, detach, disconnect). The daemon
   drops a response that quotes a retired id. That is what makes it safe to give up
@@ -125,7 +134,7 @@ dist/               build output, gitignored, publish only
   by that field (`RelayError` vs `PageJsError` in `clients/ts`).
 - **`/tabs?fresh=0` must not round-trip to the extension.** It returns the tab list
   the extension last pushed. The mock adds an extra tab only on a real
-  `list-tabs`, which keeps that assertion honest.
+  `tabs.list`, which keeps that assertion honest.
 
 ## Distribution
 
@@ -178,7 +187,7 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=58` (protocol) and `PASS=93`
+`npm test` runs two suites in order. Expect `PASS=78` (protocol) and `PASS=99`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=13`) because it builds a tarball — see
 Distribution. `npm run test:unit` runs the pure-function unit tests.
@@ -187,21 +196,25 @@ Distribution. `npm run test:unit` runs the pure-function unit tests.
 asserts multi-browser addressing (by id and by label), the error codes (400
 ambiguous, 404 unknown, 409 not-attached), event-cache isolation, the three
 concurrency levels, response pairing across a give-up, detach-cancels-inflight,
-event subscription and filtering, the `/events` cursor, the CLI round-trip, and
-same-id reconnect.
+event subscription and filtering, the `/events` cursor, the tab operations
+(open, close, activate, 404 `TAB_NOT_FOUND`), the CLI round-trip, and same-id
+reconnect.
 
 The daemon under test uses `BOOEY_CMD_TIMEOUT_MS=500` (give-up path) and
 `BOOEY_EVENT_CACHE_CAP=4` (ring truncation), so both are reachable in the suite.
 The timing assertions have teeth, checked by mutation: an empty
 `UNORDERED_CDP_METHODS` fails "intra-tab reads overlap"; positional response
 pairing fails "next command gets its OWN answer"; removing the extension-side
-event filter fails "unsubscribed method never crosses the wire". Keep them that
-way. An assertion that passes under the bug it names is worse than none.
+event filter fails "unsubscribed method never crosses the wire"; putting
+`tabs.*` on the tab lane fails "tabs/close does not queue behind the tab's wedged
+command"; dropping `dropTab` from `closeTab` fails "send right after close is 409
+TAB_NOT_ATTACHED". Keep them that way. An assertion that passes under the bug it names is worse than none.
 
 Mock-ext test hooks: a method with a numeric `params.ms` answers after that
 delay, but it does not change what it answers. So a test can time a real method
 with its real ordered/unordered class. `Test.noReply` never answers.
-`Test.detach` pushes `detached` and never answers. The mock runs the same
+`Test.detach` pushes `detached` and never answers. `tabs.close` of an attached
+tab pushes `detached` 50ms after it answers, the worst order Chrome allows. The mock runs the same
 subscription filter as the real extension (or the filter tests assert nothing). It
 re-emits its event burst on every subscription change, so a test can advance the
 `/events` cursor without a reattach.
@@ -247,7 +260,8 @@ re-emits its event burst on every subscription change, so a test can advance the
 ## Gotchas
 
 - **`/send` needs the tab attached first.** If it is not, you get a 409. Attach
-  before you eval.
+  before you eval. The CLI's `nav`, `reload`, `back`, and `forward` go through
+  `/send` too. The `/tabs/*` operations need no attach.
 - **The page `revision` sees only what is subscribed.** An unsubscribed dirtying
   event never reaches the daemon, so `nav` alone under-reports document swaps.
   Never present the revision as more precise than the subscription allows.

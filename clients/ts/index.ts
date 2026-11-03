@@ -30,6 +30,7 @@ export type RelayErrorCode =
   | "EXT_DISCONNECTED" // the browser went away mid-command
   | "TAB_NOT_ATTACHED" // attach before sending
   | "TAB_DETACHED" // the debugger was taken away (DevTools opened, tab closed)
+  | "TAB_NOT_FOUND" // no tab with that id (closed, or never existed)
   | "TIMEOUT" // no answer within the command budget
   | "BAD_REQUEST"
   | "NOT_FOUND"
@@ -432,9 +433,9 @@ export class RelayClient {
    * that is why "already logged in" survives.
    */
   async openTab(url: string, opts: { timeoutMs?: number } = {}): Promise<TabInfo> {
-    const r = await this.req<{ ok: true; result: { tab: TabInfo } }>("POST", "/open-tab", { url });
+    const r = await this.req<{ ok: true; result: { tab: TabInfo } }>("POST", "/tabs/open", { url });
     const tab = r.result?.tab;
-    if (!tab) throw new RelayError(`open-tab returned no tab for ${url}`, "INTERNAL", false);
+    if (!tab) throw new RelayError(`tabs/open returned no tab for ${url}`, "INTERNAL", false);
 
     // chrome.tabs.create returns before navigation, so the URL is usually still
     // blank at this instant. Wait for the extension to report the real one.
@@ -459,6 +460,25 @@ export class RelayClient {
     } catch {
       return await this.openTab(openUrl);
     }
+  }
+
+  /** Close a tab. An attached tab is detached with it. */
+  async closeTab(tabId: number): Promise<void> {
+    await this.req("POST", "/tabs/close", { tabId });
+  }
+
+  /**
+   * Make a tab the selected one in its window.
+   *
+   * @param opts.focus also raise the window. Off by default, because it takes OS
+   *   focus from whoever is using the browser.
+   */
+  async activateTab(tabId: number, opts: { focus?: boolean } = {}): Promise<TabInfo> {
+    const r = await this.req<{ ok: true; result: { tab: TabInfo } }>("POST", "/tabs/activate", {
+      tabId,
+      ...(opts.focus === undefined ? {} : { focus: opts.focus }),
+    });
+    return r.result.tab;
   }
 
   // ---- attachment ----

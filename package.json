@@ -1,6 +1,6 @@
 {
   "name": "@wuwe1/booey",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
   "description": "Booey — a thin agent that drives any number of already-logged-in local browsers from one process, over a chrome.debugger extension (multi-browser CDP relay). See docs/SPEC.md.",
   "keywords": [
@@ -68,7 +68,7 @@
     "ws": "^8.18.0"
   },
   "booey": {
-    "protocolVersion": 6
+    "protocolVersion": 7
   },
   "engines": {
     "node": ">=22.18"

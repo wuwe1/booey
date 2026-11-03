@@ -2,8 +2,8 @@
 
 import { httpError } from "./http-error.ts";
 
-export const PROTOCOL_VERSION = 6; // bumped from 5: snapshot command returns the three trees (see SPEC.md)
-export const DEFAULT_PORT = 9224; // 9223 is used by the legacy v1 relay in listo; keep them separate
+export const PROTOCOL_VERSION = 7; // bumped from 6: tabs.* commands (open/close/activate/list), see SPEC.md
+export const DEFAULT_PORT = 9224; // 9223 is the legacy v1 relay's port; keep them separate
 
 /**
  * Parse a positive-finite number from the environment, falling back

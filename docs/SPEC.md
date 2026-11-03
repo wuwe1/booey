@@ -1,4 +1,4 @@
-# Booey SPEC (protocol v6)
+# Booey SPEC (protocol v7)
 
 This is the contract between the three segments: daemon, extension, and CLI. It
 covers only the contract — the message schema, the HTTP endpoints, the error
@@ -153,13 +153,13 @@ decisions.
 ### Hello (first message after connect, required)
 
 ```js
-{ type: "hello", version: 6, id: "<browserId>", label: "<string>", tabs: [{ tabId, url, title }, ...] }
+{ type: "hello", version: 7, id: "<browserId>", label: "<string>", tabs: [{ tabId, url, title }, ...] }
 ```
 
 Here `id` is the **browserId** (a string). It is not the numeric message id on
 commands.
 
-`version` must equal `6`, and `id` must be a non-empty string. If not, the daemon
+`version` must equal `7`, and `id` must be a non-empty string. If not, the daemon
 closes with code `4000` (version/id mismatch), and the extension stops
 reconnecting. `label` may be `""`. A second hello on the same connection is
 allowed (for example, after the user edits the label) and updates the label in
@@ -172,10 +172,29 @@ place.
 { id, type: "attach",     tabId, events: [selector] }
 { id, type: "events.set", tabId, events: [selector] }  // replace the subscription
 { id, type: "detach",     tabId }
-{ id, type: "list-tabs" }
 { id, type: "snapshot",   tabId, frames: [{frameOrdinal, sessionId?}] }  // fetch the three trees
+{ id, type: "tabs.list" }                          // → { tabs: [{tabId, url, title}] }
+{ id, type: "tabs.open",     url }                 // → { tab }
+{ id, type: "tabs.close",    tabId }               // → {}
+{ id, type: "tabs.activate", tabId, focus? }       // → { tab }
 { type: "ping" }                                   // push: no id, answered by `pong`
 ```
+
+The `tabs.*` commands use `chrome.tabs`, not `chrome.debugger`. They need no
+attachment, and they run on the browser's lane, not the tab's lane, even when
+they name a tab. So a close does not wait behind a command that hangs in that
+tab.
+
+- `tabs.open` calls `chrome.tabs.create({url, active: false})`.
+- `tabs.close` calls `chrome.tabs.remove`. If the tab is attached, Chrome also
+  detaches the debugger, and the extension sends `detached` (`target_closed`).
+  Chrome does not order that push against the response.
+- `tabs.activate` calls `chrome.tabs.update(tabId, {active: true})`. This
+  selects the tab in its window. Only `focus: true` also calls
+  `chrome.windows.update(windowId, {focused: true})`, because that takes OS focus
+  from the person who uses the browser.
+
+An unknown `tabId` fails with Chrome's own message, `No tab with id: N.`
 
 `params` may be omitted (treated as `{}`). The extension ignores a command
 without an `id`. `attach` and `events.set` answer with
@@ -191,7 +210,7 @@ re-push the same state is free and repairs drift after a reconnect.
 { id, ok: false, error: { message } }          // chrome.debugger error, no code
 
 // pushes (no corresponding request)
-{ type: "hello", version: 6, id, label, tabs }
+{ type: "hello", version: 7, id, label, tabs }
 { type: "event", tabId, method, params, sessionId? }   // sessionId ⇒ from an OOPIF/worker
 { type: "tabs-changed", tabs: [...] }
 { type: "detached", tabId, reason }
@@ -237,7 +256,9 @@ POST /act            {browser?, tabId, actions:[{index?, method, args?, xpath?, 
                                                  → { ok: true, result:{ results:[ActionResult] } }
 GET  /sessions?browser=<>&tabId=N                → { tabId, sessions: [{sessionId, targetId, type, url, openedAt}] }
 POST /sessions/enable  {browser?, tabId}         → { ok: true, result:{ sessions } }
-POST /open-tab      {browser?, url}              → { ok: true, result:{tab} }
+POST /tabs/open     {browser?, url}              → { ok: true, result:{tab} }
+POST /tabs/close    {browser?, tabId}            → { ok: true }
+POST /tabs/activate {browser?, tabId, focus?}    → { ok: true, result:{tab} }
 POST /attach        {browser?, tabId, events?, sessions?}
                                                  → { ok: true, result:{events, enabled, failed, sessions?} }
 POST /detach        {browser?, tabId}            → { ok: true }
@@ -254,10 +275,23 @@ POST /events/clear  {browser?, tabId}            → { ok: true }
 
 `fresh=0` on `/tabs` returns the snapshot the extension pushes on every tab
 change, instead of a round-trip to it. This is one fewer hop, and up to one
-debounce interval stale. `/open-tab` uses `chrome.tabs.create({active:false})`.
-CDP has no browser-level target creation that a per-tab attachment can reach, and
-a tab opened by a page's `window.open` gets foregrounded, which interrupts the
-user.
+debounce interval stale.
+
+`/tabs/*` are the tab operations. They need no `/attach`.
+
+- `/tabs/open` opens a background tab. CDP has no browser-level target creation
+  that a per-tab attachment can reach. A tab that a page's `window.open` opens
+  comes to the foreground, which interrupts the user.
+- `/tabs/close` closes the tab. If the tab is attached, the daemon drops that
+  tab's state when the close succeeds: the attachment, the subscription, the
+  event cache, the revision, the sessions, and the snapshot. It does not wait for
+  the `detached` push. A command in flight on that tab fails with
+  `TAB_DETACHED`. The next `/send` to that tab gets `TAB_NOT_ATTACHED`.
+- `/tabs/activate` selects the tab in its window. It does not raise the window
+  unless `focus` is `true`.
+
+An unknown `tabId` on `/tabs/close` or `/tabs/activate` is a 404
+`TAB_NOT_FOUND`.
 
 `timeoutMs` on `/send` overrides `CMD_TIMEOUT_MS` for one command.
 
@@ -536,6 +570,7 @@ Every error response carries three fields:
 | `EXT_DISCONNECTED` | 503 | the browser went away mid-command | ✓ |
 | `TAB_NOT_ATTACHED` | 409 | `/send` or subscribe before `/attach` | |
 | `TAB_DETACHED` | 409 | debugger taken away (DevTools opened, tab closed) | ✓ |
+| `TAB_NOT_FOUND` | 404 | no tab with that id (`/tabs/close`, `/tabs/activate`) | |
 | `TIMEOUT` | 504 | no answer within the command budget | ✓ |
 | `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex | |
 | `NOT_FOUND` | 404 | unknown path | |
@@ -672,6 +707,9 @@ booey daemon start|stop|status [--port 9224]
 booey browsers                                # list connected browsers
 
 booey tabs [--browser <id|label>]
+booey open <url> [--browser <id|label>]                 # background tab
+booey close <tabId> [--browser <id|label>]
+booey activate <tabId> [--focus] [--browser <id|label>]
 booey attach <tabId> [--events nav,net] [--browser <id|label>]
 booey detach <tabId> [--browser <id|label>]
 booey events show|subscribe <tabId> [<selectors>]
@@ -679,6 +717,7 @@ booey eval <tabId> <js> [--await] [--browser <id|label>]
 booey net <tabId> {list|body|clear} [--filter <re>] [--since <seq>] [<requestId>] [--browser <id|label>]
 booey screenshot <tabId> [<path>] [--browser <id|label>]
 booey nav <tabId> <url> [--browser <id|label>]
+booey reload|back|forward <tabId> [--browser <id|label>]
 booey page <tabId> [--browser <id|label>]
 booey send <tabId> <Method> [<params-json>] [--browser <id|label>]
 
@@ -690,6 +729,10 @@ booey act <tabId> --json '[{index, method, args?}]' [--snapshot] [--browser <id|
 booey ext path|zip [<out.zip>]                # locate / package the extension
 booey doctor                                  # daemon + extension + protocol-version check
 ```
+
+`reload`, `back`, and `forward` go through `/send` (`Page.reload`, and
+`Page.getNavigationHistory` + `Page.navigateToHistoryEntry`), so the tab must be
+attached first, the same as `nav`.
 
 `booey act` uses the daemon's cached snapshot (run `booey snapshot <tabId>` first,
 or pass `--snapshot` to refresh one now). The single-action form takes everything

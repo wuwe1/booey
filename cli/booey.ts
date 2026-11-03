@@ -46,7 +46,7 @@ function parseArgs(argv: string[]): { args: string[]; flags: Record<string, any>
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith("--")) {
           // known boolean flags don't consume the next token
-          if (a === "--await" || a === "--pretty" || a === "--snapshot" || a === "--full") {
+          if (["--await", "--pretty", "--snapshot", "--full", "--focus"].includes(a)) {
             flags[a.slice(2)] = true;
           } else {
             flags[a.slice(2)] = next;
@@ -338,6 +338,23 @@ const cmds: Record<string, () => Promise<void>> = {
     out(ensureOk(r, "tabs").tabs || []);
   },
 
+  async open() {
+    const url = args[1];
+    if (!url) fail("open: expected <url>");
+    out(ensureOk(await post("/tabs/open", withBrowser({ url })), "open").result.tab);
+  },
+
+  async close() {
+    const tabId = numArg(1, "tabId");
+    out(ensureOk(await post("/tabs/close", withBrowser({ tabId })), "close"));
+  },
+
+  async activate() {
+    const tabId = numArg(1, "tabId");
+    const body = withBrowser({ tabId, focus: flags.focus === true });
+    out(ensureOk(await post("/tabs/activate", body), "activate").result.tab);
+  },
+
   async attach() {
     const tabId = numArg(1, "tabId");
     const events = flags.events
@@ -531,6 +548,19 @@ const cmds: Record<string, () => Promise<void>> = {
     out(ensureOk(r, "nav"));
   },
 
+  async reload() {
+    const tabId = numArg(1, "tabId");
+    out(ensureOk(await post("/send", withBrowser({ tabId, method: "Page.reload" })), "reload"));
+  },
+
+  async back() {
+    await historyStep("back", -1);
+  },
+
+  async forward() {
+    await historyStep("forward", 1);
+  },
+
   async send() {
     const tabId = numArg(1, "tabId");
     const method = args[2];
@@ -608,6 +638,24 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 };
 
+/** CDP has no back/forward command; step through the tab's history list instead. */
+async function historyStep(ctx: string, delta: number): Promise<void> {
+  const tabId = numArg(1, "tabId");
+  const h = ensureOk(
+    await post("/send", withBrowser({ tabId, method: "Page.getNavigationHistory" })),
+    ctx,
+  );
+  if (h.ok === false) fail(`${ctx}: ${h.error?.message}`);
+  const entry = h.result.entries[h.result.currentIndex + delta];
+  if (!entry) fail(`${ctx}: no history entry to go ${ctx} to`);
+  const params = { entryId: entry.id };
+  const r = await post(
+    "/send",
+    withBrowser({ tabId, method: "Page.navigateToHistoryEntry", params }),
+  );
+  out(ensureOk(r, ctx));
+}
+
 function numArg(i: number, name: string): number {
   const v = Number(args[i]);
   if (!Number.isFinite(v)) fail(`expected <${name}> as 1st arg`);
@@ -672,6 +720,9 @@ BROWSERS
 
 TABS / ATTACH        (add --browser <id|label> when >1 browser is connected)
   booey tabs
+  booey open <url>                     # new background tab; prints {tabId, url, title}
+  booey close <tabId>                  # also detaches it
+  booey activate <tabId> [--focus]     # select it in its window; --focus also raises the window
   booey attach <tabId> [--events nav,net]     # default: nav (Page lifecycle)
   booey detach <tabId>
   booey events show <tabId>
@@ -685,6 +736,9 @@ INSPECT
   booey net <tabId> clear
   booey screenshot <tabId> [<path>]
   booey nav <tabId> <url>
+  booey reload <tabId>
+  booey back <tabId>
+  booey forward <tabId>
   booey page <tabId>                   # tab revision / url / attached
 
 PAGE MODEL (L2) / ACTIONS (L3)

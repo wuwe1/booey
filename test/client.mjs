@@ -92,6 +92,29 @@ try {
   );
   chk("findTab", (await relay.findTab(/seller\.shopee\.tw/)).tabId, 1001);
 
+  // ---- tab operations ----
+  const opened = await relay.openTab("https://example.com/probe");
+  chk("openTab returns the new tab", opened.url, "https://example.com/probe");
+  chk(
+    "findOrOpenTab reuses the open one",
+    (await relay.findOrOpenTab(/example\.com\/probe/, "https://example.com/probe")).tabId,
+    opened.tabId,
+  );
+  chk("activateTab returns the tab", (await relay.activateTab(opened.tabId)).tabId, opened.tabId);
+  await relay.closeTab(opened.tabId);
+  chk(
+    "closeTab removes it from tabs()",
+    (await relay.tabs()).some((t) => t.tabId === opened.tabId),
+    false,
+  );
+  try {
+    await relay.activateTab(opened.tabId, { focus: true });
+    chk("activating a closed tab throws", false, true);
+  } catch (e) {
+    chk("...code TAB_NOT_FOUND", e.code, "TAB_NOT_FOUND");
+    chk("...not retriable", e.retriable, false);
+  }
+
   // ---- attach returns the subscription it actually installed ----
   const sub = await relay.attach(1001, { events: ["net"] });
   chk("attach reports enabled domains", sub.enabled.includes("Network"), true);

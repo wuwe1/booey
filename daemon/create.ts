@@ -17,7 +17,7 @@
 import http from "node:http";
 import { WebSocketServer } from "ws";
 import { DEFAULT_PORT, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS, PROTOCOL_VERSION } from "./config.ts";
-import { ExtConn } from "./ext-conn.ts";
+import { ExtConn, type ExtResult } from "./ext-conn.ts";
 import { httpError } from "./http-error.ts";
 import { ExtRegistry } from "./registry.ts";
 
@@ -88,6 +88,20 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     if (!Number.isFinite(n)) throw httpError(400, "tabId must be a number");
     return n;
   }
+
+  /** `POST /tabs/<op>`: chrome.tabs operations, keyed by the path's last segment. */
+  const TAB_OPS = new Map<string, (conn: ExtConn, body: any) => Promise<ExtResult>>([
+    [
+      "open",
+      (conn, body) => {
+        const openUrl = String(body.url || "");
+        if (!openUrl) throw httpError(400, "missing url");
+        return conn.openTab(openUrl);
+      },
+    ],
+    ["close", (conn, body) => conn.closeTab(num(body.tabId))],
+    ["activate", (conn, body) => conn.activateTab(num(body.tabId), body.focus === true)],
+  ]);
 
   function statusSnapshot() {
     const browsers = registry.list();
@@ -179,12 +193,8 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         const conn = registry.resolve(body.browser);
         return sendJson(res, 200, await conn.enableSessions(num(body.tabId)));
       }
-      if (path === "/open-tab") {
-        const conn = registry.resolve(body.browser);
-        const openUrl = String(body.url || "");
-        if (!openUrl) throw httpError(400, "missing url");
-        return sendJson(res, 200, await conn.openTab(openUrl));
-      }
+      const tabOp = path.startsWith("/tabs/") ? TAB_OPS.get(path.slice("/tabs/".length)) : null;
+      if (tabOp) return sendJson(res, 200, await tabOp(registry.resolve(body.browser), body));
       if (path === "/events/subscribe") {
         const conn = registry.resolve(body.browser);
         if (!Array.isArray(body.events)) throw httpError(400, "events must be an array");

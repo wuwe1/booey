@@ -53,6 +53,23 @@ import { RingBuffer } from "./ring-buffer.ts";
 /** Lane key for commands that address the browser rather than a tab. */
 const BROWSER_LANE = "browser";
 
+/**
+ * chrome.tabs reports an unknown id as "No tab with id: N." That is a bad
+ * address from the caller, not a debugger refusal, so it leaves the 200 branch.
+ */
+const TAB_NOT_FOUND_RE = /^No tab with id: \d+/;
+
+/**
+ * `tabs.*` commands go through chrome.tabs, never through the tab's debugger
+ * session, so they ride the browser lane even when they name a tab. On the tab's
+ * lane, closing a tab would queue behind a wedged command and wait out its
+ * timeout.
+ */
+function laneKey(msg: { type: string; tabId?: unknown }): number | string {
+  if (msg.type.startsWith("tabs.") || typeof msg.tabId !== "number") return BROWSER_LANE;
+  return msg.tabId;
+}
+
 export interface TabInfo {
   tabId: number;
   url: string;
@@ -246,7 +263,7 @@ export class ExtConn {
       if (!this.helloed)
         return reject(httpError(503, "extension not ready", { code: "EXT_NOT_READY" }));
       const id = this.nextMsgId++;
-      const lane = this._lane(typeof msg.tabId === "number" ? msg.tabId : BROWSER_LANE);
+      const lane = this._lane(laneKey(msg));
       const budget =
         timeoutMs != null && Number.isFinite(timeoutMs) && timeoutMs > 0
           ? timeoutMs
@@ -417,6 +434,8 @@ export class ExtConn {
     return this.callExt(msg, exclusive, opts.timeoutMs);
   }
 
+  // ---- tab operations (chrome.tabs; no debugger, no attach) ----
+
   /**
    * Open a background tab. CDP has no browser-level target creation available to
    * us — the ext attaches per tab, so `Target.createTarget` is out of reach — but
@@ -424,14 +443,31 @@ export class ExtConn {
    *
    * `active: false` is the whole point: Chrome activates and foregrounds any tab
    * opened by a user gesture, which interrupts someone actually using the
-   * browser. This is the browser lane, not a tab lane; there is no tab yet.
+   * browser.
    */
   async openTab(url: string): Promise<ExtResult> {
-    return this.callExt({ type: "open-tab", url });
+    return this.callExt({ type: "tabs.open", url });
+  }
+
+  /**
+   * Drops the tab's state here on success instead of waiting for the ext's
+   * `detached` push. Chrome does not order that push against this answer, so a
+   * caller's next command could otherwise still see the tab as attached.
+   */
+  async closeTab(tabId: number): Promise<ExtResult> {
+    const r = await this.callExt({ type: "tabs.close", tabId });
+    if (!r.ok) return r;
+    this.dropTab(tabId, `tab ${tabId} closed`);
+    return { ok: true };
+  }
+
+  /** `focus` also raises the window, which takes OS focus from the human. */
+  async activateTab(tabId: number, focus: boolean): Promise<ExtResult> {
+    return this.callExt({ type: "tabs.activate", tabId, focus });
   }
 
   async listTabs(): Promise<ExtResult> {
-    const r = await this.callExt({ type: "list-tabs" });
+    const r = await this.callExt({ type: "tabs.list" });
     if (r.ok) this.tabs = r.result?.tabs || [];
     return r;
   }
@@ -449,16 +485,19 @@ export class ExtConn {
     this.lastSeen = Date.now();
     // v3 shapes: has `id` → command response; has `type` → push. Never both.
     if (typeof m.id === "number") {
+      const failed = m.ok === false && m.error && typeof m.error === "object" && !m.error.code;
+      const tabNotFound = failed && TAB_NOT_FOUND_RE.test(String(m.error.message));
       // chrome.debugger's own failures stay a 200 + ok:false business branch
       // (they are not infra failures), but they get a code like everything else.
-      if (m.ok === false && m.error && typeof m.error === "object" && !m.error.code) {
-        m.error.code = "DEBUGGER_ERROR";
-      }
+      if (failed && !tabNotFound) m.error.code = "DEBUGGER_ERROR";
       // The wire id is how the daemon pairs the response; it means nothing to an
       // HTTP caller. Strip it here rather than leaking internal plumbing into
       // the public contract.
       const { id: _wireId, ...payload } = m;
-      if (!this._settle(m.id, (w) => w.resolve(payload))) {
+      const finish = tabNotFound
+        ? (w: Waiter) => w.reject(httpError(404, m.error.message, { code: "TAB_NOT_FOUND" }))
+        : (w: Waiter) => w.resolve(payload);
+      if (!this._settle(m.id, finish)) {
         this._log(`[${this.name}] response for retired id ${m.id} — dropping`);
       }
       return;
@@ -488,17 +527,8 @@ export class ExtConn {
         }
         return;
       case "detached":
-        if (typeof m.tabId === "number") {
-          this.attachedTabs.delete(m.tabId);
-          this.clearTabCache(m.tabId);
-          this.subscriptions.delete(m.tabId);
-          this._log(`[${this.name}] tab ${m.tabId} detached: ${m.reason || "unknown"}`);
-          // Fail this tab's work now rather than letting each command sit out its
-          // full CMD_TIMEOUT_MS. chrome.debugger does answer these (with an error)
-          // once it notices, but that can be seconds — and a caller waiting 30s on
-          // a tab the browser already took away learns nothing by waiting.
-          this.failTab(m.tabId, `tab ${m.tabId} detached: ${m.reason || "unknown"}`);
-        }
+        if (typeof m.tabId === "number")
+          this.dropTab(m.tabId, `tab ${m.tabId} detached: ${m.reason || "unknown"}`);
         return;
       case "pong":
         // The ext rides its event counters on the heartbeat. matched/filtered is
@@ -966,6 +996,19 @@ export class ExtConn {
   }
 
   // ---- lifecycle ----
+
+  /** Forget an attachment the browser ended. Idempotent. */
+  dropTab(tabId: number, reason: string): void {
+    this.attachedTabs.delete(tabId);
+    this.clearTabCache(tabId);
+    this.subscriptions.delete(tabId);
+    this._log(`[${this.name}] ${reason}`);
+    // Fail this tab's work now rather than letting each command sit out its
+    // full CMD_TIMEOUT_MS. chrome.debugger does answer these (with an error)
+    // once it notices, but that can be seconds — and a caller waiting 30s on
+    // a tab the browser already took away learns nothing by waiting.
+    this.failTab(tabId, reason);
+  }
 
   /**
    * Fail every command belonging to one tab, leaving the other lanes running.

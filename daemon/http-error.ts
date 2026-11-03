@@ -2,8 +2,8 @@
 // can throw and the HTTP layer translates code→response in one place.
 //
 // Errors also carry a machine-readable `code` and a `retriable` hint. Both are
-// ADDITIVE: the response keeps `error` as a human-readable string, because
-// callers written against earlier versions read exactly that field. The point of
+// ADDITIVE: the response keeps `error` as a human-readable string, so any caller
+// can print that field and get a readable message. The point of
 // `code` is to stop callers from pattern-matching on message text — which they
 // otherwise will, and which then breaks the moment a message is reworded.
 
@@ -51,6 +51,7 @@ export const ERROR_CODES = [
   "EXT_DISCONNECTED",
   "TAB_NOT_ATTACHED",
   "TAB_DETACHED",
+  "TAB_NOT_FOUND",
   "TIMEOUT",
   "BAD_REQUEST",
   "NOT_FOUND",

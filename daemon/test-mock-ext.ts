@@ -18,10 +18,11 @@
 //   Test.noReply          never reply
 //   Test.detach           push `detached` for the tab, then never reply
 // Every subscription change re-emits the fake event burst, so a test can advance
-// the /events cursor without reattaching.
+// the /events cursor without reattaching. tabs.* edit FAKE_TABS for real, and
+// tabs.close of an attached tab pushes `detached` after it answers.
 import WebSocket from "ws";
 
-const PROTOCOL_VERSION = 6;
+const PROTOCOL_VERSION = 7;
 const PORT = Number(process.argv[2] || 9229);
 const ID = process.argv[3] || `mock-${process.pid}`;
 const LABEL = process.argv[4] || "";
@@ -39,7 +40,7 @@ const FAKE_TABS = [
 
 const attached = new Set();
 let nextFakeTabId = 2001;
-const FRESH_ONLY_TAB = { tabId: 1999, url: "mock://fresh-only", title: "only via list-tabs" };
+const FRESH_ONLY_TAB = { tabId: 1999, url: "mock://fresh-only", title: "only via tabs.list" };
 /** tabId → {exact:Set, wild:Set, domains:Set} — mirrors the real ext's filter */
 const subs = new Map();
 
@@ -67,6 +68,13 @@ function setSubscription(
   // extension: it must appear in NEITHER list.
   const enabled = [...domains].filter((d) => d !== "Bogus" && d !== "Target").sort();
   return { enabled, failed };
+}
+
+/** Throws Chrome's own message for an unknown id; the daemon maps it to TAB_NOT_FOUND. */
+function tabById(tabId: number): { tabId: number; url: string; title: string } {
+  const tab = FAKE_TABS.find((t) => t.tabId === tabId);
+  if (!tab) throw new Error(`No tab with id: ${tabId}.`);
+  return tab;
 }
 
 function subscribed(tabId: number, method: string): boolean {
@@ -145,6 +153,19 @@ function resultFor(m: any): any {
     }
     case "Network.getResponseBody":
       return { body: '{"data":{"products":[]},"code":0}', base64Encoded: false };
+    case "Page.getNavigationHistory":
+      return {
+        currentIndex: 1,
+        entries: [
+          { id: 11, url: "https://example.com/a", title: "a" },
+          { id: 12, url: "https://example.com/b", title: "b" },
+          { id: 13, url: "https://example.com/c", title: "c" },
+        ],
+      };
+    case "Page.navigateToHistoryEntry":
+      // Real CDP answers {}. Echoing the entry lets a test see which one the
+      // caller picked.
+      return { sawEntryId: m.params?.entryId ?? null };
     case "Page.captureScreenshot":
       return {
         data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkAAIAAAoAAv/lxKUAAAAASUVORK5CYII=",
@@ -217,20 +238,34 @@ function runCdp(m: any): any {
 // sends concurrently is handled concurrently, and every response quotes its id.
 async function handleCommand(m: any): Promise<any> {
   switch (m.type) {
-    case "list-tabs":
-      // FRESH_ONLY_TAB is returned by an actual list-tabs round-trip but never
+    case "tabs.list":
+      // FRESH_ONLY_TAB is returned by an actual tabs.list round-trip but never
       // included in hello / tabs-changed pushes. That is what makes `fresh=0`
       // (read the pushed snapshot, don't ask the ext) distinguishable from a
       // plain /tabs — otherwise both return the same thing and a test asserting
       // "fresh=0 works" would pass with the feature deleted.
       return { tabs: [...FAKE_TABS, FRESH_ONLY_TAB] };
-    case "open-tab": {
+    case "tabs.open": {
       // Actually add it, so a caller polling /tabs for the new tab converges.
       const tab = { tabId: nextFakeTabId++, url: m.url, title: `mock ${m.url}` };
       FAKE_TABS.push(tab);
       send({ type: "tabs-changed", tabs: FAKE_TABS });
       return { tab };
     }
+    case "tabs.close": {
+      FAKE_TABS.splice(FAKE_TABS.indexOf(tabById(m.tabId)), 1);
+      send({ type: "tabs-changed", tabs: FAKE_TABS });
+      if (attached.delete(m.tabId)) {
+        subs.delete(m.tabId);
+        // Chrome does not order onDetach against the tabs.remove answer. Pushing
+        // `detached` after the answer is the worst case for the daemon, so the
+        // double takes it.
+        setTimeout(() => send({ type: "detached", tabId: m.tabId, reason: "target_closed" }), 50);
+      }
+      return {};
+    }
+    case "tabs.activate":
+      return { tab: tabById(m.tabId) };
     case "attach": {
       attached.add(m.tabId);
       const r = setSubscription(m.tabId, m.events);
