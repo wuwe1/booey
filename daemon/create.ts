@@ -16,6 +16,7 @@
 
 import http from "node:http";
 import { WebSocketServer } from "ws";
+import { type ActTab, act, resolveActions } from "./act.ts";
 import { DEFAULT_PORT, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS, PROTOCOL_VERSION } from "./config.ts";
 import { ExtConn, type ExtResult } from "./ext-conn.ts";
 import { httpError } from "./http-error.ts";
@@ -102,6 +103,18 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     ["close", (conn, body) => conn.closeTab(num(body.tabId))],
     ["activate", (conn, body) => conn.activateTab(num(body.tabId), body.focus === true)],
   ]);
+
+  /** One tab's view for L3 (daemon/act.ts): the few ExtConn operations it uses. */
+  function actTab(conn: ExtConn, tabId: number): ActTab {
+    return {
+      tabId,
+      attached: () => conn.attachedTabs.has(tabId),
+      sendCdp: (method, params) => conn.sendCdp(tabId, method, params),
+      snapshot: () => conn.snapshot(tabId),
+      cachedSnapshot: () => conn.snapshots.get(tabId)?.snapshot,
+      revision: () => conn.pageState.get(tabId)?.revision ?? 0,
+    };
+  }
 
   function statusSnapshot() {
     const browsers = registry.list();
@@ -237,11 +250,10 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         return sendJson(res, 200, await conn.snapshot(num(body.tabId)));
       }
       if (path === "/act") {
-        const conn = registry.resolve(body.browser);
-        const tabId = num(body.tabId);
+        const tab = actTab(registry.resolve(body.browser), num(body.tabId));
         if (!Array.isArray(body.actions)) throw httpError(400, "actions must be an array");
-        const actions = conn.resolveActions(tabId, body.actions);
-        return sendJson(res, 200, await conn.act(tabId, actions));
+        const actions = resolveActions(tab, body.actions);
+        return sendJson(res, 200, await act(tab, actions));
       }
     }
 

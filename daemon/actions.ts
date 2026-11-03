@@ -2,7 +2,7 @@
 //
 // LLM 只返回 { index, method, args }（ActionDraft）；daemon 查 selectorMap 补齐
 // xpath / elementHash / description。动作词表封闭（stagehand 元素动作里已实现的 8 个）。
-// 三级回退和批量守卫的决策在这里，CDP 执行在 ExtConn（有 sendCdp）。
+// 这里只有类型和纯函数；执行（四级回退、批量守卫、CDP）在 act.ts。
 
 import { type ElementFingerprint, fingerprintOf, type NodeRecord } from "./page-model.ts";
 

@@ -675,9 +675,10 @@ booey/
 │   ├── config.ts         # protocol constants + event presets + selector expansion
 │   ├── http-error.ts     # Error + httpCode + machine-readable code / retriable
 │   ├── ring-buffer.ts    # O(1) fixed-cap FIFO (event cache)
-│   ├── ext-conn.ts       # ExtConn: one browser — scheduler + attach + event cache + act
+│   ├── ext-conn.ts       # ExtConn: one browser — scheduler + attach + event cache + snapshot
 │   ├── page-model.ts     # three trees → NodeRecord[] → indexedText + selectorMap; fuzzy relocate
-│   ├── actions.ts        # the closed action vocabulary + its metadata
+│   ├── actions.ts        # the closed action vocabulary + draft resolution (pure)
+│   ├── act.ts            # /act: four-level heal + batch guard + per-action CDP, over one tab
 │   ├── registry.ts       # ExtRegistry: Map<id,ExtConn> + selector resolution
 │   ├── create.ts         # createDaemon(): embeddable daemon (router + WS + heartbeat)
 │   ├── server.ts         # standalone entry: port/signals/exit over createDaemon

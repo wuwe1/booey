@@ -1,0 +1,270 @@
+// act — L3 动作的执行：解析草稿、四级回退、批量守卫、动作的 CDP 实现（设计文档 §6）。
+//
+// 只依赖一个 tab 的几项能力（ActTab），不碰 ExtConn 本身。路由层把 ExtConn 的
+// 对应方法绑到某个 tabId 上传进来。
+
+import {
+  ACTION_METHODS,
+  type Action,
+  type ActionDraft,
+  type ActionResult,
+  resolveDrafts,
+} from "./actions.ts";
+import type { ExtResult } from "./ext-conn.ts";
+import { httpError } from "./http-error.ts";
+import { fingerprintOf, fuzzyRelocate, type NodeRecord, type Snapshot } from "./page-model.ts";
+
+/** L3 要从一个 tab 拿的全部能力。 */
+export interface ActTab {
+  tabId: number;
+  attached(): boolean;
+  sendCdp(method: string, params: unknown): Promise<ExtResult>;
+  /** 重新拍快照（会刷新缓存）。 */
+  snapshot(): Promise<ExtResult>;
+  cachedSnapshot(): Snapshot | undefined;
+  revision(): number;
+}
+
+type StepResult = { ok: boolean; error?: string };
+
+/**
+ * 用缓存的 selectorMap 把一批 ActionDraft（LLM 的 {index, method, args}）补成
+ * 完整 Action。没有缓存或 index 失效都 409——前者要先 snapshot，后者要重新
+ * snapshot + 重新推理。
+ */
+export function resolveActions(tab: ActTab, drafts: ActionDraft[]): Action[] {
+  const unknown = drafts.find((d) => !(ACTION_METHODS as readonly string[]).includes(d.method));
+  if (unknown) throw httpError(400, `unknown action method ${JSON.stringify(unknown.method)}`);
+  // 只有按 index 的草稿才需要 selectorMap。全量草稿（xpath+elementHash，缓存重放
+  // 的形态）不需要快照，这样「命中缓存就重放」不必先拍一张快照（零往返）。
+  const needsMap = drafts.some((d) => typeof d.index === "number");
+  const cached = tab.cachedSnapshot();
+  if (needsMap && !cached)
+    throw httpError(409, `no snapshot cached for tab ${tab.tabId}; POST /snapshot first`, {
+      code: "CONFLICT",
+    });
+  const actions = resolveDrafts(drafts, cached?.selectorMap ?? {});
+  if (!actions)
+    throw httpError(409, "selectorMap stale; re-snapshot and re-infer", { code: "CONFLICT" });
+  return actions;
+}
+
+/**
+ * 执行一批 Action，带三级回退和批量守卫（设计文档 §6.2 / §6.4）。
+ *
+ * 四级回退（设计文档 §6.2）：
+ *   1. xpath 定位 → 执行（零成本）
+ *   2. xpath 失效 → 重新 snapshot，按 elementHash 精确找新 xpath（零 LLM）★
+ *   2.5 精确也没了 → 按指纹模糊相似度找回（零 LLM）★ 抄 Scrapling，但更严
+ *   3. 模糊也不够 → 返回 needsInference，让调用方重新推理（一次 LLM）
+ *
+ * 愈合成功时结果带 relocated（新 xpath/hash/指纹），调用方据此迁移自己的缓存。
+ *
+ * 批量守卫：每个动作后 revision 变了（页面动了）就中断——URL 变化会通过
+ * frameNavigated 反映成 revision bump。
+ */
+export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
+  if (!tab.attached())
+    throw httpError(409, `tab ${tab.tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
+  const baseline = tab.revision();
+  const results: ActionResult[] = [];
+  for (const action of actions) {
+    const originalXpath = action.xpath;
+    let loc = await locate(tab, originalXpath);
+    let heal: { method: "exact" | "fuzzy"; node: NodeRecord; score?: number } | null = null;
+    if (!loc) {
+      // 定位失败：重新取树，先按 elementHash 精确找回，再按指纹模糊找回。
+      const r = await tab.snapshot();
+      if (r.ok) {
+        const nodes = (r.result?.nodes ?? []) as NodeRecord[];
+        let node: NodeRecord | undefined = nodes.find((n) => n.elementHash === action.elementHash);
+        let method: "exact" | "fuzzy" = "exact";
+        let score: number | undefined;
+        if (!node && action.fingerprint) {
+          const m = fuzzyRelocate(action.fingerprint, nodes);
+          if (m) {
+            node = m.node;
+            method = "fuzzy";
+            score = m.score;
+          }
+        }
+        if (node && node.xp !== originalXpath) {
+          action.xpath = node.xp;
+          loc = await locate(tab, node.xp);
+          if (loc) heal = { method, node, score };
+        }
+      }
+    }
+    if (!loc) {
+      results.push({
+        ok: false,
+        method: action.method,
+        needsInference: true,
+        error: "element not found",
+      });
+      break;
+    }
+    const r = await dispatchAction(tab, action, loc);
+    results.push({
+      ok: r.ok,
+      method: action.method,
+      ...(heal
+        ? {
+            healed: true,
+            healMethod: heal.method,
+            ...(heal.score != null ? { score: heal.score } : {}),
+            relocated: {
+              xpath: heal.node.xp,
+              elementHash: heal.node.elementHash,
+              fingerprint: fingerprintOf(heal.node),
+            },
+          }
+        : {}),
+      ...(r.ok ? {} : { error: r.error }),
+    });
+    // 运行时守卫：页面动了就停，保留已成功的部分结果。
+    if (tab.revision() !== baseline) {
+      results.push({
+        ok: false,
+        method: action.method,
+        interrupted: true,
+        error: "page changed",
+      });
+      break;
+    }
+  }
+  return { ok: true, result: { results } };
+}
+
+// ---- 动作的 CDP 执行 ----
+
+/** xpath → 元素中心坐标（先 scrollIntoView）。找不到返回 null。 */
+async function locate(tab: ActTab, xpath: string): Promise<{ x: number; y: number } | null> {
+  const r = await tab.sendCdp("Runtime.evaluate", {
+    expression: `(() => {
+        const el = document.evaluate(${JSON.stringify(xpath)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        if (!el) return null;
+        if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(); else if (el.scrollIntoView) el.scrollIntoView();
+        const rect = el.getBoundingClientRect();
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      })()`,
+    returnByValue: true,
+  });
+  if (!r.ok) return null;
+  const v = r.result?.result?.value;
+  return v && typeof v.x === "number" && typeof v.y === "number" ? { x: v.x, y: v.y } : null;
+}
+
+async function dispatchAction(
+  tab: ActTab,
+  action: Action,
+  loc: { x: number; y: number },
+): Promise<StepResult> {
+  switch (action.method) {
+    case "click":
+      return click(tab, loc.x, loc.y);
+    case "doubleClick": {
+      const first = await click(tab, loc.x, loc.y);
+      if (!first.ok) return first;
+      return click(tab, loc.x, loc.y);
+    }
+    case "hover":
+      return hover(tab, loc.x, loc.y);
+    case "fill":
+      return fill(tab, action.xpath, action.args[0] ?? "");
+    case "type":
+      return typeText(tab, action.xpath, action.args[0] ?? "");
+    case "press":
+      return press(tab, action.args[0] ?? "");
+    case "scrollTo":
+      return scrollTo(tab, action.xpath);
+    case "selectOption":
+      return selectOption(tab, action.xpath, action.args[0] ?? "");
+  }
+}
+
+async function click(tab: ActTab, x: number, y: number): Promise<StepResult> {
+  await tab.sendCdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await tab.sendCdp("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x,
+    y,
+    button: "left",
+    clickCount: 1,
+  });
+  const r = await tab.sendCdp("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x,
+    y,
+    button: "left",
+    clickCount: 1,
+  });
+  return r.ok ? { ok: true } : { ok: false, error: r.error?.message };
+}
+
+async function hover(tab: ActTab, x: number, y: number): Promise<StepResult> {
+  const r = await tab.sendCdp("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  return r.ok ? { ok: true } : { ok: false, error: r.error?.message };
+}
+
+/** 在页面里对 xpath 元素执行一段函数体（`el` 已指向该元素）。 */
+async function evalOnXpath(tab: ActTab, xpath: string, fn: string): Promise<StepResult> {
+  const r = await tab.sendCdp("Runtime.evaluate", {
+    expression: `(() => {
+        const el = document.evaluate(${JSON.stringify(xpath)}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        if (!el) return false;
+        ${fn}
+      })()`,
+    returnByValue: true,
+  });
+  if (!r.ok) return { ok: false, error: r.error?.message };
+  return r.result?.result?.value === false
+    ? { ok: false, error: "element not found" }
+    : { ok: true };
+}
+
+function fill(tab: ActTab, xpath: string, value: string): Promise<StepResult> {
+  return evalOnXpath(
+    tab,
+    xpath,
+    `const proto = Object.getPrototypeOf(el);
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(el, ${JSON.stringify(value)}); else el.value = ${JSON.stringify(value)};
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;`,
+  );
+}
+
+async function typeText(tab: ActTab, xpath: string, text: string): Promise<StepResult> {
+  const focus = await evalOnXpath(tab, xpath, "el.focus(); return true;");
+  if (!focus.ok) return focus;
+  const r = await tab.sendCdp("Input.insertText", { text });
+  return r.ok ? { ok: true } : { ok: false, error: r.error?.message };
+}
+
+async function press(tab: ActTab, key: string): Promise<StepResult> {
+  const down = await tab.sendCdp("Input.dispatchKeyEvent", { type: "keyDown", key });
+  if (!down.ok) return { ok: false, error: down.error?.message };
+  const up = await tab.sendCdp("Input.dispatchKeyEvent", { type: "keyUp", key });
+  return up.ok ? { ok: true } : { ok: false, error: up.error?.message };
+}
+
+function scrollTo(tab: ActTab, xpath: string): Promise<StepResult> {
+  return evalOnXpath(
+    tab,
+    xpath,
+    "if (el.scrollIntoViewIfNeeded) el.scrollIntoViewIfNeeded(); else el.scrollIntoView(); return true;",
+  );
+}
+
+function selectOption(tab: ActTab, xpath: string, value: string): Promise<StepResult> {
+  return evalOnXpath(
+    tab,
+    xpath,
+    `el.value = ${JSON.stringify(value)};
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;`,
+  );
+}

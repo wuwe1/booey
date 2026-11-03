@@ -59,10 +59,11 @@ daemon/
   config.ts        protocol constants + event presets + selector expansion
   http-error.ts    Error + httpCode + machine-readable `code` / `retriable`
   ring-buffer.ts   O(1) fixed-capacity FIFO (event cache)
-  ext-conn.ts      ExtConn — one browser: serial scheduler + attach + event cache + act
+  ext-conn.ts      ExtConn — one browser: serial scheduler + attach + event cache + snapshot
   registry.ts      ExtRegistry — Map<id,ExtConn> + selector (id|label) resolution
   page-model.ts    three trees → NodeRecord[] → indexedText + selectorMap; fuzzy relocate
-  actions.ts       the closed action vocabulary + resolve/fallback types
+  actions.ts       the closed action vocabulary + resolve/fallback types (pure)
+  act.ts           /act over one tab's capabilities (ActTab): heal + batch guard + CDP
   create.ts        createDaemon(): the embeddable daemon (router + WS + heartbeat)
   server.ts        standalone entry; port/signals/exit over createDaemon
   test-mock-ext.ts protocol test double; pass id/label to simulate a browser
