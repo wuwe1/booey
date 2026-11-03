@@ -191,10 +191,12 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=78` (protocol) and `PASS=101`
+`npm test` runs two suites in order. Expect `PASS=93` (protocol) and `PASS=116`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=13`) because it builds a tarball — see
-Distribution. `npm run test:unit` runs the pure-function unit tests.
+Distribution. `npm run test:unit` runs the pure-function unit tests (47).
+`npm run test:e2e` drives real headless Chromium (`PASS=14`), including the L3
+heal against a shifted XPath, twins, and live-region text.
 
 `test/integration.mjs` spawns the real daemon and two mock-ext processes. It
 asserts multi-browser addressing (by id and by label), the error codes (400
@@ -221,7 +223,11 @@ with its real ordered/unordered class. `Test.noReply` never answers.
 tab pushes `detached` 50ms after it answers, the worst order Chrome allows. The mock runs the same
 subscription filter as the real extension (or the filter tests assert nothing). It
 re-emits its event burst on every subscription change, so a test can advance the
-`/events` cursor without a reattach.
+`/events` cursor without a reattach. Its main frame is a small button model
+(`PAGES`): `Test.page` swaps it with no event (an XPath can then name another
+button, or twins appear), `Test.clicks` reports which button a click hit, and
+locate runs the daemon's own `sameElement` on it. `Test.strayEvent` and
+`Test.dirtyOnSnapshot` push an event for an unattached tab and mid-snapshot.
 
 - The suites await readiness by `setTimeout` polling, not by shell `sleep`. Some
   sandboxes block foreground `sleep`, which breaks timing-based shell tests
