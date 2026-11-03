@@ -6,8 +6,10 @@ active sentences, one idea each); keep it that way.
 
 ## What this is
 
-Booey drives many already-logged-in browsers from one local process. It uses the
-Chrome DevTools Protocol. A browser extension bridges `chrome.debugger`. One
+Booey is an independent tool for agents to drive browsers. It drives many
+already-logged-in browsers from one local process. It has no privileged
+consumer: an agent, the CLI, and `clients/ts` all use the same HTTP surface. It
+uses the Chrome DevTools Protocol. A browser extension bridges `chrome.debugger`. One
 daemon controls many browsers. It addresses each browser by id or label. The
 browsers run at the same time. Booey does not use `--remote-debugging-port`, and
 it does not lose sessions.
@@ -24,7 +26,7 @@ source of truth.
 ```sh
 npm install                                      # `ws` (runtime) + typescript/biome/@types/node (dev)
 npm run check                                     # THE gate: version:check + typecheck + lint + unit + test + test:pack
-npm test                                          # integration + client + lilto compat (see Testing)
+npm test                                          # integration + client (see Testing)
 npm run test:pack                                 # packs the tarball, installs it, drives it from node_modules
 npm run version:check                             # package/manifest/PROTOCOL_VERSION agree
 npm run typecheck                                 # tsc --noEmit — strict
@@ -70,7 +72,6 @@ cli/booey.ts        Node CLI over the HTTP API
 scripts/check-versions.mjs  the one number that lives in five files
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
-test/compat-lilto.mjs drives lilto's OWN client (a frozen copy) — see below
 test/*.test.ts        unit tests (page-model, actions, fuzzy, agent, create-daemon)
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
 docs/SPEC.md        protocol contract (authoritative)
@@ -115,26 +116,15 @@ dist/               build output, gitignored, publish only
   through `/act`. A read-only or one-shot consumer never calls it.
 - **The extension serializes nothing.** It answers each command as it arrives and
   quotes the id back. The daemon makes all ordering decisions.
-
-## The lilto compatibility gate
-
-lilto is the main consumer. It must keep working with no change on its side. It
-runs its own `src/relay/client.ts`. To point it here, set
-`LILTO_RELAY=http://127.0.0.1:9224` and nothing else.
-
-`test/fixtures/lilto-client.ts` is a verbatim frozen copy of that file.
-`test/compat-lilto.mjs` drives it against this daemon. Rules:
-
-- **Never edit the fixture to make a test pass.** A failure there means the
-  daemon broke compatibility. Fix the daemon. Re-copy the file only after lilto
-  itself changes, and say so in the commit.
-- Error responses keep `error` as a plain string. `code` and `retriable` are
-  extra fields next to it. lilto reads `json.error` directly. If that field ever
-  became an object, lilto would show `[object Object]`.
-- A `Runtime.evaluate` page exception stays a 200 with `exceptionDetails`. lilto
-  splits `RelayError` from `PageJsError` by that field.
-- `/tabs?fresh=0` and `/open-tab` exist because lilto calls them. `fresh=0` must
-  not round-trip to the extension. The mock adds an extra tab only on a real
+- **Error responses keep `error` as a plain string.** `code` and `retriable` are
+  extra fields next to it. Any caller can print `json.error` and get a readable
+  message. If that field became an object, a naive caller would print
+  `[object Object]`. Branch on `code`, never on the message.
+- **A `Runtime.evaluate` page exception stays a 200 with `exceptionDetails`.** The
+  relay worked; the page said no. A client splits relay errors from page errors
+  by that field (`RelayError` vs `PageJsError` in `clients/ts`).
+- **`/tabs?fresh=0` must not round-trip to the extension.** It returns the tab list
+  the extension last pushed. The mock adds an extra tab only on a real
   `list-tabs`, which keeps that assertion honest.
 
 ## Distribution
@@ -188,8 +178,8 @@ is optional.
 
 ## Testing
 
-`npm test` runs three suites in order. Expect `PASS=58` (protocol), `PASS=93`
-(client), and `PASS=16` (lilto compat), all with `FAIL=0` and exit 0.
+`npm test` runs two suites in order. Expect `PASS=58` (protocol) and `PASS=93`
+(client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=13`) because it builds a tarball — see
 Distribution. `npm run test:unit` runs the pure-function unit tests.
 
@@ -249,8 +239,8 @@ re-emits its event burst on every subscription change, so a test can advance the
   disagree, SPEC wins and the design doc gets a dated revision note; do not
   silently rewrite it, because the superseded reasoning is the useful part.
 - **LLM 推理与动作缓存是调用方的**（设计文档 §6.3 / §11）。daemon 提供快照、`/act`
-  重放 + 四级回退，不内置 LLM、不内置 `key → Action[]` 缓存 KV——lilto 等调用方自己
-  存、命中就重放、`needsInference` 时重新推理并写回。别把这两层拖回 daemon。
+  重放 + 四级回退，不内置 LLM、不内置 `key → Action[]` 缓存 KV——调用方自己存、
+  命中就重放、`needsInference` 时重新推理并写回。别把这两层拖回 daemon。
 - Match the style of the code around you (small functions, early returns, the
   same comment density).
 
@@ -322,6 +312,7 @@ asks. A pushed tag triggers `.github/workflows/release.yml`.
   `browserbase/stagehand` and `browser-use` checkouts live in
   `~/Developer/browser_agent/`; the design doc holds the measured numbers behind
   the v3/v4/v6 choices.
-- Early stage: breaking changes are fine at the protocol layer, because the daemon
-  and the extension ship together. The HTTP surface is different: lilto is on the
-  other side of it and does not ship with us. See the compatibility gate above.
+- Early stage: breaking changes are fine at the protocol layer and at the HTTP
+  surface. The daemon and the extension ship together, and `clients/ts` and the
+  CLI ship in the same package. There is no external consumer to protect. Make a
+  breaking HTTP change together with the protocol bump, and say so in SPEC.md.

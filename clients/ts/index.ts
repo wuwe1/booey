@@ -556,8 +556,6 @@ export class RelayClient {
    * module constants, and closure variables are all free variables once it lands
    * in the page, and become ReferenceErrors. Pass everything through `args`,
    * which are JSON-serialized into the call.
-   *
-   * (Technique borrowed from lilto's client, where it is the primary primitive.)
    */
   async evalFn<A extends readonly unknown[], R>(
     tabId: number,
