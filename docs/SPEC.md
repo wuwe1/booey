@@ -441,6 +441,7 @@ by `backendNodeId`. The result is a flat `NodeRecord[]`:
   "tag": "button",
   "role": "button",            // AX role, "" when absent
   "name": "加入购物车",        // AX accessible name, "" when absent
+  "text": "Cart (1)",          // own direct text; present only when name is "" and text exists
   "attrs": { "id": "add-cart", "type": "submit" },  // whitelist
   "rect": [120, 480, 96, 36],  // [x,y,w,h] from DOMSnapshot, null without geometry
   "vis": true,                 // has geometry, or AX non-ignored
@@ -481,6 +482,11 @@ is interactive, or has an AX role or name). A structural container (`div`/`span`
 does not take a line, but it still indents its children, so the tree shape
 survives. A leading `*` (`*[5]<…>`) marks a node that is new since the previous
 snapshot (browser-use's `is_new`, keyed on `frameOrdinal-backendNodeId`).
+A line's content is the node's accessible name. A node with no accessible name
+shows its own direct text instead: its text children only (not its descendants'),
+whitespace-collapsed and cut to 100 characters, the same cap as an attribute
+value. So a live region such as `<span role=status>Cart (1)</span>` prints its
+text; Chrome gives `status` no name from content.
 `selectorMap[index]` is the NodeRecord to act on. The index is the only thing an
 LLM needs to say; the daemon resolves it to `xp`/`elementHash`.
 

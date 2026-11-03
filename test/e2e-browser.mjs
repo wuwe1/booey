@@ -131,7 +131,8 @@ try {
   const relay = new RelayClient({ base: `http://127.0.0.1:${port}` });
   const html = `<title>booey-l3</title>
     <ul id=list>${["A", "B", "C"].map((x) => `<li><button class=add onclick="this.dataset.clicked=1">Add ${x}</button></li>`).join("")}</ul>
-    <div>${'<button class=buy onclick="this.dataset.clicked=1">Buy</button>'.repeat(2)}</div>`;
+    <div>${'<button class=buy onclick="this.dataset.clicked=1">Buy</button>'.repeat(2)}</div>
+    <span id=cart-count role=status>Cart (1)</span>`;
   await page.goto(`data:text/html,${encodeURIComponent(html)}`);
   const l3 = await until(async () =>
     (await relay.tabs()).find((t) => String(t.title).includes("booey-l3")),
@@ -146,6 +147,11 @@ try {
     Object.keys(snap.selectorMap).find((k) => snap.selectorMap[k].name === "Add B"),
   );
   ok("snapshot indexes the target button", idxB > 0, snap.indexedText);
+  ok(
+    "a live region's own text shows in indexedText",
+    snap.indexedText.includes("<span id=cart-count role=status>Cart (1)</span>"),
+    snap.indexedText,
+  );
   await relay.eval(
     l3.tabId,
     `document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button class=add onclick="this.dataset.clicked=1">Add X</button></li>')`,

@@ -261,6 +261,61 @@ test("serialize 用 tab 表达层级：a 缩进在 div 下，button 顶层", () 
   assert.match(indexedText, /\t\[2\]<a/);
 });
 
+test("serialize 给没有 accessible name 的节点打印它自己的直接文本", () => {
+  const text = (nodeValue: string) => ({
+    nodeType: 3,
+    nodeName: "#text",
+    backendNodeId: 0,
+    nodeValue,
+  });
+  const el = (backendNodeId: number, localName: string, attributes: string[], children: any[]) => ({
+    nodeType: 1,
+    nodeName: localName,
+    localName,
+    backendNodeId,
+    attributes,
+    children,
+  });
+  const dom = {
+    nodeType: 9,
+    nodeName: "#document",
+    backendNodeId: 1,
+    children: [
+      el(
+        2,
+        "html",
+        [],
+        [
+          el(
+            3,
+            "body",
+            [],
+            [
+              el(4, "span", ["id", "cart-count", "role", "status"], [text("  Cart (1) \n")]),
+              el(
+                5,
+                "div",
+                ["role", "alert"],
+                [text("x".repeat(150)), el(6, "b", [], [text("nested")])],
+              ),
+            ],
+          ),
+        ],
+      ),
+    ],
+  };
+  const ax = {
+    nodes: [
+      { backendDOMNodeId: 4, role: { value: "status" }, name: { value: "" }, ignored: false },
+      { backendDOMNodeId: 5, role: { value: "alert" }, name: { value: "" }, ignored: false },
+    ],
+  };
+  const { indexedText } = serialize(mergeFrame(frame({ dom, ax, snapshot: {} })));
+  assert.match(indexedText, /\[1\]<span id=cart-count role=status>Cart \(1\)<\/span>/);
+  // 只取自己的直接文本（不含子元素的），并像属性一样截到 100 字符。
+  assert.match(indexedText, new RegExp(`\\[2\\]<div role=alert>${"x".repeat(100)}</div>`));
+});
+
 test("serialize 的 * 标记本次新出现的节点（is_new）", () => {
   const nodes = mergeFrame(frame());
   const { indexedText } = serialize(nodes, new Set(["0-6", "0-7"]));

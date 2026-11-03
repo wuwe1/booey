@@ -62,6 +62,11 @@ export interface NodeRecord {
   role: string;
   /** AX accessible name，无则空串。 */
   name: string;
+  /**
+   * 自己的直接文本（不含子元素的，空白折叠，截到 100 字符）。只在 name 为空时
+   * 才有：live region（role=status）之类的文本不进 accessible name，否则 LLM 看不到。
+   */
+  text?: string;
   /** 白名单属性（id/class/type/aria-* 等）。 */
   attrs: Record<string, string>;
   /** [x, y, width, height]，来自 DOMSnapshot；无几何则为 null。 */
@@ -105,6 +110,9 @@ export interface Snapshot {
 }
 
 const NODE_TYPE_ELEMENT = 1;
+const NODE_TYPE_TEXT = 3;
+/** 属性值和直接文本在 indexedText 里的长度上限。 */
+const TEXT_CAP = 100;
 
 /**
  * 白名单属性：只有这些进 NodeRecord.attrs，也是 elementHash 的输入。直接抄
@@ -494,6 +502,7 @@ function walkDom(
   const vis = rect != null || (ax != null && ax.ignored === false);
   const int = vis && INTERACTIVE_ROLES.has(role);
   const attrs = parseAttrs(node.attributes);
+  const text = name ? "" : ownText(node);
 
   out.push({
     id: `${frameOrdinal}-${backend}`,
@@ -501,6 +510,7 @@ function walkDom(
     tag,
     role,
     name,
+    ...(text ? { text } : {}),
     attrs,
     rect,
     vis,
@@ -524,6 +534,14 @@ function walkDom(
       out,
     );
   }
+}
+
+/** 元素自己的文本子节点拼起来，空白折叠，截到 TEXT_CAP。 */
+function ownText(node: DomNode): string {
+  let s = "";
+  for (const c of node.children ?? [])
+    if (c.nodeType === NODE_TYPE_TEXT) s += ` ${c.nodeValue ?? ""}`;
+  return s.replace(/\s+/g, " ").trim().slice(0, TEXT_CAP);
 }
 
 /** 合并一个 frame 的三棵树 → NodeRecord[]。 */
@@ -554,7 +572,7 @@ export interface SerializedPage {
 
 /** 属性 → `key=value`。含空格的值加引号（class="btn primary"），空值 key=''。 */
 function formatAttr(key: string, value: string): string {
-  const val = value.length > 100 ? value.slice(0, 100) : value;
+  const val = value.length > TEXT_CAP ? value.slice(0, TEXT_CAP) : value;
   if (val === "") return `${key}=''`;
   return /\s/.test(val) ? `${key}="${val}"` : `${key}=${val}`;
 }
@@ -566,8 +584,10 @@ function formatLine(node: NodeRecord, index: number, depth: number, isNew: boole
     .map(([k, v]) => formatAttr(k, v))
     .join(" ");
   const attrStr = attrs ? ` ${attrs}` : "";
-  // 有 accessible name 就把它当元素内容（更接近 HTML，省 token）；没有就自闭合。
-  const body = node.name ? `>${node.name}</${node.tag}>` : " />";
+  // accessible name（没有就用自己的直接文本）当元素内容，更接近 HTML、省 token；
+  // 都没有就自闭合。
+  const content = node.name || node.text;
+  const body = content ? `>${content}</${node.tag}>` : " />";
   return `${indent}${star}[${index}]<${node.tag}${attrStr}${body}`;
 }
 
