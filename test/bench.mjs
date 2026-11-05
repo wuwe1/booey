@@ -613,7 +613,7 @@ const SCENARIOS = [
     name: "S8",
     what: "snapshot, click a button inside a cross-site (out-of-process) iframe",
     modes: ["real"],
-    knownFail: { 3: /act failed: .*"element not found"/ },
+    knownFail: { 3: /act failed: (.*"element not found"|v3 \/act has no index for frame ref)/ },
     async setup(side, env) {
       const browser = side.labels[0];
       const tab = await prepareTab(side, env, browser, "oopif.html");
