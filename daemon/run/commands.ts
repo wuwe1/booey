@@ -8,6 +8,7 @@
 // (`tab t7` vs `tab /re/`, `wait`, `dialog accept`, `scroll up`, `events +x -y`)
 // give `toStep` / `toRaw` to map between the two.
 
+import { expandSelector, isBaseSelector } from "../config.ts";
 import type { Ref } from "../page/refs.ts";
 import type { TabHandle } from "../state.ts";
 import type { StepCmd, StepOf } from "./ast.ts";
@@ -372,6 +373,10 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
         const name = s.slice(1);
         if (!name || (s[0] !== "+" && s[0] !== "-"))
           throw new SpecError(`want +selector or -selector, got ${s}`, "sels");
+        const why = expandSelector(name);
+        if (typeof why === "string") throw new SpecError(why, "sels");
+        if (s[0] === "-" && isBaseSelector(name))
+          throw new SpecError(`${name} is always on (settle, refs and dialogs read it)`, "sels");
         (s[0] === "+" ? add : remove).push(name);
       }
       return { ...(add.length ? { add } : {}), ...(remove.length ? { remove } : {}) };

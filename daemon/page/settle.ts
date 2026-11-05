@@ -1,0 +1,249 @@
+// settle — what an action did to the page, decided daemon-side from events the
+// attachment already receives (BASE_EVENTS). No client polling.
+//
+// After an action: wait up to navGraceMs for a main-frame navigation to start; if
+// one started, wait for its load; then wait until no request has been in flight
+// for quietMs. All of it within capMs; running out is a fact (`quiet: false`),
+// not a failure. These are browser-process events, so a throttled background
+// tab cannot stall it.
+//
+// `wait --idle` is the same loop with no action: no grace, and the quiet window
+// may have begun before the call (the daemon has watched the tab since attach),
+// the way Playwright's networkidle resolves at once when already reached.
+
+import { NetTracker, Pulse } from "../events.ts";
+
+/**
+ * Expressions the daemon evaluates in the main world, named so the mock answers
+ * each by identity. All are reads, so they run shared (sched.ts) and never wait
+ * behind another run's lease. `arm` installs one MutationObserver counter per
+ * document (idempotent) and answers the count; `read` answers it, or -1 in a
+ * document never armed. `where` is the trailer's URL and title.
+ */
+export const PAGE_EXPR = {
+  readyState: "document.readyState",
+  arm: '(()=>{const k=Symbol.for("booey.mutations");let p=globalThis[k];if(!p){p={n:0};new MutationObserver((r)=>{p.n+=r.length}).observe(document,{subtree:true,childList:true,attributes:true,characterData:true});Object.defineProperty(globalThis,k,{value:p})}return p.n})()',
+  read: 'globalThis[Symbol.for("booey.mutations")]?.n??-1',
+  where: "[location.href,document.title]",
+} as const;
+
+export interface Dialog {
+  type: string;
+  message: string;
+  url: string;
+}
+
+/** Counters a settle compares against, taken before the action is dispatched. */
+export interface Mark {
+  at: number;
+  starts: number;
+  commits: number;
+  sameDoc: number;
+  requests: number;
+}
+
+export interface SettleReceipt {
+  /** A main-frame navigation started or committed during the settle. */
+  navigated: { url: string; sameDocument: boolean } | null;
+  /** Requests started since the mark. */
+  requests: number;
+  /** Set when the page opened a JS dialog (it blocks the page until answered). */
+  dialog: Dialog | null;
+  /** false: capMs ran out with a load or a request still going. */
+  quiet: boolean;
+  ms: number;
+}
+
+export interface SettleOpts {
+  capMs: number;
+  quietMs: number;
+  navGraceMs: number;
+}
+
+/**
+ * One attachment's view of its page, folded from base events: the main frame's
+ * load state and navigations, the requests in flight, an open dialog. Created
+ * with the attachment and dropped with it.
+ */
+export class PageWatch {
+  readonly pulse = new Pulse();
+  readonly net = new NetTracker();
+  /** When observation began: no request from before it can be known. */
+  readonly since = Date.now();
+  mainFrame: string | null = null;
+  loading = false;
+  /** Main-frame navigations: started, committed, within the document. */
+  starts = 0;
+  commits = 0;
+  sameDoc = 0;
+  url = "";
+  dialog: Dialog | null = null;
+
+  /**
+   * What the attach setup read: the frame tree's root and document.readyState.
+   * A freshly opened tab still shows its initial about:blank, whose readyState
+   * is "complete", until the URL it was opened with commits: that blank document
+   * counts as loading while Chrome reports the tab loading.
+   */
+  seed(
+    root: { id?: string; url?: string } | undefined,
+    readyState: unknown,
+    tabLoading: boolean,
+  ): void {
+    if (root?.id) this.mainFrame = root.id;
+    if (root?.url && !this.url) this.url = root.url;
+    const initial = !root?.url || root.url === "about:blank";
+    if (typeof readyState === "string")
+      this.loading = readyState !== "complete" || (tabLoading && initial);
+  }
+
+  fold(method: string, p: any, sessionId?: string): void {
+    const now = Date.now();
+    if (method.startsWith("Network.")) this.net.fold(method, p, now, sessionId);
+    else if (!sessionId) this.foldPage(method, p ?? {});
+    this.pulse.fire();
+  }
+
+  private isMain(frameId: unknown): boolean {
+    return this.mainFrame === null || frameId === this.mainFrame;
+  }
+
+  private foldPage(method: string, p: any): void {
+    switch (method) {
+      case "Page.frameStartedLoading":
+        if (!this.isMain(p.frameId)) return;
+        this.loading = true;
+        this.starts++;
+        return;
+      case "Page.frameNavigated": {
+        const f = p.frame;
+        if (!f || f.parentId) return;
+        this.mainFrame = f.id ?? this.mainFrame;
+        this.url = f.url ?? this.url;
+        this.commits++;
+        if (f.loaderId) this.net.documentChanged(f.loaderId);
+        return;
+      }
+      case "Page.navigatedWithinDocument":
+        if (!this.isMain(p.frameId)) return;
+        this.url = p.url ?? this.url;
+        this.sameDoc++;
+        return;
+      case "Page.loadEventFired":
+        this.loading = false;
+        return;
+      case "Page.frameStoppedLoading":
+        if (this.isMain(p.frameId)) this.loading = false;
+        return;
+      case "Page.javascriptDialogOpening":
+        this.dialog = {
+          type: String(p.type ?? "alert"),
+          message: String(p.message ?? ""),
+          url: String(p.url ?? ""),
+        };
+        return;
+      case "Page.javascriptDialogClosed":
+        this.dialog = null;
+        return;
+    }
+  }
+
+  mark(): Mark {
+    return {
+      at: Date.now(),
+      starts: this.starts,
+      commits: this.commits,
+      sameDoc: this.sameDoc,
+      requests: this.net.started,
+    };
+  }
+}
+
+const aborted = (signal?: AbortSignal) => signal?.aborted === true;
+
+/**
+ * The one settle loop. `quietFrom` is the earliest moment the quiet window may
+ * have begun; `graceMs` how long to give a navigation to start.
+ */
+async function settle(
+  w: PageWatch,
+  mark: Mark,
+  o: { quietFrom: number; countFrom: number; graceMs: number; quietMs: number; capMs: number },
+  signal?: AbortSignal,
+): Promise<SettleReceipt> {
+  const t0 = Date.now();
+  const deadline = t0 + o.capMs;
+  let quiet = true;
+  for (;;) {
+    const now = Date.now();
+    const started = w.starts > mark.starts || w.commits > mark.commits || w.sameDoc > mark.sameDoc;
+    const graceEnd = started ? 0 : t0 + o.graceMs;
+    const quietAt = Math.max(w.net.lastActivity, o.quietFrom) + o.quietMs;
+    const busy = w.loading || w.net.busySince(o.countFrom);
+    if (w.dialog) break;
+    if (!busy && now >= graceEnd && now >= quietAt) break;
+    if (now >= deadline || aborted(signal)) {
+      quiet = false;
+      break;
+    }
+    const until = busy ? deadline : Math.min(deadline, Math.max(graceEnd, quietAt));
+    await w.pulse.next(until - now);
+  }
+  const navigated =
+    w.commits > mark.commits || w.starts > mark.starts
+      ? { url: w.url, sameDocument: false }
+      : w.sameDoc > mark.sameDoc
+        ? { url: w.url, sameDocument: true }
+        : null;
+  return {
+    navigated,
+    requests: w.net.started - mark.requests,
+    dialog: w.dialog,
+    quiet,
+    ms: Date.now() - t0,
+  };
+}
+
+/**
+ * After an action dispatched with `mark` taken just before it. Only requests
+ * started after the mark keep it busy: a long poll the page had open before the
+ * action is not the action's doing.
+ */
+export function settleAfter(
+  w: PageWatch,
+  mark: Mark,
+  o: SettleOpts,
+  signal?: AbortSignal,
+): Promise<SettleReceipt> {
+  const quietFrom = Date.now();
+  const { navGraceMs: graceMs, quietMs, capMs } = o;
+  return settle(w, mark, { quietFrom, countFrom: mark.requests, graceMs, quietMs, capMs }, signal);
+}
+
+/**
+ * `wait --idle`: no load in progress and no request in flight for quietMs. The
+ * window may have begun before the call (the tab is watched from attach on), the
+ * way Playwright's networkidle answers at once when already reached.
+ */
+export function waitIdle(
+  w: PageWatch,
+  o: { quietMs: number; capMs: number },
+  signal?: AbortSignal,
+): Promise<SettleReceipt> {
+  return settle(w, w.mark(), { quietFrom: w.since, countFrom: 0, graceMs: 0, ...o }, signal);
+}
+
+/** Until the main frame's load ended (or capMs). Whether it did. */
+export async function waitLoad(
+  w: PageWatch,
+  capMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const deadline = Date.now() + capMs;
+  while (w.loading) {
+    const left = deadline - Date.now();
+    if (left <= 0 || aborted(signal)) return false;
+    await w.pulse.next(left);
+  }
+  return true;
+}

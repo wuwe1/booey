@@ -12,7 +12,7 @@
 
 import type { WebSocket } from "ws";
 import { BooeyError, type ErrorCode } from "./errors.ts";
-import type { Lane, Queued } from "./sched.ts";
+import { type Lane, type Queued, takeNext } from "./sched.ts";
 import type { Browser } from "./state.ts";
 import type { DaemonCmd, DaemonMsg, ExtMsg, ExtPush } from "./wire.ts";
 
@@ -57,14 +57,10 @@ export class Link {
     this.ws.send(JSON.stringify(msg));
   }
 
-  /** Dispatch what the lane's rules allow: an exclusive command alone, shared ones up to `maxShared`. */
+  /** Dispatch what the lane's rules allow (sched.ts takeNext). */
   pump(lane: Lane, maxShared: number): void {
-    while (lane.queue.length > 0 && !lane.exclusive) {
-      const head = lane.queue[0]!;
-      if (head.exclusive ? lane.inflight > 0 : lane.inflight >= maxShared) return;
-      lane.queue.shift();
-      this.dispatch(lane, head);
-    }
+    for (let q = takeNext(lane, maxShared); q; q = takeNext(lane, maxShared))
+      this.dispatch(lane, q);
   }
 
   private dispatch(lane: Lane, q: Queued): void {

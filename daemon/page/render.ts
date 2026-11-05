@@ -301,3 +301,56 @@ function landmarkAbove(model: PageModel, i: number, scope: number | undefined): 
   }
   return null;
 }
+
+/** The landmark around node `i` and the last heading before it: where a find hit sits. */
+function contextOf(model: PageModel, i: number, heading: PageNode | null): string {
+  let landmark = "";
+  for (let k = model.nodes[i]!.parent; k >= 0; k = model.nodes[k]!.parent) {
+    const n = model.nodes[k]!;
+    if (!n.landmark) continue;
+    landmark = n.name ? `[${n.landmark} ${q(clip(n.name, 40))}]` : `[${n.landmark}]`;
+    break;
+  }
+  const h = heading
+    ? `h${heading.level ?? ""} ${q(clip(heading.name || heading.text || "", 60))}`
+    : "";
+  return [landmark, h].filter(Boolean).join(" › ");
+}
+
+/**
+ * `find`: visible interactive nodes whose name, text or value contains `text`
+ * (any case), optionally of one role, one line each with where it sits.
+ */
+export function findLines(
+  model: PageModel,
+  text: string,
+  role: string | undefined,
+  budget = DEFAULT_BUDGET,
+): Rendered {
+  const needle = text.toLowerCase();
+  const cap = Math.min(budget, ALL_BUDGET);
+  const out: string[] = [];
+  const shown: number[] = [];
+  let heading: PageNode | null = null;
+  let used = 0;
+  let dropped = 0;
+  model.nodes.forEach((n, i) => {
+    if (n.role === "heading" && n.visible && n.frame === 0) heading = n;
+    if (!n.interactive || !n.visible || (role && n.role !== role)) return;
+    const hay = `${n.name}\n${n.text ?? ""}\n${n.value ?? ""}`.toLowerCase();
+    if (!hay.includes(needle)) return;
+    const ctx = contextOf(model, i, heading);
+    const line = `${controlLine(n)}${ctx ? `  in ${ctx}` : ""}`;
+    if (used + line.length + 1 > cap) {
+      dropped++;
+      return;
+    }
+    used += line.length + 1;
+    out.push(line);
+    shown.push(i);
+  });
+  if (!out.length && !dropped) out.push(`nothing interactive matches ${q(text)}`);
+  const cut = dropped ? { lines: dropped, hint: "--max N, or narrow it with --role" } : null;
+  if (cut) out.push(`… ${dropped} more match${dropped === 1 ? "" : "es"} (${cut.hint})`);
+  return { text: out.join("\n"), shown, cut };
+}

@@ -95,6 +95,7 @@ try {
     BOOEY_CMD_TIMEOUT_MS: "500",
     BOOEY_EVENT_CACHE_CAP: "4",
     BOOEY_ACTIONABLE_MS: "200",
+    BOOEY_LEASE_WAIT_MS: "1000",
   });
   if (!(await pollUntil(async () => (await jget("/status")).status === 200)))
     throw new Error("daemon never came up");
@@ -111,7 +112,7 @@ try {
   chkc("has shopee-B", JSON.stringify(browsers), "shopee-B");
 
   // addressing
-  await jpost("/attach", { browser: "shopee-A", tabId: 1001, events: ["net"] });
+  await jpost("/attach", { browser: "shopee-A", tabId: 1001 });
   await jpost("/attach", { browser: "shopee-B", tabId: 1002 });
   const evalReq = (tabId, browser) =>
     jpost("/send", { browser, tabId, method: "Runtime.evaluate", params: { expression: "x" } });
@@ -192,45 +193,70 @@ try {
   // event cache isolation
   await wait(350); // mock pushes events 200ms after attach
   const evA = (await jget("/events?browser=shopee-A&tabId=1001")).body;
+  await jpost("/send", {
+    browser: "shopee-B",
+    tabId: 1001,
+    method: "Test.dirty",
+    params: { method: "Page.navigatedWithinDocument" },
+  });
+  await wait(50);
   chkc("A has REQ-001", JSON.stringify(evA.events), "REQ-001");
+  chkc(
+    "B's tab 1001 has the event pushed for it",
+    JSON.stringify((await jget("/events?browser=shopee-B&tabId=1001")).body.events),
+    "navigatedWithinDocument",
+  );
   chk(
-    "B's tab 1001 holds none of A's events",
-    JSON.stringify((await jget("/events?browser=shopee-B&tabId=1001")).body.events).includes(
-      "REQ-001",
+    "A's tab 1001 holds none of B's",
+    JSON.stringify((await jget("/events?browser=shopee-A&tabId=1001")).body.events).includes(
+      "navigatedWithinDocument",
     ),
     false,
   );
 
-  // ---- v4: event subscriptions ----
+  // ---- event subscriptions: a base that is always on, extras on top ----
 
-  // Subscribed to `net` — the 3 aggregator methods arrive...
-  chk("net preset delivers 3 events", evA.events.length, 3);
-  // ...and Network.dataReceived, which no preset covers, is dropped at the ext.
+  // The burst: one Page event and three Network events are base events...
+  chk(
+    "the base subscription delivers the burst's Page and Network events",
+    evA.events.map((e) => e.method.split(".")[1]).join(),
+    "loadEventFired,requestWillBeSent,responseReceived,loadingFinished",
+  );
+  // ...Network.dataReceived, which nothing subscribes, is dropped at the ext...
   chk(
     "unsubscribed method never crosses the wire",
     JSON.stringify(evA.events).includes("dataReceived"),
     false,
   );
-  // Page.loadEventFired is not in `net` either, so it is absent too.
+  // ...and so is Runtime.consoleAPICalled until a caller adds `console`.
   chk(
     "only subscribed domains delivered",
-    JSON.stringify(evA.events).includes("loadEventFired"),
+    JSON.stringify(evA.events).includes("consoleAPICalled"),
     false,
+  );
+  const baseSub = (await jget("/events/subscribe?browser=shopee-A&tabId=1001")).body.events;
+  chk(
+    "the base holds Page lifecycle, dialogs, Network and Target",
+    [
+      "Page.loadEventFired",
+      "Page.javascriptDialogOpening",
+      "Network.requestWillBeSent",
+      "Target.attachedToTarget",
+    ].every((e) => baseSub.includes(e)),
+    true,
   );
 
-  // Default subscription is `nav`: attaching without asking gets no Network at all.
-  await jpost("/attach", { browser: "shopee-B", tabId: 1001 });
-  await wait(350);
-  const defB = (await jget("/events?browser=shopee-B&tabId=1001")).body;
-  chk("default attach yields Page lifecycle only", defB.events.length, 1);
-  chkc("...and it is loadEventFired", JSON.stringify(defB.events), "loadEventFired");
-  chk(
-    "default subscription is nav",
-    JSON.stringify(
-      (await jget("/events/subscribe?browser=shopee-B&tabId=1001")).body.events,
-    ).includes("Network."),
-    false,
+  // An empty extra list cannot take the base away: settle and refs read it.
+  await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1001, events: [] });
+  chkc(
+    "subscribing nothing keeps the base",
+    JSON.stringify((await jget("/events/subscribe?browser=shopee-B&tabId=1001")).body.events),
+    "Network.loadingFinished",
   );
+  for (const old of ["nav", "net", "targets"]) {
+    const r = await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1001, events: [old] });
+    chk(`the old preset ${old} is gone (400)`, r.status, 400);
+  }
 
   // Bad selectors are rejected loudly rather than subscribing to nothing.
   const badSel = await jpost("/events/subscribe", {
@@ -252,22 +278,35 @@ try {
   // Cursor: a second burst is readable incrementally, without re-reading the first.
   chk(
     "a cursor names the boot, the attachment, and the last seq",
-    /^\w+\.\d+\.3$/.test(evA.cursor),
+    /^\w+\.\d+\.5$/.test(evA.cursor),
     true,
   );
-  await jpost("/events/subscribe", { browser: "shopee-A", tabId: 1001, events: ["net"] });
+  await jpost("/events/subscribe", { browser: "shopee-A", tabId: 1001, events: [] });
   await wait(350);
   const inc = (await jget(`/events?browser=shopee-A&tabId=1001&cursor=${evA.cursor}`)).body;
-  chk("a cursor returns only the new events", inc.events.length, 3);
-  chk("...starting at seq 4", inc.events[0].seq, 4);
+  chk("a cursor returns only the new events", inc.events.length, 4);
+  chk("...starting at seq 6", inc.events[0].seq, 6);
   chk("an incremental pull is not truncated", inc.truncated, false);
   chk("...nor reset", inc.reset, false);
 
-  // The same log read whole: cap is 4, six events were pushed, so it has holes
+  // The same log read whole: cap is 4, nine events were pushed (the auto-attached
+  // frame's Target.attachedToTarget and two bursts), so it has holes
   // and says so instead of quietly returning a short list.
   const full = (await jget("/events?browser=shopee-A&tabId=1001")).body;
   chk("a whole read of an overwritten ring reports truncation", full.truncated, true);
-  chk("...holding the newest four", full.events.map((e) => e.seq).join(), "3,4,5,6");
+  chk("...holding the newest four", full.events.map((e) => e.seq).join(), "6,7,8,9");
+
+  // An extra arrives once added: console now crosses the wire.
+  await jpost("/events/subscribe", { browser: "shopee-A", tabId: 1001, events: ["console"] });
+  await wait(350);
+  chkc(
+    "an added extra crosses the wire",
+    JSON.stringify(
+      (await jget(`/events?browser=shopee-A&tabId=1001&cursor=${full.cursor}`)).body.events,
+    ),
+    "consoleAPICalled",
+  );
+  await jpost("/events/subscribe", { browser: "shopee-A", tabId: 1001, events: [] });
 
   // Subscription state survives being asked for.
   chkc(
@@ -316,11 +355,7 @@ try {
     });
   await wait(100);
   const stray = (await jget("/page?browser=shopee-A&tabId=1999")).body;
-  chk(
-    "a stray event does not attach the tab or move its revision",
-    `${stray.attached} ${stray.revision}`,
-    "false 0",
-  );
+  chk("a stray event does not attach the tab", stray.attached, false);
   chk(
     "...nor open a session pool",
     (await jget("/sessions?browser=shopee-A&tabId=1999")).body.sessions.length,
@@ -334,19 +369,19 @@ try {
 
   // A cursor must stay honest across a reattach, which starts a new log.
   const evB = (q) => jget(`/events?browser=shopee-B&tabId=1002${q}`).then((r) => r.body);
-  await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1002, events: ["nav"] });
+  await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1002, events: [] });
   await wait(350);
   const beforeReset = await evB("");
-  chk("two bursts held before the re-attach", beforeReset.events.length, 2);
+  chk("a full ring held before the re-attach", beforeReset.events.length, 4);
   await jpost("/detach", { browser: "shopee-B", tabId: 1002 });
   await jpost("/attach", { browser: "shopee-B", tabId: 1002 });
-  await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1002, events: ["nav"] });
+  await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1002, events: [] });
   await wait(350);
   // The new log holds as many events as the old cursor had read, so only the
   // generation tells the two apart.
   const caughtUp = await evB(`&cursor=${beforeReset.cursor}`);
   chk("a cursor from before a re-attach reads reset, never silence", caughtUp.reset, true);
-  chk("...and gets everything the new attachment holds", caughtUp.events.length, 2);
+  chk("...and gets everything the new attachment holds", caughtUp.events.length, 4);
   chk(
     "...whose own cursor reads on without a reset",
     (await evB(`&cursor=${caughtUp.cursor}`)).reset,
@@ -490,14 +525,10 @@ try {
     (await jget("/page?browser=shopee-A&tabId=1002")).body.attached,
     false,
   );
-  const freshSessions = await jpost("/attach", {
-    browser: "shopee-A",
-    tabId: 1002,
-    sessions: true,
-  });
+  await jpost("/attach", { browser: "shopee-A", tabId: 1002 });
   chk(
-    "a fresh attach with sessions holds the frame its own setup announced, before it answered",
-    freshSessions.body.result?.sessions?.length,
+    "a fresh attach holds the frame its own auto-attach announced, before it answered",
+    (await jget("/sessions?browser=shopee-A&tabId=1002")).body.sessions.length,
     1,
   );
   const v7close = await new Promise((resolveClose) => {
@@ -513,7 +544,11 @@ try {
   // ---- snapshot (one capture per renderer, rendered in the daemon) ----
   const snap = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
   chk("snapshot ok", snap.body.ok, true);
-  chk("snapshot text names the button by its ref", snap.body.result.text, 'e4 button "加入购物车"');
+  chk(
+    "snapshot text names the button by its ref",
+    snap.body.result.text.split("\n")[0],
+    'e4 button "加入购物车"',
+  );
   chk(
     "GET /snapshot (the snapshot cache) is gone",
     (await jget("/snapshot?browser=shopee-A&tabId=1001")).status,
@@ -521,20 +556,11 @@ try {
   );
   const scoped = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001, scope: "e999" });
   chk("a scope that is not on the page is 404", scoped.status, 404);
-  await sendA(1001, "Test.dirty", {});
-  await wait(100);
-  const revBeforeClear = (await jget("/page?browser=shopee-A&tabId=1001")).body.revision;
-  chk("revision moved before the clear", revBeforeClear > 0, true);
   await jpost("/events/clear", { browser: "shopee-A", tabId: 1001 });
   chk(
     "events/clear empties the event cache",
     (await jget("/events?browser=shopee-A&tabId=1001")).body.events.length,
     0,
-  );
-  chk(
-    "events/clear keeps the page revision",
-    (await jget("/page?browser=shopee-A&tabId=1001")).body.revision,
-    revBeforeClear,
   );
   const act = (tabId, actions) => jpost("/act", { browser: "shopee-A", tabId, actions });
   const clicksA = async (tabId = 1001) =>
@@ -548,7 +574,10 @@ try {
   await sendA(1001, "Test.page", { name: "twins" });
   chk(
     "twins get a ref each",
-    (await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 })).body.result.text,
+    (await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 })).body.result.text
+      .split("\n")
+      .slice(0, 2)
+      .join("\n"),
     'e7 button "购买"\ne8 button "购买"',
   );
   const twin = (await sendA(1001, "Test.insertTwin", { before: 8 })).body.result.backend;
@@ -619,22 +648,224 @@ try {
   await sendA(1001, "Test.cover", { on: false });
 
   await sendA(1001, "Test.page", { name: "form" });
-  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
-  const batch = await act(1001, [
-    { ref: "e9", method: "click" },
-    { ref: "e9", method: "hover" },
-  ]);
+  const navRun = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    script: "snap\nclick e9\nhover e9\nget title",
+  });
   chk(
-    "a navigating click: the next action on its ref is STALE_REF",
-    `${batch.status} ${batch.body.code} ${JSON.stringify(await clicksA())}`,
+    "a navigating click settles past the commit: the next step on its ref is STALE_REF",
+    `${navRun.status} ${navRun.body.code} ${JSON.stringify(await clicksA())}`,
     '409 STALE_REF ["submit"]',
   );
-  chk(
-    "...and the error carries the action that ran",
-    JSON.stringify(batch.body.results?.map((r) => [r.method, r.ok])),
-    '[["click",true]]',
+  chkc(
+    "...the click's receipt says it navigated",
+    navRun.body.text,
+    '✓ click e9  button "提交"  navigated → https://seller.shopee.tw/portal/product/list',
   );
+  chkc(
+    "...and the transcript shows the failure and what was skipped",
+    navRun.body.text,
+    "✗ hover e9: STALE_REF",
+  );
+  chkc("...", navRun.body.text, "- get title  skipped");
   await sendA(1001, "Test.page", { name: "base" });
+
+  // ---- /run ----
+  const run = (script, extra = {}) =>
+    jpost("/run", { browser: "shopee-A", tab: 1001, script, ...extra });
+  const received = async () => (await sendA(1001, "Test.received", {})).body.result.received;
+
+  await received();
+  const bad = await run("snap\nclick e4\nclick e4 --dubble\nfrobnicate");
+  chk(
+    "a script that does not parse is 400 BAD_SCRIPT",
+    `${bad.status} ${bad.body.code}`,
+    "400 BAD_SCRIPT",
+  );
+  chk(
+    "...listing every problem with its line and column",
+    JSON.stringify(bad.body.errors?.map((e) => [e.line, e.col])),
+    "[[3,10],[4,1]]",
+  );
+  chk("...and nothing reached the browser, not even the lines before", await received(), 0);
+  const noTab = await jpost("/run", { browser: "shopee-A", script: "tabs\nsnap" });
+  chk(
+    "a tab-scoped step with no current tab is BAD_SCRIPT before anything runs",
+    `${noTab.status} ${noTab.body.code} ${noTab.body.errors?.[0]?.line}`,
+    "400 BAD_SCRIPT 2",
+  );
+  chk("...still nothing sent", await received(), 0);
+  chk(
+    "steps (JSON) go through the same checks",
+    (await jpost("/run", { browser: "shopee-A", tab: 1001, steps: [{ cmd: "click", ref: 5 }] }))
+      .body.code,
+    "BAD_SCRIPT",
+  );
+
+  const thrown = await run("eval THROW\nget title");
+  chk(
+    "eval that throws in the page is 422 PAGE_ERROR",
+    `${thrown.status} ${thrown.body.code}`,
+    "422 PAGE_ERROR",
+  );
+  chkc("...with the exception text", thrown.body.error, "Error: mock page blew up");
+  chk("...the run's steps ride the error body", thrown.body.steps?.[1]?.skipped, true);
+  const raw = await run('cdp Runtime.evaluate {"expression":"THROW"}');
+  chk(
+    "raw cdp Runtime.evaluate keeps Chrome's answer: a success with exceptionDetails",
+    `${raw.status} ${raw.body.steps?.[0]?.result?.result?.exceptionDetails?.text}`,
+    "200 Uncaught",
+  );
+
+  const unknownRef = await run("snap\nclick e99999\nget title");
+  chk(
+    "a failing step: the run answers with that step's status and code",
+    `${unknownRef.status} ${unknownRef.body.code} ${unknownRef.body.ok}`,
+    "404 UNKNOWN_REF false",
+  );
+  chk(
+    "...and the whole transcript: done, failed, skipped, trailer",
+    unknownRef.body.text.replace(/\n {2}.*/g, "").replace(/\d+x\d+ y=\S+/, "VP"),
+    [
+      "✓ snap  VP",
+      '✗ click e99999: UNKNOWN_REF "e99999" was never shown for this tab; take a snapshot',
+      "- get title  skipped",
+      `-- ${listA.find((t) => t.tabId === 1001).handle} shopee-A https://seller.shopee.tw/portal/product/list "shopee-A 賣場"`,
+    ].join("\n"),
+  );
+
+  await sendA(1001, "Test.page", { name: "settle" });
+  const settled = await run("snap\nclick e11\nclick e12\nclick e13\nclick e12 --no-settle");
+  const lines = settled.body.text.split("\n").filter((l) => l.startsWith("✓ click"));
+  chkc(
+    "a click that changes nothing settles quiet",
+    lines[0],
+    '✓ click e11  button "plain"  quiet  settled',
+  );
+  chkc(
+    "a click that fetches reports its requests",
+    lines[1],
+    '✓ click e12  button "fetch"  +2 req  settled',
+  );
+  chk(
+    "...and waits for them to finish, then 100ms of quiet",
+    settled.body.steps[2].result.settle.ms >= 170,
+    true,
+  );
+  chkc(
+    "a click that changes the DOM says so",
+    lines[2],
+    '✓ click e13  button "mutate"  dom changed  settled',
+  );
+  chk(
+    "--no-settle returns right after dispatch",
+    lines[3],
+    '✓ click e12 --no-settle  button "fetch"  dispatched',
+  );
+  await wait(150);
+  await sendA(1001, "Test.page", { name: "base" });
+
+  // The lease: a run holds its tab; another run's action waits, its reads do not.
+  await run("snap");
+  const t0 = Date.now();
+  const holder = run("click e4\nwait 400").then((r) => ({ r, end: Date.now() - t0 }));
+  await wait(100);
+  const [reader, writer] = await Promise.all([
+    run("snap").then((r) => ({ r, end: Date.now() - t0 })),
+    run("click e4 --no-settle").then((r) => ({ r, end: Date.now() - t0 })),
+  ]);
+  const holding = await holder;
+  chk(
+    "lease: both runs succeed",
+    `${holding.r.status} ${reader.r.status} ${writer.r.status}`,
+    "200 200 200",
+  );
+  chk(
+    `lease: another run's read overlaps the holder (read done at ${reader.end}ms, holder at ${holding.end}ms)`,
+    reader.end < holding.end - 150,
+    true,
+  );
+  chk(
+    `lease: another run's click waits for the holder to end (click done at ${writer.end}ms)`,
+    writer.end >= holding.end - 10,
+    true,
+  );
+  const blocker = run("click e4\nwait 1600");
+  await wait(100);
+  const tBusy = Date.now();
+  const busyRun = await run("click e4");
+  chk(
+    "lease: past the wait budget the click is 409 TAB_BUSY, retriable",
+    `${busyRun.status} ${busyRun.body.code} ${busyRun.body.retriable}`,
+    "409 TAB_BUSY true",
+  );
+  chk("...after waiting about BOOEY_LEASE_WAIT_MS (1000)", Date.now() - tBusy >= 900, true);
+  await blocker;
+  await clicksA();
+
+  const tabs = await jpost("/run", {
+    browser: "shopee-A",
+    script: "tab /seller\\.shopee/\nget title",
+  });
+  chk("tab /re/ makes the one matching tab current", tabs.status, 200);
+  const twoMatch = await jpost("/run", { script: "tab /seller\\.shopee/" });
+  chk(
+    "...and with two browsers that both have one, it is ambiguous",
+    `${twoMatch.status} ${twoMatch.body.code}`,
+    "400 AMBIGUOUS_TAB",
+  );
+  const openRun = await jpost("/run", {
+    browser: "shopee-A",
+    script: "open https://shop.example/\nget url\nclose\ntabs",
+  });
+  chk("open, read, close in one script", openRun.status, 200);
+  chk(
+    "...open makes the new tab current",
+    /^✓ open https:\/\/shop\.example\/ {2}t\d+ {2}loaded \d+ms$/m.test(openRun.body.text),
+    true,
+  );
+  chk(
+    "...and after close there is no current tab",
+    openRun.body.text.endsWith("-- no current tab"),
+    true,
+  );
+  const handleA = listA.find((t) => t.tabId === 1001).handle;
+  chkc(
+    "CLI booey run prints the transcript",
+    cli("run", "-t", handleA, "get title"),
+    `✓ get title  "shopee-A (mock)"\n-- ${handleA} shopee-A`,
+  );
+  const cliExit = (...a) => {
+    try {
+      cli(...a);
+      return 0;
+    } catch (e) {
+      return `${e.status} ${String(e.stdout).split("\n")[0]}${String(e.stderr).split("\n")[0]}`;
+    }
+  };
+  chk(
+    "...exits 1 when a step failed",
+    cliExit("run", "-t", handleA, "click e99999"),
+    '1 ✗ click e99999: UNKNOWN_REF "e99999" was never shown for this tab; take a snapshot',
+  );
+  chkc(
+    "...and 2 when the script does not parse",
+    cliExit("run", "-t", handleA, "click"),
+    "2 booey: BAD_SCRIPT line 1 col 6",
+  );
+  const ev = await run("events +console\nevents -console");
+  chkc(
+    "events +x adds an extra on top of the base",
+    ev.body.text,
+    "✓ events +console  +Runtime.consoleAPICalled +Runtime.exceptionThrown",
+  );
+  chkc("...and -x takes it away again", ev.body.text, "✓ events -console  base only");
+  chk(
+    "events cannot remove a base event",
+    (await run("events -Network.requestWillBeSent")).body.code,
+    "BAD_SCRIPT",
+  );
 
   await jpost("/attach", { browser: "shopee-A", tabId: 1002, sessions: true });
   await wait(250);
@@ -736,7 +967,7 @@ try {
     cli("snapshot", "1001", "--browser", "shopee-A"),
     'e4 button "加入购物车"',
   );
-  chkc("CLI page shows revision", cli("page", "1001", "--browser", "shopee-A"), "revision");
+  chkc("CLI page shows the handle", cli("page", "1001", "--browser", "shopee-A"), '"handle":"t');
   chkc("CLI act clicks by ref", cli("act", "1001", "e4 click", "--browser", "shopee-A"), "click");
 
   const cliTab = JSON.parse(cli("open", "https://example.com/cli", "--browser", "shopee-A"));
@@ -844,7 +1075,7 @@ try {
     JSON.stringify(afterSw.events).includes("REQ-001"),
     true,
   );
-  const swAttach = await jpost("/attach", { browser: "shopee-A", tabId: 1001, events: ["net"] });
+  const swAttach = await jpost("/attach", { browser: "shopee-A", tabId: 1001, events: ["dom"] });
   chk("...and attaching it again is no DEBUGGER_BUSY", swAttach.status, 200);
 
   mark = await readA();

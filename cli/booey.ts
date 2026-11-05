@@ -9,6 +9,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { helpText } from "../daemon/run/parse.ts";
 import { DEFAULT_PORT } from "../daemon/wire.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -266,6 +267,73 @@ function pkgVersion(): string | null {
 // ---- subcommands ----
 
 const cmds: Record<string, () => Promise<void>> = {
+  /**
+   * booey run [-t t7] [-b shopA] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
+   * Prints the transcript; exits 1 when a step failed, 2 when the script did not parse.
+   */
+  async run() {
+    const argv = process.argv.slice(process.argv.indexOf("run") + 1);
+    let tab = process.env.BOOEY_TAB || undefined;
+    let browser = BROWSER || undefined;
+    let timeoutMs: number | undefined;
+    let maxOut: number | undefined;
+    let json = false;
+    let script: string | undefined;
+    const value = (i: number, name: string) => {
+      const v = argv[i];
+      if (v === undefined) fail(`run: ${name} needs a value`);
+      return v;
+    };
+    const num = (v: string, name: string) => {
+      if (!/^\d+$/.test(v)) fail(`run: ${name} wants a whole number, got ${v}`);
+      return Number(v);
+    };
+    const setScript = (src: string) => {
+      if (script !== undefined) fail("run: give one script (a quoted argument, -f file, or -)");
+      script = src;
+    };
+    for (let i = 0; i < argv.length; i++) {
+      const a = argv[i]!;
+      if (a === "-h" || a === "--help") {
+        console.log(`booey run [-t t7] [-b shopA] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
+
+One command per line; # comments; "double quotes" group. Commands:
+${helpText()}`);
+        return;
+      }
+      if (a === "-t" || a === "--tab") tab = value(++i, a);
+      else if (a === "-b" || a === "--browser") browser = value(++i, a);
+      else if (a === "--timeout") timeoutMs = num(value(++i, a), a);
+      else if (a === "--max-out") maxOut = num(value(++i, a), a);
+      else if (a === "--port") i++;
+      else if (a === "--pretty") continue;
+      else if (a === "--json") json = true;
+      else if (a === "-f") setScript(readFileSync(value(++i, a), "utf8"));
+      else if (a === "-") setScript(readFileSync(0, "utf8"));
+      else if (a.startsWith("-") && !a.includes("\n") && !a.includes(" "))
+        fail(`run: unknown flag ${a}`);
+      else setScript(a);
+    }
+    if (script === undefined) fail("run: no script; booey run --help");
+    const r = await post("/run", {
+      script,
+      ...(tab ? { tab } : {}),
+      ...(browser ? { browser } : {}),
+      ...(timeoutMs ? { timeoutMs } : {}),
+      ...(maxOut ? { maxOut } : {}),
+    });
+    if (Array.isArray(r.body.steps)) {
+      console.log(json ? JSON.stringify(r.body, null, PRETTY ? 2 : 0) : r.body.text);
+      process.exit(r.status === 200 ? 0 : 1);
+    }
+    if (json) console.log(JSON.stringify(r.body));
+    else {
+      console.error(`booey: ${r.body.code ?? r.status} ${r.body.error ?? ""}`);
+      for (const e of r.body.errors ?? [])
+        console.error(`  line ${e.line} col ${e.col}: ${e.message}`);
+    }
+    process.exit(r.body.code === "BAD_SCRIPT" ? 2 : 1);
+  },
   async daemon() {
     const sub = args[1];
     if (sub === "start") return out(await startDaemon());
@@ -395,7 +463,7 @@ const cmds: Record<string, () => Promise<void>> = {
       const spec = args[3];
       if (!spec)
         fail(
-          "events subscribe: expected <selectors>, comma-separated (e.g. net,nav or 'Network.*')",
+          "events subscribe: expected <selectors>, comma-separated (e.g. console,dom or 'Runtime.*')",
         );
       const list = spec
         .split(",")
@@ -453,19 +521,7 @@ const cmds: Record<string, () => Promise<void>> = {
     const tabId = tabArg(1);
     const sub = args[2];
     if (sub === "list") {
-      // Nothing is captured retroactively. With no Network subscription this
-      // would return an empty list that reads exactly like "the page made no
-      // requests" — say which one it is.
-      const subState = ensureOk(
-        await get(`/events/subscribe${browserQuery(`tabId=${tabId}`)}`),
-        "net list",
-      );
-      if (!((subState.events || []) as string[]).some((sel) => sel.startsWith("Network."))) {
-        fail(
-          `no Network subscription on tab ${tabId} — run \`booey attach ${tabId} --events net\` ` +
-            "BEFORE the traffic you want to capture (subscriptions are not retroactive)",
-        );
-      }
+      // Network is a base event: every attachment records requests from attach on.
       let urlRe: RegExp | null = null;
       if (flags.filter) {
         try {
@@ -729,6 +785,12 @@ function formatEval(val: any): string {
 function printHelp() {
   console.log(`booey — CDP via browser-extension relay (see docs/SPEC.md)
 
+RUN (the main path for an agent; booey run --help lists the commands)
+  booey run [-t t7] [-b shopA] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
+                                       # one command per line; prints ✓ ✗ - lines and a
+                                       # "-- t4 shopA <url> <title>" trailer; -t/-b also read
+                                       # BOOEY_TAB / BOOEY_BROWSER; exit 1 = a step failed
+
 DAEMON
   booey daemon start [--port 9224]
   booey daemon stop
@@ -747,7 +809,7 @@ TABS / ATTACH        (add --browser <id|label> when >1 browser is connected; a <
   booey attach <tabId> [--events nav,net]     # default: nav (Page lifecycle)
   booey detach <tabId>
   booey events show <tabId>
-  booey events subscribe <tabId> <selectors>  # presets: nav / net / console
+  booey events subscribe <tabId> <selectors>  # extras on top of Page/Network/Target: console / dom / ws
                                                  # or "Domain.method" / "Domain.*"
 
 INSPECT
@@ -760,7 +822,7 @@ INSPECT
   booey reload <tabId>
   booey back <tabId>
   booey forward <tabId>
-  booey page <tabId>                   # tab revision / url / attached
+  booey page <tabId>                   # tab handle / url / attached / events
 
 PAGE MODEL (L2) / ACTIONS (L3)
   booey snapshot <tabId> [ref] [--all] [--max N] [-i] [--new] [--full]

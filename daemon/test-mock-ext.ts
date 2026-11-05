@@ -10,7 +10,7 @@
 // well-behaved browser never takes:
 //   Test.sleep    { ms }  reply after a delay — for concurrency timing
 //   Test.late     { ms }  reply after a delay the daemon will have given up on
-//   Test.dirty    {method}  emit one dirtying event (default Page.loadEventFired)
+//   Test.dirty    {method}  emit one event (default Page.loadEventFired)
 //   Test.detachSession      emit Target.detachedFromTarget for the fake OOPIF
 //   Test.sessionEcho        echo back whichever sessionId the command carried
 // Target.setAutoAttach announces one fake OOPIF, like a real browser would;
@@ -18,7 +18,7 @@
 //   Test.noReply          never reply
 //   Test.detach           push `detached` for the tab, then never reply
 //   Test.strayEvent {tabId, method, params}  push an event for any tab, unfiltered
-//   Test.dirtyOnSnapshot  the tab's next main-frame capture emits a dirtying event mid-capture
+//   Test.dirtyOnSnapshot  the tab's next main-frame capture emits Page.loadEventFired mid-capture
 //   Test.page {name}      swap the main frame's buttons (PAGES), with no event; buttons
 //                         that leave the page become detached nodes
 //   Test.navigate {name}  a new document (new loaderId, Page.frameNavigated) that
@@ -42,6 +42,7 @@
 //                         `navigate` swaps the main frame's document while the WS is down,
 //                         so no event announces it.
 //   Test.objects          how many DOM.resolveNode objects are alive (unreleased groups)
+//   Test.received         how many commands arrived since the last Test.received (itself not counted)
 // The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
 // errors (measured): quads and box models in viewport coordinates, a hit test in
 // document coordinates (viewport + scroll), scrollIntoViewIfNeeded scrolling the
@@ -58,6 +59,7 @@
 // classifyChromeError the extension runs, on the text Chrome would give.
 import WebSocket from "ws";
 import { PAGE_FN } from "./page/input.ts";
+import { PAGE_EXPR } from "./page/settle.ts";
 import {
   captureSnapshotOf,
   layoutMetricsOf,
@@ -118,9 +120,14 @@ interface MockEl {
   attrs: Record<string, string>;
   name: string;
   rect: [number, number, number, number];
-  /** A click navigates the tab (pushes Page.frameNavigated). */
+  /** A click navigates the tab (a new document, announced like Chrome does). */
   navigates?: boolean;
+  /** A click starts this many requests, each finishing FETCH_MS later. */
+  fetches?: number;
+  /** A click changes the DOM (the MutationObserver counter moves). */
+  mutates?: boolean;
 }
+const FETCH_MS = 80;
 const ADD_CART: MockEl = {
   backend: 4,
   attrs: { id: "add-cart", type: "submit", class: "btn primary" },
@@ -151,6 +158,29 @@ const PAGES: Record<string, MockEl[]> = {
   far: [
     { backend: 10, attrs: { id: "far", type: "button" }, name: "底部", rect: [120, 1500, 96, 36] },
   ],
+  // What settle reports after a click: nothing, requests, a DOM change.
+  settle: [
+    {
+      backend: 11,
+      attrs: { id: "plain", type: "button" },
+      name: "plain",
+      rect: [120, 100, 96, 36],
+    },
+    {
+      backend: 12,
+      attrs: { id: "fetch", type: "button" },
+      name: "fetch",
+      rect: [120, 160, 96, 36],
+      fetches: 2,
+    },
+    {
+      backend: 13,
+      attrs: { id: "mutate", type: "button" },
+      name: "mutate",
+      rect: [120, 220, 96, 36],
+      mutates: true,
+    },
+  ],
   form: [
     {
       backend: 9,
@@ -171,6 +201,11 @@ let loaderSeq = 1;
 let nextBackend = 200;
 /** Buttons that left the page: alive, but detached from the document. */
 const detached = new Set<number>();
+/** DOM mutations since the document loaded (what PAGE_EXPR.arm / read count). */
+let mutations = 0;
+let nextRequest = 1;
+/** Commands that arrived since the last Test.received. */
+let received = 0;
 /** What got clicked and typed since the last Test.clicks. */
 let clicks: string[] = [];
 let typed: string[] = [];
@@ -342,6 +377,15 @@ function domMethod(m: any): any {
         return { result: { type: "boolean", value } };
       }
       if (fn === PAGE_FN.selectAll) return { result: { type: "undefined" } };
+      const el = page.find((e) => e.backend === self);
+      if (fn === PAGE_FN.text) return { result: { type: "string", value: el?.name ?? "" } };
+      if (fn === PAGE_FN.attr) {
+        const v = el?.attrs[m.params.arguments?.[0]?.value];
+        return {
+          result: v === undefined ? { type: "object", value: null } : { type: "string", value: v },
+        };
+      }
+      if (fn === PAGE_FN.checked) return { result: { type: "boolean", value: false } };
       if (fn === PAGE_FN.selectOption) return { result: { type: "boolean", value: false } };
       throw new Error(`{"code":-32000,"message":"mock: unknown function"}`);
     }
@@ -350,10 +394,26 @@ function domMethod(m: any): any {
   }
 }
 
-/** The main frame's document changed: a new loaderId, announced like Chrome does. */
+/** An event to the tab, if its subscription takes it (the filter is the extension's job). */
+function emit(tabId: number, method: string, params: object): void {
+  if (subscribed(tabId, method)) send({ type: "event", tab: tid(tabId), method, params });
+}
+
+/**
+ * The main frame's document changed: a new loaderId, announced the way Chrome
+ * does (started loading, committed, then DOMContentLoaded, load, stopped
+ * loading a little later). The commit is pushed before this returns.
+ */
 function navigate(tabId: number, to: MockEl[]): void {
   loaderId = `LOADER-${++loaderSeq}`;
   page = to;
+  mutations = 0;
+  emit(tabId, "Page.frameStartedLoading", { frameId: "MAIN" });
+  setTimeout(() => {
+    emit(tabId, "Page.domContentEventFired", { timestamp: Date.now() / 1000 });
+    emit(tabId, "Page.loadEventFired", { timestamp: Date.now() / 1000 });
+    emit(tabId, "Page.frameStoppedLoading", { frameId: "MAIN" });
+  }, 30);
   if (subscribed(tabId, "Page.frameNavigated"))
     send({
       type: "event",
@@ -515,7 +575,8 @@ function send(msg: ExtMsg): void {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
-// Emits the same three Network events plus one Page event, each only if the
+// Emits one Page event, three Network events, and two the base subscription
+// leaves out (Network.dataReceived, Runtime.consoleAPICalled), each only if the
 // tab's subscription covers it — the filter is the ext's job, so the double
 // must do it too or the test asserts nothing.
 function pushFakeEvents(tabId: number): void {
@@ -546,6 +607,8 @@ function pushFakeEvents(tabId: number): void {
     // Never subscribed by any preset: proves the filter drops rather than that
     // the mock simply doesn't produce noise.
     emit("Network.dataReceived", { requestId: "REQ-001", dataLength: 512 });
+    // Not a base event: crosses only for a tab that added `console`.
+    emit("Runtime.consoleAPICalled", { type: "log", args: [{ type: "string", value: "hi" }] });
     log(`pushed fake events for tab ${tabId}`);
   }, 200);
 }
@@ -555,6 +618,13 @@ function resultFor(m: any): any {
   switch (m.method) {
     case "Runtime.evaluate": {
       const expr = String(m.params?.expression || "");
+      if (expr === PAGE_EXPR.readyState) return { result: { type: "string", value: "complete" } };
+      if (expr === PAGE_EXPR.arm || expr === PAGE_EXPR.read)
+        return { result: { type: "number", value: mutations } };
+      if (expr === PAGE_EXPR.where) {
+        const t = tabById(m.tabId);
+        return { result: { type: "object", value: [t.url, t.title] } };
+      }
       // An expression containing THROW comes back shaped like a real page
       // exception, so a client's exceptionDetails handling can be exercised.
       if (expr.includes("THROW")) {
@@ -602,6 +672,11 @@ function runCdp(tab: number, call: CdpCall): any {
     attached.delete(tab);
     filters.delete(tab);
     return {};
+  }
+  if (m.method === "Test.received") {
+    const n = received - 1;
+    received = 0;
+    return { received: n };
   }
   if (m.method === "Test.objects")
     return { live: [...objects.values()].reduce((a, b) => a + b, 0) };
@@ -705,7 +780,7 @@ function runCdp(tab: number, call: CdpCall): any {
     return { sawSessionId: m.sessionId ?? null };
   }
   if (m.method === "Test.dirty") {
-    // Emit a dirtying event, subject to the tab's subscription like any other.
+    // Emit one event, subject to the tab's subscription like any other.
     const method = m.params?.method || "Page.loadEventFired";
     if (subscribed(m.tabId, method)) send({ type: "event", tab: m.tabId, method, params: {} });
     return { emitted: method };
@@ -753,7 +828,25 @@ function runCdp(tab: number, call: CdpCall): any {
       const ly = y - IFRAME_BOX[1] - IFRAME_BORDER;
       if (inside(lx, ly, FRAME_INPUT)) clicks.push("frame-input");
     }
-    if (el?.navigates) navigate(m.tabId, page);
+    if (el?.navigates) setTimeout(() => navigate(m.tabId, page), 20);
+    if (el?.mutates) mutations++;
+    for (let i = 0; i < (el?.fetches ?? 0); i++) {
+      const requestId = `MOCK-${nextRequest++}`;
+      const url = `https://seller.shopee.tw/api/mock/${requestId}`;
+      const tab = m.tabId;
+      emit(tab, "Network.requestWillBeSent", {
+        requestId,
+        request: { url, method: "GET" },
+        type: "Fetch",
+        loaderId,
+      });
+      setTimeout(() => emit(tab, "Network.loadingFinished", { requestId }), FETCH_MS);
+    }
+  }
+  if (m.method === "Page.navigate") {
+    const tab = m.tabId;
+    setTimeout(() => navigate(tab, page), 10);
+    return { frameId: "MAIN", loaderId: `LOADER-${loaderSeq + 1}` };
   }
   if (m.method === "Test.devtools") {
     devtools.add(m.tabId);
@@ -882,6 +975,7 @@ function onMessage(raw: string): void {
     return;
   }
   const cmd = m;
+  received++;
   const handler = COMMANDS[cmd.type] as (c: DaemonCmd) => Promise<unknown>;
   handler(cmd).then(
     (result) => {

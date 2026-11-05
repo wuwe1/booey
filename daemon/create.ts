@@ -23,6 +23,7 @@ import { type ActTab, act } from "./act.ts";
 import { ACTIONABLE_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
 import { BooeyError } from "./errors.ts";
 import { parseCursor } from "./events.ts";
+import { runRequest } from "./run/run.ts";
 import { type Browser, Registry, type SnapshotOpts, type Tab } from "./state.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./wire.ts";
 
@@ -219,17 +220,19 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       const body = await readBody(req);
       const tabOp = path.startsWith("/tabs/") ? TAB_OPS.get(path.slice("/tabs/".length)) : null;
       if (tabOp) return sendJson(res, 200, await tabOp(body));
+      if (path === "/run") {
+        const r = await runRequest(registry, body);
+        return sendJson(res, r.http, r.body);
+      }
       const tabB = () => registry.tab(body.browser, body.tabId);
       if (path === "/attach") {
-        const result = await (await tabB()).attach(body.events ?? null, body.sessions === true);
+        const result = await (await tabB()).attach(body.events ?? null);
         return sendJson(res, 200, { ok: true, result });
       }
-      if (path === "/sessions/enable")
-        return sendJson(res, 200, { ok: true, result: await (await tabB()).enableSessions() });
       if (path === "/events/subscribe") {
         if (!Array.isArray(body.events))
           throw new BooeyError("BAD_REQUEST", "events must be an array");
-        const result = await (await tabB()).attach(body.events, false);
+        const result = await (await tabB()).attach(body.events);
         return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/detach") {

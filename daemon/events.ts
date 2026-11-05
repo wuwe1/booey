@@ -106,3 +106,133 @@ export class EventLog {
     };
   }
 }
+
+/**
+ * "Something happened on this tab." Settle and waits park on it instead of
+ * polling: every event fires it, and a waiter re-reads the state it cares about.
+ */
+export class Pulse {
+  private waiters = new Set<() => void>();
+
+  /** Resolves on the next fire, or after `ms`, whichever is first. */
+  next(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.waiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, Math.max(0, ms));
+      this.waiters.add(done);
+    });
+  }
+
+  fire(): void {
+    for (const w of [...this.waiters]) w();
+  }
+}
+
+export interface NetRecord {
+  requestId: string;
+  url: string;
+  method: string;
+  /** Document, XHR, Fetch, Script, EventSource, ... */
+  type: string;
+  status?: number;
+  mimeType?: string;
+  startedAt: number;
+  finishedAt?: number;
+  failed?: string;
+  /** The flat session it came from (an out-of-process frame); absent for the tab's own. */
+  sessionId?: string;
+}
+
+/** Records kept per attachment; the oldest go first. */
+const MAX_NET_RECORDS = 500;
+
+/** Requests that never finish by design; they would keep a page "busy" forever. */
+const LONG_LIVED = new Set(["EventSource", "WebSocket"]);
+
+/**
+ * Folds Network.* into request records as events arrive. Network is a base
+ * event, so this sees every request from attach on. Settle reads `inflight`,
+ * `started` and `lastActivity`; `net` (U6) reads `records`.
+ */
+export class NetTracker {
+  readonly records = new Map<string, NetRecord>();
+  /** requestId → the document that issued it, and its start number (1-based, see `started`). */
+  readonly inflight = new Map<string, { loader: string; n: number }>();
+  /** Requests started since attach; settle counts an action's by the difference. */
+  started = 0;
+  /** When a request last started or ended. */
+  lastActivity = 0;
+
+  fold(method: string, p: any, now: number, sessionId?: string): void {
+    if (!p?.requestId) return;
+    const id: string = p.requestId;
+    switch (method) {
+      case "Network.requestWillBeSent": {
+        const known = this.records.get(id);
+        if (known) {
+          known.url = p.request?.url ?? known.url; // a redirect keeps its requestId
+          break;
+        }
+        const type = String(p.type ?? "Other");
+        this.records.set(id, {
+          requestId: id,
+          url: String(p.request?.url ?? ""),
+          method: String(p.request?.method ?? "GET"),
+          type,
+          startedAt: now,
+          ...(sessionId ? { sessionId } : {}),
+        });
+        this.started++;
+        if (!LONG_LIVED.has(type))
+          this.inflight.set(id, { loader: String(p.loaderId ?? ""), n: this.started });
+        for (const old of this.records.keys()) {
+          if (this.records.size <= MAX_NET_RECORDS) break;
+          this.records.delete(old);
+          this.inflight.delete(old);
+        }
+        break;
+      }
+      case "Network.responseReceived": {
+        const r = this.records.get(id);
+        if (r) {
+          r.status = p.response?.status;
+          r.mimeType = p.response?.mimeType;
+          if (!r.url) r.url = String(p.response?.url ?? "");
+        }
+        return;
+      }
+      case "Network.loadingFinished":
+      case "Network.loadingFailed": {
+        const r = this.records.get(id);
+        if (r) {
+          r.finishedAt = now;
+          if (method === "Network.loadingFailed") r.failed = String(p.errorText ?? "failed");
+        }
+        this.inflight.delete(id);
+        break;
+      }
+      default:
+        return;
+    }
+    this.lastActivity = now;
+  }
+
+  /**
+   * The main frame committed document `loaderId`: requests the old documents
+   * issued will never report an end (their renderer may be gone), so they stop
+   * counting as in flight.
+   */
+  documentChanged(loaderId: string): void {
+    for (const [id, r] of this.inflight) if (r.loader !== loaderId) this.inflight.delete(id);
+  }
+
+  /** Requests in flight that started after the first `after` (long-lived ones never count). */
+  busySince(after: number): boolean {
+    for (const r of this.inflight.values()) if (r.n > after) return true;
+    return false;
+  }
+}

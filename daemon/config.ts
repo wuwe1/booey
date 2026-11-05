@@ -39,6 +39,21 @@ export const MAX_INFLIGHT_PER_TAB = 8; // cap on concurrent unordered commands p
 export const BROWSER_GRACE_MS = envNum("BOOEY_BROWSER_GRACE_MS", 120_000);
 /** How long /act waits for an element to get a box and come uncovered before NOT_INTERACTABLE. */
 export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
+/** How long another caller's ordered command waits for a tab a run holds, then TAB_BUSY. */
+export const LEASE_WAIT_MS = envNum("BOOEY_LEASE_WAIT_MS", 10_000);
+
+// ---- /run budgets ----
+
+export const RUN_TIMEOUT_MS = 60_000; // the whole run
+export const RUN_MAX_OUT = 30_000; // characters of the whole transcript
+export const READ_MAX = 4_000; // characters of one get / eval value
+export const WAIT_TIMEOUT_MS = 10_000; // one `wait`, and `open` waiting for load
+
+/**
+ * After an action: wait up to navGraceMs for a navigation to start, then for its
+ * load, then for quietMs with no request in flight; all within capMs.
+ */
+export const SETTLE = { capMs: 5_000, quietMs: 100, navGraceMs: 150 };
 
 // ---- event subscriptions ----
 //
@@ -49,105 +64,93 @@ export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
 //   - the METHODS to forward (compileFilter), which decides what crosses the
 //     SW → daemon wire; the extension only runs the compiled filter
 //
-// v3 and earlier enabled Network + Runtime + Page on every attach and forwarded
-// every event. Runtime was the expensive one: it exists to deliver
-// Runtime.consoleAPICalled (every console.log on the page, with object previews)
-// and nothing in this project ever read it. Runtime.evaluate is a command and
-// does not need the domain enabled.
-
-/** Named recipes, so callers don't reach for "Domain.*". */
-export const EVENT_PRESETS: Record<string, string[]> = {
-  // Page lifecycle. Cheap, and the basis for knowing when a tab moved.
-  nav: [
-    "Page.frameNavigated",
-    "Page.loadEventFired",
-    "Page.domContentEventFired",
-    "Page.javascriptDialogOpening",
-  ],
-  // Exactly the four the CLI's request aggregator consumes. Deliberately omits
-  // Network.dataReceived, which fires per data chunk and is the single largest
-  // source of event volume with no consumer.
-  net: [
-    "Network.requestWillBeSent",
-    "Network.responseReceived",
-    "Network.loadingFinished",
-    "Network.loadingFailed",
-  ],
-  console: ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"],
-  // Document-level structure changes. Enabling DOM without calling
-  // DOM.getDocument is cheap: CDP only reports child-node mutations for nodes it
-  // has already handed out, so in practice this is just documentUpdated.
-  dom: ["DOM.documentUpdated"],
-  // Needed to maintain a session pool; attach({sessions:true}) adds it for you.
-  targets: ["Target.attachedToTarget", "Target.detachedFromTarget", "Target.targetInfoChanged"],
-};
+// Every attachment carries BASE_EVENTS; a caller can only add to them
+// (`events +console`). Settle, refs, dialogs and the request log read these, so a
+// subscription can never leave them blind. Runtime stays off unless asked for:
+// it exists to deliver every console.log with object previews, and
+// Runtime.evaluate is a command that does not need it.
 
 /**
- * Events that mean "whatever you knew about this page's structure may be stale".
- *
- * Each one bumps the tab's revision (see Tab in state.ts). A caller compares the
- * revision before and after an action; different means the page moved under it.
- *
- * Fidelity scales with the subscription: `nav` (the default) catches navigation
- * and load, `dom` adds document swaps. An unsubscribed event cannot bump
- * anything — the extension drops it before the daemon ever sees it — so a caller
- * that needs document-level precision has to ask for `dom`.
- *
- * Deliberately conservative: Page.frameNavigated fires for subframes too, and we
- * count those. A false "changed" costs one re-read; a false "unchanged" costs a
- * click on the wrong element.
+ * On every attachment and every out-of-process frame session, whatever the
+ * caller adds. Network.dataReceived is left out on purpose: it fires per data
+ * chunk, is the largest source of event volume, and nothing reads it.
  */
-export const DIRTY_EVENT_METHODS = new Set([
-  "DOM.documentUpdated",
+export const BASE_EVENTS: readonly string[] = [
+  "Network.loadingFailed",
+  "Network.loadingFinished",
+  "Network.requestWillBeSent",
+  "Network.responseReceived",
   "Page.domContentEventFired",
   "Page.frameNavigated",
+  "Page.frameStartedLoading",
+  "Page.frameStoppedLoading",
+  "Page.javascriptDialogClosed",
+  "Page.javascriptDialogOpening",
   "Page.loadEventFired",
   "Page.navigatedWithinDocument",
-]);
+  "Target.attachedToTarget",
+  "Target.detachedFromTarget",
+  "Target.targetInfoChanged",
+];
 
-/** What `attach` subscribes to when the caller says nothing. */
-export const DEFAULT_EVENTS = ["nav"];
+const BASE = new Set(BASE_EVENTS);
 
-/**
- * In every subscription, whatever the caller asked for. A ref is pinned to its
- * frame's document (page/refs.ts), and this event is how the daemon learns the
- * document changed; without it a stale ref could not fail closed for free.
- */
-export const REQUIRED_EVENTS = ["Page.frameNavigated"];
+/** Named extras for `events +name`. The extension never sees a name. */
+export const EVENT_PRESETS: Record<string, string[]> = {
+  console: ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"],
+  // Enabling DOM without calling DOM.getDocument is cheap: CDP only reports
+  // child-node mutations for nodes it has handed out, so this is documentUpdated.
+  dom: ["DOM.documentUpdated"],
+  ws: [
+    "Network.webSocketCreated",
+    "Network.webSocketClosed",
+    "Network.webSocketFrameReceived",
+    "Network.webSocketFrameSent",
+  ],
+};
 
 const SELECTOR_RE = /^[A-Za-z][A-Za-z0-9]*\.(\*|[A-Za-z][A-Za-z0-9]*)$/;
 
 /**
- * Resolve preset names and validate selectors. Returns a sorted, de-duplicated
- * list that always holds REQUIRED_EVENTS. Throws on anything unrecognized rather
- * than silently subscribing to nothing — a typo'd selector that quietly matches
- * no events is the worst possible failure here, because it looks exactly like
- * "the page did nothing".
- * @param input
- * @returns {string[]}
+ * One preset name or selector → the selectors it stands for, or why it is
+ * neither. A typo'd selector that quietly matched nothing would look exactly
+ * like "the page did nothing", so anything unrecognized is an error.
  */
-export function expandEventSelectors(input: unknown): string[] {
-  if (input == null) return expandEventSelectors(DEFAULT_EVENTS);
-  if (!Array.isArray(input))
+export function expandSelector(raw: unknown): string[] | string {
+  if (typeof raw !== "string" || !raw) return `bad event selector: ${JSON.stringify(raw)}`;
+  const preset = EVENT_PRESETS[raw];
+  if (preset) return preset;
+  if (SELECTOR_RE.test(raw)) return [raw];
+  return `bad event selector ${JSON.stringify(raw)}; want "Domain.method", "Domain.*", or a preset (${Object.keys(EVENT_PRESETS).join(" / ")})`;
+}
+
+/** Whether `-sel` would take away a base event, which nothing may. */
+export function isBaseSelector(sel: string): boolean {
+  if (BASE.has(sel)) return true;
+  const domain = sel.endsWith(".*") ? sel.slice(0, -2) : null;
+  return domain !== null && BASE_EVENTS.some((b) => b.startsWith(`${domain}.`));
+}
+
+/**
+ * Extras (selectors or preset names) → the sorted, de-duplicated selector list
+ * in force: BASE_EVENTS plus the extras.
+ * @throws BAD_REQUEST on anything unrecognized
+ */
+export function expandEventSelectors(extra: unknown): string[] {
+  if (extra != null && !Array.isArray(extra))
     throw new BooeyError("BAD_REQUEST", "events must be an array of selectors or preset names");
-  const out = new Set<string>(REQUIRED_EVENTS);
-  for (const raw of input) {
-    if (typeof raw !== "string" || !raw)
-      throw new BooeyError("BAD_REQUEST", `bad event selector: ${JSON.stringify(raw)}`);
-    const preset = EVENT_PRESETS[raw];
-    if (preset) {
-      for (const sel of preset) out.add(sel);
-      continue;
-    }
-    if (!SELECTOR_RE.test(raw)) {
-      throw new BooeyError(
-        "BAD_REQUEST",
-        `bad event selector ${JSON.stringify(raw)} — want "Domain.method", "Domain.*", or a preset (${Object.keys(EVENT_PRESETS).join(" / ")})`,
-      );
-    }
-    out.add(raw);
+  const out = new Set<string>(BASE_EVENTS);
+  for (const raw of (extra as unknown[] | null) ?? []) {
+    const sels = expandSelector(raw);
+    if (typeof sels === "string") throw new BooeyError("BAD_REQUEST", sels);
+    for (const sel of sels) out.add(sel);
   }
   return [...out].sort();
+}
+
+/** The selectors in force minus the base: what the caller added. */
+export function extrasOf(selectors: readonly string[]): string[] {
+  return selectors.filter((s) => !BASE.has(s));
 }
 
 /** Expanded selectors → the filter the extension runs on every event. */

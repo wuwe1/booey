@@ -41,6 +41,8 @@ export class RelayError extends Error {
   readonly status?: number;
   /** `act()` only: the actions that ran before the one that failed. */
   results?: ActionResult[];
+  /** `run()` only: the whole transcript of a run whose step failed. */
+  run?: RunResult;
 
   constructor(
     message: string,
@@ -111,7 +113,12 @@ export interface BrowserInfo {
 }
 
 /** A preset name, or a raw `Domain.method` / `Domain.*` selector. */
-export type EventSelector = "nav" | "net" | "console" | "dom" | "targets" | (string & {});
+/**
+ * An extra on top of the events every attachment always carries (Page
+ * lifecycle and dialogs, Network, Target): a preset name, or a raw
+ * `Domain.method` / `Domain.*` selector.
+ */
+export type EventSelector = "console" | "dom" | "ws" | (string & {});
 
 /** A flat auto-attached target: an out-of-process iframe, or a worker. */
 export interface Session {
@@ -136,8 +143,27 @@ export interface Subscription {
   enabled: string[];
   /** Domains the browser refused — almost always a typo'd domain name. */
   failed: Array<{ domain: string; message: string }>;
-  /** Present when attached with `sessions: true`. */
-  sessions?: Session[];
+}
+
+/** One step of a /run, as the daemon reports it. */
+export type RunStep =
+  | { i: number; line: number; cmd: string; ok: true; ms: number; result: unknown }
+  | {
+      i: number;
+      line: number;
+      cmd: string;
+      ok: false;
+      ms: number;
+      error: { error: string; code: RelayErrorCode; retriable: boolean };
+    }
+  | { i: number; line: number; cmd: string; skipped: true };
+
+/** What POST /run answers: each step, the run's current tab at the end, and the transcript. */
+export interface RunResult {
+  ok: boolean;
+  steps: RunStep[];
+  tab: { tab: string; browser: string; url: string; title: string; attached: boolean } | null;
+  text: string;
 }
 
 export interface RelayEvent {
@@ -153,14 +179,7 @@ export interface PageState {
   tabId: number;
   handle: string;
   attached: boolean;
-  /**
-   * Monotonic for the tab's life; bumped by navigation / load / document-swap
-   * events and by every gap in observation (detach, a dropped link). Never reset.
-   */
-  revision: number;
-  /** What bumped it last, or null if nothing has. */
-  lastDirty: { method: string; ts: number } | null;
-  /** Selectors in force — revision fidelity is bounded by this. */
+  /** Selectors in force. */
   events: string[];
   url: string;
 }
@@ -277,6 +296,7 @@ export class RelayClient {
         res.status,
       );
       if (Array.isArray(e.results)) err.results = e.results;
+      if (Array.isArray((json as RunResult).steps)) err.run = json as RunResult;
       throw err;
     }
     return json as T;
@@ -393,22 +413,16 @@ export class RelayClient {
   // ---- attachment ----
 
   /**
-   * Attach the debugger and set the tab's event subscription. Every call that
-   * needs the debugger attaches on first use (subscription `nav`), so this is
-   * only for choosing the subscription or turning on sessions.
-   *
-   * Subscriptions are **not retroactive** — subscribe before the traffic you
-   * want to see. Default is `nav` (page lifecycle only); ask for `net` if you
-   * intend to read requests.
+   * Attach the debugger and set the tab's extra events. Every call that needs
+   * the debugger attaches on first use, and every attachment always carries
+   * Page lifecycle and dialogs, Network and Target events (so request capture
+   * and settle never go blind), so this is only for adding extras such as
+   * `console`. Extras are not retroactive: add them before the traffic.
    */
-  async attach(
-    tabId: number,
-    opts: { events?: EventSelector[]; sessions?: boolean } = {},
-  ): Promise<Subscription> {
+  async attach(tabId: number, opts: { events?: EventSelector[] } = {}): Promise<Subscription> {
     const r = await this.req<{ ok: true; result: Subscription }>("POST", "/attach", {
       tabId,
       ...(opts.events ? { events: opts.events } : {}),
-      ...(opts.sessions ? { sessions: true } : {}),
     });
     return r.result;
   }
@@ -424,21 +438,10 @@ export class RelayClient {
    * so `a.example.com` inside `example.com` stays in the same process and never
    * shows up here. Its content is already in the tab's own DOM tree.
    *
-   * Requires having attached with `sessions: true` (or calling
-   * `enableSessions`); otherwise this is always empty.
+   * Every attachment auto-attaches them (flat sessions).
    */
   async sessions(tabId: number): Promise<Session[]> {
     return (await this.req<{ sessions: Session[] }>("GET", `/sessions?tabId=${tabId}`)).sessions;
-  }
-
-  /** Turn on flat auto-attach for an already-attached tab. Idempotent. */
-  async enableSessions(tabId: number): Promise<Session[]> {
-    const r = await this.req<{ ok: true; result: { sessions: Session[] } }>(
-      "POST",
-      "/sessions/enable",
-      { tabId },
-    );
-    return r.result.sessions;
   }
 
   async detach(tabId: number): Promise<void> {
@@ -517,7 +520,7 @@ export class RelayClient {
 
   // ---- events ----
 
-  /** Replace the tab's subscription. Last writer wins; there is no refcounting. */
+  /** Set the tab's extra events (the base events stay). Last writer wins; no refcounting. */
   async subscribe(tabId: number, events: EventSelector[]): Promise<Subscription> {
     const r = await this.req<{ ok: true; result: Subscription }>("POST", "/events/subscribe", {
       tabId,
@@ -553,25 +556,34 @@ export class RelayClient {
     await this.req("POST", "/events/clear", { tabId });
   }
 
-  // ---- page revision ----
+  // ---- page ----
 
-  /**
-   * What the daemon knows about this tab's structural state.
-   *
-   * `revision` is the useful field: read it before an action and after, and a
-   * change means the page moved underneath you. That is the difference between
-   * "the click did nothing" and "the click opened a dialog and every index you
-   * were holding is now wrong".
-   *
-   * Fidelity is bounded by the subscription: the default `nav` catches
-   * navigation and load; add `dom` to catch document swaps.
-   */
+  /** What the daemon knows about this tab: handle, attached, the events in force, url. */
   async page(tabId: number): Promise<PageState> {
     return await this.req<PageState>("GET", `/page?tabId=${tabId}`);
   }
 
-  async revision(tabId: number): Promise<number> {
-    return (await this.page(tabId)).revision;
+  /**
+   * POST /run: a script (one command per line) or already-parsed steps,
+   * against `tab` (a handle like `t7`, or a tab id in this client's browser).
+   * A step failure comes back as data (`ok: false`, the failed step's error,
+   * later steps skipped); only a request the daemon refused outright (a parse
+   * error, an unknown tab) throws.
+   */
+  async run(
+    script: string | object[],
+    opts: { tab?: string | number; timeoutMs?: number } = {},
+  ): Promise<RunResult> {
+    try {
+      return await this.req<RunResult>("POST", "/run", {
+        ...(typeof script === "string" ? { script } : { steps: script }),
+        ...(opts.tab === undefined ? {} : { tab: opts.tab }),
+        ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+      });
+    } catch (e) {
+      if (e instanceof RelayError && e.run) return e.run;
+      throw e;
+    }
   }
 
   /**
@@ -627,63 +639,37 @@ export class RelayClient {
   }
 
   /**
-   * Wait until the page stops changing — no dirtying event for `quietMs`.
+   * Wait until the page is idle: no load in progress and no request in flight
+   * for 100ms (`wait --idle`, decided in the daemon from the events it already
+   * receives; nothing polls). It sees requests from attach on, so a page that
+   * is already idle answers at once. WebSocket/EventSource requests never
+   * finish, so they are excluded, and a navigation retires the old document's
+   * requests.
    *
-   * This is a correct replacement for `sleep(3000)` after a click. It watches CDP
-   * events on the browser-process side, so it keeps working in a background tab
-   * where in-page timers are throttled almost to a stop.
-   *
-   * With `net: true` it also waits for network idle: zero in-flight requests for
-   * `quietMs`. It tracks requests by `requestId` (added on `requestWillBeSent`,
-   * removed on `loadingFinished`/`loadingFailed`), so it correctly waits through a
-   * slow request's silent gap — a plain "no new event for a while" check would
-   * call that gap settled too early. WebSocket/EventSource requests never finish,
-   * so they are excluded, and a navigation (revision bump) resets the in-flight
-   * set so a stale request from the old document cannot hang it. `net: true` needs
-   * the tab subscribed to `net` first (subscriptions are not retroactive); if it
-   * is not, this throws.
-   *
-   * Returns `quiet: false` if `timeoutMs` ran out while the page still changed. A
-   * page that never settles is a real answer, not an error.
+   * Returns `quiet: false` if `timeoutMs` ran out while the page was still busy.
+   * A page that never settles is a real answer, not an error.
    */
   async settled(
     tabId: number,
-    opts: { quietMs?: number; timeoutMs?: number; pollMs?: number; net?: boolean } = {},
-  ): Promise<{ revision: number; quiet: boolean }> {
-    const quietMs = opts.quietMs ?? 500;
-    const timeoutMs = opts.timeoutMs ?? 10_000;
-    const pollMs = opts.pollMs ?? 100;
-    const watchNet = opts.net ?? false;
-    if (watchNet) await this._requireNet(tabId);
-    const deadline = Date.now() + timeoutMs;
-    let last = await this.revision(tabId);
-    // Start the net cursor at "now" so only requests after this call count.
-    let netCursor = watchNet ? (await this.readEvents(tabId, {})).cursor : undefined;
-    let records = new Map<string, NetRecord>();
-    let lastActive = Date.now();
-    while (Date.now() < deadline) {
-      await sleep(pollMs);
-      let active = false;
-      const current = await this.revision(tabId);
-      if (current !== last) {
-        last = current;
-        records = new Map(); // a navigation retires the old document's in-flight requests
-        active = true;
-      }
-      if (watchNet) {
-        const page = await this.readEvents(tabId, { cursor: netCursor, filter: /^Network\./ });
-        netCursor = page.cursor;
-        if (page.events.length > 0) active = true;
-        collectNetRecords(page.events, records);
-        if (inFlightCount(records) > 0) active = true; // still pending → not idle
-      }
-      if (active) {
-        lastActive = Date.now();
-        continue;
-      }
-      if (Date.now() - lastActive >= quietMs) return { revision: last, quiet: true };
-    }
-    return { revision: last, quiet: false };
+    opts: { timeoutMs?: number } = {},
+  ): Promise<{ quiet: boolean; ms: number }> {
+    const t0 = Date.now();
+    const r = await this.run(
+      [{ cmd: "wait", cond: { idle: true }, timeout: opts.timeoutMs ?? 10_000 }],
+      {
+        tab: tabId,
+      },
+    );
+    const step = r.steps[0];
+    if (step && "ok" in step && step.ok)
+      return { quiet: true, ms: (step.result as { ms: number }).ms };
+    if (step && "ok" in step && step.error.code === "TIMEOUT")
+      return { quiet: false, ms: Date.now() - t0 };
+    const err =
+      step && "error" in step
+        ? step.error
+        : { error: r.text, code: "INTERNAL" as const, retriable: false };
+    throw new RelayError(err.error, err.code, err.retriable);
   }
 
   /**
@@ -733,7 +719,6 @@ export class RelayClient {
     urlRe: RegExp,
     opts: { timeoutMs?: number; pollMs?: number; cursor?: string } = {},
   ): Promise<CapturedResponse> {
-    await this._requireNet(tabId);
     const timeoutMs = opts.timeoutMs ?? 10_000;
     const pollMs = opts.pollMs ?? 100;
     const deadline = Date.now() + timeoutMs;
@@ -760,7 +745,6 @@ export class RelayClient {
     urlRe: RegExp,
     opts: { settleMs?: number; timeoutMs?: number; pollMs?: number; cursor?: string } = {},
   ): Promise<CapturedResponse[]> {
-    await this._requireNet(tabId);
     const settleMs = opts.settleMs ?? 1_000;
     const timeoutMs = opts.timeoutMs ?? 15_000;
     const pollMs = opts.pollMs ?? 100;
@@ -794,11 +778,11 @@ export class RelayClient {
   async withTab<T>(
     target: RegExp | number | TabInfo,
     fn: (tab: TabInfo) => Promise<T>,
-    opts: { events?: EventSelector[]; sessions?: boolean; openUrl?: string } = {},
+    opts: { events?: EventSelector[]; openUrl?: string } = {},
   ): Promise<T> {
     const tab = await this._resolveTab(target, opts.openUrl);
     const wasAttached = (await this.page(tab.tabId).catch(() => null))?.attached ?? false;
-    await this.attach(tab.tabId, { events: opts.events, sessions: opts.sessions });
+    await this.attach(tab.tabId, opts.events ? { events: opts.events } : {});
     try {
       return await fn(tab);
     } finally {
@@ -818,16 +802,6 @@ export class RelayClient {
       return openUrl ? await this.findOrOpenTab(target, openUrl) : await this.findTab(target);
     }
     return target;
-  }
-
-  private async _requireNet(tabId: number): Promise<void> {
-    const subs = await this.subscription(tabId);
-    if (!subs.some((s) => s.startsWith("Network")))
-      throw new RelayError(
-        `tab ${tabId} is not subscribed to Network; subscribe "net" first (subscriptions are not retroactive)`,
-        "BAD_REQUEST",
-        false,
-      );
   }
 
   private async _fetchBody(tabId: number, rec: NetRecord): Promise<CapturedResponse> {

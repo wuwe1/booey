@@ -116,9 +116,9 @@ try {
   }
 
   // ---- attach returns the subscription it actually installed ----
-  const sub = await relay.attach(1001, { events: ["net"] });
+  const sub = await relay.attach(1001);
   chk("attach reports enabled domains", sub.enabled.includes("Network"), true);
-  chk("attach expands the preset", sub.events.includes("Network.responseReceived"), true);
+  chk("attach holds the base events", sub.events.includes("Network.responseReceived"), true);
   chk("attach reports no failures", sub.failed.length, 0);
 
   // ---- running code ----
@@ -130,12 +130,12 @@ try {
 
   // ---- events, with the cursor ----
   await wait(350);
-  const p1 = await relay.readEvents(1001);
-  chk("readEvents returns the burst", p1.events.length, 3);
+  const p1 = await relay.readEvents(1001, { filter: /^Network\./ });
+  chk("readEvents returns the burst's requests", p1.events.length, 3);
   chk("...not truncated", p1.truncated, false);
-  await relay.subscribe(1001, ["net"]);
+  await relay.subscribe(1001, []);
   await wait(350);
-  const p2 = await relay.readEvents(1001, { cursor: p1.cursor });
+  const p2 = await relay.readEvents(1001, { cursor: p1.cursor, filter: /^Network\./ });
   chk("cursor returns only new events", p2.events.length, 3);
   chk("cursor advances", p2.cursor !== p1.cursor && !p2.reset, true);
   chk(
@@ -152,22 +152,19 @@ try {
   );
 
   // ---- sessions (out-of-process iframes) ----
-  // Without sessions:true nothing auto-attaches, so the pool must stay empty
-  // rather than quietly reporting stale or invented targets.
-  chk("no session pool without sessions:true", (await relay.sessions(1002)).length, 0);
-
-  const withSessions = await relay.attach(1002, { events: ["nav"], sessions: true });
+  // Every fresh attachment auto-attaches out-of-process frames (flat sessions).
+  await relay.detach(1002).catch(() => {});
+  const fresh = await relay.attach(1002);
   chk(
-    "sessions:true implies the targets preset",
-    withSessions.events.includes("Target.attachedToTarget"),
+    "every attachment carries the Target events",
+    fresh.events.includes("Target.attachedToTarget"),
     true,
   );
   // Target has no enable method — its events come from setAutoAttach. It must
   // show up in neither list: reporting it as failed would put a permanent entry
   // in `failed`, whose whole job is to flag a typo'd domain name.
-  chk("Target is not reported as enabled", withSessions.enabled.includes("Target"), false);
-  chk("...nor as failed", JSON.stringify(withSessions.failed).includes("Target"), false);
-  await wait(200);
+  chk("Target is not reported as enabled", fresh.enabled.includes("Target"), false);
+  chk("...nor as failed", JSON.stringify(fresh.failed).includes("Target"), false);
   const pool = await relay.sessions(1002);
   chk("auto-attach populated the pool", pool.length, 1);
   chk("...keyed on a stable targetId", pool[0].targetId, "TGT-1002-1");
@@ -185,83 +182,49 @@ try {
 
   // Sessions die with the attachment; handing out invalidated sessionIds after a
   // reattach would be worse than reporting none.
-  await relay.attach(1002, { events: ["nav"], sessions: true });
-  await wait(200);
-  chk("re-attach repopulates from scratch", (await relay.sessions(1002)).length, 1);
   await relay.detach(1002);
   chk("detach empties the pool", (await relay.sessions(1002)).length, 0);
+  await relay.attach(1002);
+  chk("re-attach repopulates from scratch", (await relay.sessions(1002)).length, 1);
 
-  // ---- page revision ----
-  // The subscription bounds what can bump it: an unsubscribed dirtying event is
-  // dropped in the extension and the daemon never learns of it.
-  await relay.subscribe(1001, ["nav", "dom"]);
+  // ---- page, settled ----
   const p0 = await relay.page(1001);
   chk("page() reports the tab", p0.tabId, 1001);
   chk("page() reports attached", p0.attached, true);
-  const r0 = p0.revision;
+  chk("page() no longer carries a revision", "revision" in p0, false);
 
-  await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });
-  await wait(200);
-  const r1 = await relay.revision(1001);
-  chk("a dirtying event bumps the revision", r1 > r0, true);
-  chkc(
-    "...and says what did it",
-    (await relay.page(1001)).lastDirty?.method,
-    "Page.loadEventFired",
-  );
+  // settled() is `wait --idle` in the daemon: a still page answers at once...
+  const tQuiet = Date.now();
+  const quiet = await relay.settled(1001, { timeoutMs: 5000 });
+  chk(`settled() returns quiet on a still page (${Date.now() - tQuiet}ms)`, quiet.quiet, true);
+  chk("...without waiting out a fixed quiet window", Date.now() - tQuiet < 300, true);
 
-  await relay.send(1001, "Test.dirty", { method: "DOM.documentUpdated" });
-  await wait(200);
-  chk("dom preset catches document swaps too", (await relay.revision(1001)) > r1, true);
-
-  const r2 = await relay.revision(1001);
-  await relay.send(1001, "Runtime.evaluate", { expression: "1" });
-  await wait(200);
-  chk("a plain command does NOT bump it", await relay.revision(1001), r2);
-
-  // An event nobody subscribed to cannot bump anything.
-  await relay.subscribe(1001, ["net"]);
-  const r3 = await relay.revision(1001);
-  await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });
-  await wait(200);
-  chk("unsubscribed dirtying event is invisible", await relay.revision(1001), r3);
-
-  // A detach is a gap in observation, so it moves the revision, and the count
-  // never starts over: a caller holding a baseline from before the gap must
-  // never read "unchanged" across it.
-  await relay.subscribe(1001, ["nav", "dom"]);
-  await relay.send(1001, "Test.dirty", {});
-  await wait(200);
-  const beforeGap = await relay.revision(1001);
-  await relay.detach(1001);
-  await relay.attach(1001, { events: ["nav", "dom"] });
+  // ...and a request that never finishes keeps it busy until the timeout.
+  const hang = (method, params) =>
+    relay.send(1001, "Test.strayEvent", { tabId: 1001, method, params });
+  await hang("Network.requestWillBeSent", {
+    requestId: "HANG-1",
+    request: { url: "https://seller.shopee.tw/api/slow", method: "GET" },
+    type: "XHR",
+  });
+  const tBusy = Date.now();
+  const busy = await relay.settled(1001, { timeoutMs: 600 });
+  chk("settled() reports quiet:false while a request is in flight", busy.quiet, false);
+  chk("...after its timeout", Date.now() - tBusy >= 550, true);
+  await hang("Network.loadingFinished", { requestId: "HANG-1" });
   chk(
-    "a detach and re-attach moves the revision past any baseline",
-    (await relay.revision(1001)) > beforeGap,
+    "...and quiet once it finished",
+    (await relay.settled(1001, { timeoutMs: 2000 })).quiet,
     true,
   );
 
-  // settled(): quiet page returns fast; churning page reports quiet:false.
-  await relay.subscribe(1001, ["nav", "dom"]);
-  const tQuiet = Date.now();
-  const quiet = await relay.settled(1001, { quietMs: 300, timeoutMs: 5000, pollMs: 50 });
-  chk(`settled() returns quiet on a still page (${Date.now() - tQuiet}ms)`, quiet.quiet, true);
-
-  const churn = setInterval(() => {
-    relay.send(1001, "Test.dirty", {}).catch(() => {});
-  }, 100);
-  const busy = await relay.settled(1001, { quietMs: 400, timeoutMs: 1500, pollMs: 50 });
-  clearInterval(churn);
-  chk("settled() reports quiet:false while the page churns", busy.quiet, false);
-  await wait(600);
-
   // ---- snapshot (one capture per renderer, rendered in the daemon) ----
   const snap = await relay.snapshot(1001);
-  chk("snapshot text: ref, role, quoted name", snap.text, 'e4 button "加入购物车"');
+  chk("snapshot text: ref, role, quoted name", snap.text.split("\n")[0], 'e4 button "加入购物车"');
   chk("snapshot carries the viewport", `${snap.viewport.w}x${snap.viewport.h}`, "1280x720");
   const tight = await relay.snapshot(1001, { max: 5 });
-  chk("a snapshot over budget prints its cut", tight.text, "… 1 more line (all: true)");
-  chk("...and reports it", tight.cut?.lines, 1);
+  chk("a snapshot over budget prints its cut", tight.text, "… 3 more lines (all: true)");
+  chk("...and reports it", tight.cut?.lines, 3);
   try {
     await relay.snapshot(1001, { scope: "e999" });
     chk("a scope that is not on the page throws", false, true);
@@ -290,8 +253,7 @@ try {
   await relay.send(1001, "Test.page", { name: "base" });
 
   // ---- cross-frame snapshot: the OOPIF spliced under its host element ----
-  await relay.attach(1002, { events: ["nav"], sessions: true });
-  await wait(200);
+  await relay.attach(1002);
   const snap2 = await relay.snapshot(1002);
   chk(
     "cross-frame snapshot splices the OOPIF under its host, with frame refs",
@@ -498,7 +460,7 @@ try {
     chk("...classified as a connection failure", isRelayConnectionFailure(e), true);
   }
   // ---- L1 ergonomics: network capture + waits (single browser, tab 1001) ----
-  await relay.subscribe(1001, ["net"]); // mock re-emits its net burst on a sub change
+  await relay.subscribe(1001, []); // mock re-emits its burst on a sub change
   const resp = await relay.waitForResponse(1001, /get_product_extensive_info/, { timeoutMs: 3000 });
   chk("waitForResponse matches the api url", /get_product_extensive_info/.test(resp.url), true);
   chk("...carries status", resp.status, 200);
@@ -516,16 +478,11 @@ try {
     true,
   );
 
-  const s = await relay.settled(1001, { quietMs: 300, timeoutMs: 3000, net: true });
-  chk("settled({net}) goes quiet", s.quiet, true);
-
-  await relay.subscribe(1001, ["nav"]); // drop Network
-  try {
-    await relay.waitForResponse(1001, /x/, { timeoutMs: 500 });
-    chk("waitForResponse without net subscription throws", false, true);
-  } catch (e) {
-    chk("...code BAD_REQUEST (subscribe net first)", e.code, "BAD_REQUEST");
-  }
+  chk(
+    "settled() goes quiet after the burst",
+    (await relay.settled(1001, { timeoutMs: 3000 })).quiet,
+    true,
+  );
 
   // ---- withTab: attach, run, and detach only what it attached ----
   let gotTab = 0;

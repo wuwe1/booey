@@ -41,6 +41,11 @@ export const PAGE_FN = {
     "function(hit){for(let n=hit;n;n=n.parentNode||n.host)if(n===this)return true;return false}",
   selectAll:
     "function(){if(typeof this.select==='function'){this.select();return}const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r)}",
+  checked: "function(){return !!this.checked}",
+  text: "function(){return this.innerText??this.textContent}",
+  value: "function(){return 'value' in this?String(this.value):null}",
+  html: "function(){return this.outerHTML}",
+  attr: "function(n){return this.getAttribute(n)}",
   selectOption:
     "function(want){const o=[...(this.options||[])];const hit=o.find(x=>x.value===want)||o.find(x=>x.label.trim()===want||x.text.trim()===want);if(!hit)return false;this.value=hit.value;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return true}",
 } as const;
@@ -90,7 +95,7 @@ async function objectOf(cdp: CdpCall, backendNodeId: number, session?: string): 
 }
 
 /** Run a PAGE_FN on the element; returns its by-value result. */
-async function callOn(cdp: CdpCall, el: ResolvedRef, fn: string, args: unknown[] = []) {
+export async function callOn(cdp: CdpCall, el: ResolvedRef, fn: string, args: unknown[] = []) {
   const s = el.session ?? undefined;
   let objectId: string;
   try {

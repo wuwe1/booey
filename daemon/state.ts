@@ -3,9 +3,9 @@
 //
 //   Registry    every link, every browser by id, every tab by handle
 //   Browser     outlives its link (one WS): a same-id reconnect swaps the link
-//   Tab         outlives its attachment: handle, lane, refs, revision
+//   Tab         outlives its attachment: handle, lane, refs
 //   Attachment  exists only while the debugger is attached: subscription,
-//               domains, event log, out-of-process sessions
+//               domains, event log, page watch (settle), out-of-process sessions
 //
 // What survives what:
 //
@@ -27,10 +27,10 @@ import {
   BROWSER_GRACE_MS,
   CMD_TIMEOUT_MS,
   compileFilter,
-  DIRTY_EVENT_METHODS,
   domainsOf,
   EVENT_CACHE_CAP,
   expandEventSelectors,
+  extrasOf,
   MAX_INFLIGHT_PER_TAB,
 } from "./config.ts";
 import { BooeyError, fromExtErr } from "./errors.ts";
@@ -45,9 +45,10 @@ import {
   type PageModel,
 } from "./page/capture.ts";
 import { parseRef, type RefIdentity, RefTable } from "./page/refs.ts";
-import { render } from "./page/render.ts";
+import { findLines, render } from "./page/render.ts";
+import { PAGE_EXPR, PageWatch } from "./page/settle.ts";
 import { fingerprintOf, nodeRecords, type Snapshot } from "./page-model.ts";
-import { classify, type Lane, newLane, type Order } from "./sched.ts";
+import { classify, type Lane, type Lease, newLane, type Order } from "./sched.ts";
 import {
   type ChromeTabId,
   type CmdBody,
@@ -79,6 +80,16 @@ const FOCUS_EMULATION: WireCall = {
 const FRAME_TREE: WireCall = { method: "Page.getFrameTree" };
 
 /**
+ * Read with the frame tree: whether a load is in progress, which settle cannot
+ * learn from events that fired before the attach. Sent after Page.enable on the
+ * same session, so a load that ends later is reported.
+ */
+const READY_STATE: WireCall = {
+  method: "Runtime.evaluate",
+  params: { expression: PAGE_EXPR.readyState, returnByValue: true },
+};
+
+/**
  * Flat auto-attach, so out-of-process iframes become addressable sessions.
  * Pausing every new target until we release it would hold up page loads the
  * caller never asked us to inspect, so `waitForDebuggerOnStart` is off.
@@ -103,7 +114,6 @@ export interface Subscription {
   events: string[];
   enabled?: string[];
   failed?: { domain: string; message: string }[];
-  sessions?: SessionInfo[];
 }
 
 /** One flat auto-attached target: an OOPIF or worker. Keyed on targetId. */
@@ -119,8 +129,6 @@ export interface PageInfo {
   tabId: number;
   handle: TabHandle;
   attached: boolean;
-  revision: number;
-  lastDirty: { method: string; ts: number } | null;
   events: string[];
   url: string;
 }
@@ -146,6 +154,13 @@ export interface SnapshotOpts {
   new?: boolean;
 }
 
+/** What `find` answers. */
+export interface Found {
+  text: string;
+  refs: number;
+  cut: { lines: number; hint: string } | null;
+}
+
 /** A capture, and the documents its refs are pinned to (see RefTable.pins). */
 export interface Captured {
   model: PageModel;
@@ -155,6 +170,8 @@ export interface Captured {
 export interface CallOpts {
   order?: Order;
   timeoutMs?: number;
+  /** The run this command belongs to (sched.ts leases). */
+  lease?: Lease;
 }
 
 // ---- reconcile (pure) ----
@@ -220,6 +237,8 @@ export interface Attachment {
   domains: Set<string>;
   /** Its generation is the attachment's: a cursor never reads across a re-attach. */
   readonly log: EventLog;
+  /** Load state, navigations, requests in flight, dialog: what settle reads. Replaced after a gap. */
+  watch: PageWatch;
   /**
    * targetId → session. Keyed on targetId, not sessionId: the sessionId is
    * reissued on reattach, the targetId keeps naming the same live frame. Neither
@@ -242,14 +261,6 @@ export class Tab {
   attachment: Attachment | null = null;
   /** An attach in flight, shared by concurrent first users. */
   private attaching: Promise<Subscription> | null = null;
-  /**
-   * Monotonic for the tab's life, bumped by every dirtying event and every gap in
-   * observation (detach, link drop). Never reset, so a baseline from before a gap
-   * cannot read "unchanged" after it. The v3 client's settled() reads it; U5
-   * replaces that with a daemon-side settle.
-   */
-  revision = 0;
-  lastDirty: { method: string; ts: number } | null = null;
   /** Settles once the frame table was re-read after a reconnect; refs resolve after it. */
   framesReady: Promise<void> = Promise.resolve();
 
@@ -274,8 +285,6 @@ export class Tab {
       tabId: this.id,
       handle: this.handle,
       attached: this.attachment !== null,
-      revision: this.revision,
-      lastDirty: this.lastDirty,
       events: this.attachment?.selectors ?? [],
       url: this.info.url,
     };
@@ -283,39 +292,39 @@ export class Tab {
 
   // ---- attachment lifecycle ----
 
-  /** Attached, or attached now with the default subscription. Concurrent callers share one attach. */
+  /** Attached, or attached now with the base subscription. Concurrent callers share one attach. */
   async ensureAttached(): Promise<Attachment> {
     if (this.attachment) return this.attachment;
-    await (this.attaching ?? this.open(expandEventSelectors(null), false));
+    await (this.attaching ?? this.open(expandEventSelectors(null)));
     if (!this.attachment)
       throw new BooeyError("TAB_DETACHED", `tab ${this.id} was detached while attaching`);
     return this.attachment;
   }
 
   /**
-   * Attach (if needed) and set the subscription the caller asked for. Without
-   * `events` or `sessions` an attached tab keeps the subscription it has.
-   * @param sessions also flat auto-attach, which implies the `targets` preset:
-   *   without those events the session pool cannot be kept.
+   * Attach (if needed) and set the extra events the caller asked for, on top of
+   * BASE_EVENTS. Without `extra` an attached tab keeps what it has.
    */
-  async attach(events: unknown, sessions: boolean): Promise<Subscription> {
+  async attach(extra: unknown): Promise<Subscription> {
     if (this.attaching) await this.attaching.catch(() => {});
-    const withTargets = sessions
-      ? [...((events as string[] | null) ?? expandEventSelectors(null)), "targets"]
-      : events;
-    const selectors = expandEventSelectors(withTargets);
+    const selectors = expandEventSelectors(extra);
     const att = this.attachment;
     if (att) {
-      if (events != null || sessions) return this.subscribe(att, selectors, sessions, false);
+      if (extra != null) return this.subscribe(att, selectors, false);
       return { events: att.selectors };
     }
-    return this.open(selectors, sessions);
+    return this.open(selectors);
+  }
+
+  /** The extra events in force (selectors, presets expanded). */
+  extras(): string[] {
+    return extrasOf(this.attachment?.selectors ?? []);
   }
 
   /** A new attachment, marked before the wire attach goes out (see begin). */
-  private open(selectors: string[], sessions: boolean): Promise<Subscription> {
+  private open(selectors: string[]): Promise<Subscription> {
     const att = this.begin(selectors, new Set());
-    const p: Promise<Subscription> = this.subscribe(att, selectors, sessions, true)
+    const p: Promise<Subscription> = this.subscribe(att, selectors, true)
       .catch((e) => {
         if (this.attachment === att) this.attachment = null;
         throw e;
@@ -337,6 +346,7 @@ export class Tab {
       selectors,
       domains,
       log: new EventLog(this.registry.newGen(), EVENT_CACHE_CAP),
+      watch: new PageWatch(),
       sessions: new Map(),
     };
     this.refs.forgetFrames();
@@ -350,22 +360,19 @@ export class Tab {
    * owns the domains: the setup enables what the subscription now needs and
    * disables what it no longer does. A refused enable is a typo'd domain, so it
    * comes back in `failed` instead of failing the attach.
-   * @param fresh a new attachment: also focus emulation and the frame tree.
+   * @param fresh a new attachment: also focus emulation, flat auto-attach (out-of-process
+   *   frames become sessions), the frame tree and the load state.
    */
   private async subscribe(
     att: Attachment,
     selectors: string[],
-    sessions: boolean,
     fresh: boolean,
   ): Promise<Subscription> {
     const have = att.domains;
     const want = domainsOf(selectors);
     const enable = [...want].filter((d) => !have.has(d)).sort();
     const disable = [...have].filter((d) => !want.has(d)).sort();
-    const tail = [
-      ...(fresh ? [FOCUS_EMULATION, FRAME_TREE] : []),
-      ...(sessions ? [AUTO_ATTACH] : []),
-    ];
+    const tail = fresh ? [FOCUS_EMULATION, AUTO_ATTACH, FRAME_TREE, READY_STATE] : [];
     const setup: WireCall[] = [
       ...enable.map((d) => ({ method: `${d}.enable` })),
       ...disable.map((d) => ({ method: `${d}.disable` })),
@@ -386,20 +393,24 @@ export class Tab {
     });
     att.domains = now;
     att.selectors = selectors;
+    const at = (call: WireCall) => r.setup[enable.length + disable.length + tail.indexOf(call)];
+    if (fresh) this.seedWatch(att.watch, at(FRAME_TREE), at(READY_STATE));
     for (const [i, call] of tail.entries()) {
       const o = r.setup[enable.length + disable.length + i];
-      if (o?.ok && call === FRAME_TREE) this.refs.seed(loadersOf((o.result as any)?.frameTree, {}));
       if (!o || o.ok) continue;
       // Without auto-attach there are no sessions, so that one fails the call.
       if (call === AUTO_ATTACH) throw fromExtErr(o.err, call.method);
       this.log(`${call.method} on tab ${this.id}: ${o.err.message}`);
     }
-    return {
-      events: selectors,
-      enabled: [...now].sort(),
-      failed,
-      ...(sessions ? { sessions: this.sessionList() } : {}),
-    };
+    return { events: selectors, enabled: [...now].sort(), failed };
+  }
+
+  /** What a setup's frame tree and readyState say: the frames refs pin to, and the load state. */
+  private seedWatch(watch: PageWatch, tree?: Outcome, ready?: Outcome): void {
+    const frameTree = tree?.ok ? (tree.result as any)?.frameTree : undefined;
+    if (frameTree) this.refs.seed(loadersOf(frameTree, {}));
+    const state = ready?.ok ? (ready.result as any)?.result?.value : undefined;
+    watch.seed(frameTree?.frame, state, this.info.status === "loading");
   }
 
   async detach(): Promise<void> {
@@ -417,7 +428,6 @@ export class Tab {
     if (!this.attachment) return;
     this.attachment = null;
     this.refs.forgetFrames();
-    this.revision++;
   }
 
   /** The browser took the debugger away: end, and fail this tab's commands now. */
@@ -428,39 +438,46 @@ export class Tab {
 
   /**
    * The link dropped and came back with the session alive. Events may have been
-   * lost meanwhile (a gap in the log, a bump of the revision), the filter may be
-   * gone (a service worker restart), and the frames may have navigated: one
-   * attach round trip re-installs the filter and re-reads every frame tree.
+   * lost meanwhile (a gap in the log; the page watch starts over), the filter may
+   * be gone (a service worker restart), and the frames may have navigated: one
+   * attach round trip re-installs the filter, re-reads every frame tree and the
+   * load state.
    */
   keepAcrossGap(): void {
     const att = this.attachment;
     if (!att) return;
     att.log.gap();
-    this.revision++;
+    att.watch = new PageWatch();
     this.refs.forgetFrames();
     const frames = [...att.sessions.values()].filter((s) => s.type === "iframe");
-    const setup = [FRAME_TREE, ...frames.map((s) => ({ ...FRAME_TREE, session: s.sessionId }))];
+    const setup = [
+      READY_STATE,
+      FRAME_TREE,
+      ...frames.map((s) => ({ ...FRAME_TREE, session: s.sessionId })),
+    ];
     this.framesReady = this.browser
       .call({ type: "attach", tab: this.id, filter: compileFilter(att.selectors), setup })
-      .then((r) =>
+      .then((r) => {
+        this.seedWatch(att.watch, r.setup[1], r.setup[0]);
         r.setup.forEach((o, i) => {
+          if (i < 2) return;
           if (o.ok) this.refs.seed(loadersOf((o.result as any)?.frameTree, {}));
-          else if (i > 0) this.sessionGone(att, frames[i - 1]!.targetId);
-        }),
-      )
+          else this.sessionGone(att, frames[i - 2]!.targetId);
+        });
+      })
       .catch((e) => this.log(`re-reading frames of tab ${this.id}: ${(e as Error).message}`));
   }
 
   /**
    * The extension holds a session this daemon never attached (the daemon
-   * restarted). Take it over with a new generation. Its domains were enabled
-   * by whoever installed `filter`; a session with no filter gets the default.
+   * restarted). Take it over with a new generation, keeping the extras its
+   * filter carries. Its domains were enabled by whoever installed `filter`.
    */
   adopt(filter: WireFilter | null): void {
-    const selectors = filter ? selectorsOf(filter) : expandEventSelectors(null);
-    const att = this.begin(selectors, filter ? domainsOf(selectors) : new Set());
-    const sessions = selectors.includes("Target.attachedToTarget");
-    this.framesReady = this.subscribe(att, selectors, sessions, true).then(
+    const theirs = filter ? selectorsOf(filter) : [];
+    const selectors = expandEventSelectors(extrasOf(theirs));
+    const att = this.begin(selectors, domainsOf(theirs));
+    this.framesReady = this.subscribe(att, selectors, true).then(
       () => {},
       (e) => {
         if (this.attachment === att) this.attachment = null;
@@ -509,9 +526,12 @@ export class Tab {
   }
 
   /** CDP on this tab for page/*; Chrome's refusals throw (isCdpRefusal). */
-  cdpCall(): CdpCall {
+  cdpCall(lease?: Lease): CdpCall {
     return (method, params, sessionId) =>
-      this.cdp(method, params as Record<string, unknown>, sessionId ? { sessionId } : {});
+      this.cdp(method, params as Record<string, unknown>, {
+        ...(sessionId ? { sessionId } : {}),
+        ...(lease ? { lease } : {}),
+      });
   }
 
   /** Attached and the frame table current: what resolving a ref needs. */
@@ -528,12 +548,6 @@ export class Tab {
 
   sessionList(): SessionInfo[] {
     return [...(this.attachment?.sessions.values() ?? [])];
-  }
-
-  /** Turn on flat auto-attach. Idempotent; re-sending it repairs the pool after a reload. */
-  async enableSessions(): Promise<{ sessions: SessionInfo[] }> {
-    await this.cdp(AUTO_ATTACH.method, AUTO_ATTACH.params);
-    return { sessions: this.sessionList() };
   }
 
   private sessionGone(att: Attachment, targetId: string): void {
@@ -555,8 +569,11 @@ export class Tab {
         openedAt: Date.now(),
       });
       // Its frameNavigated events come only from its own session (measured), and
-      // a ref into it goes stale on them.
-      if (info.type === "iframe") this.background("Page.enable", {}, params.sessionId);
+      // a ref into it goes stale on them; its requests count toward settle.
+      if (info.type === "iframe") {
+        this.background("Page.enable", {}, params.sessionId);
+        this.background("Network.enable", {}, params.sessionId);
+      }
       return;
     }
     if (method === "Target.detachedFromTarget") {
@@ -584,12 +601,8 @@ export class Tab {
     this.trackSession(att, method, p);
     if (method === "Page.frameNavigated" && p?.frame?.id && p.frame.loaderId)
       this.refs.frameNavigated(p.frame.id, p.frame.loaderId);
-    const ts = Date.now();
-    att.log.push({ method, params, ts, ...(sessionId ? { sessionId } : {}) });
-    if (DIRTY_EVENT_METHODS.has(method)) {
-      this.revision++;
-      this.lastDirty = { method, ts };
-    }
+    att.log.push({ method, params, ts: Date.now(), ...(sessionId ? { sessionId } : {}) });
+    att.watch.fold(method, p, sessionId);
   }
 
   // ---- page model ----
@@ -627,10 +640,7 @@ export class Tab {
       all: opts.all === true,
       interactive: opts.interactive === true,
     });
-    const ids = new Map<number, RefIdentity>();
-    for (const rec of nodeRecords(model, new Set(r.shown)))
-      ids.set(rec.index, { elementHash: rec.elementHash, fingerprint: fingerprintOf(rec) });
-    this.refs.remember(model, pins, r.shown, ids);
+    this.remember(model, pins, r.shown);
     this.refs.markSeen(model, pins);
     return {
       url: model.url,
@@ -640,6 +650,21 @@ export class Tab {
       text: r.text,
       cut: r.cut,
     };
+  }
+
+  /** Interactive elements whose name, text or value contains `text`; their refs are shown. */
+  async find(text: string, role: string | undefined, max: number | undefined): Promise<Found> {
+    const { model, pins } = await this.capture();
+    const r = findLines(model, text, role, max);
+    this.remember(model, pins, r.shown);
+    return { text: r.text, refs: r.shown.length, cut: r.cut };
+  }
+
+  private remember(model: PageModel, pins: Map<string, string>, shown: number[]): void {
+    const ids = new Map<number, RefIdentity>();
+    for (const rec of nodeRecords(model, new Set(shown)))
+      ids.set(rec.index, { elementHash: rec.elementHash, fingerprint: fingerprintOf(rec) });
+    this.refs.remember(model, pins, shown, ids);
   }
 
   private log(msg: string): void {
@@ -696,6 +721,7 @@ export class Browser {
       lane.queue.push({
         body,
         exclusive: sched.order === "exclusive",
+        lease: opts.lease ?? null,
         timeoutMs: budget(opts.timeoutMs),
         resolve: resolve as (o: Outcome) => void,
         reject,
