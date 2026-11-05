@@ -52,30 +52,33 @@
     "prepare": "npm run build",
     "test": "node test/integration.mjs && node test/client.mjs",
     "test:client": "node test/client.mjs",
-    "test:unit": "node --test test/capture.test.ts test/page-model.test.ts test/refs.test.ts test/create-daemon.test.ts test/fuzzy.test.ts test/agent.test.ts test/ergonomics.test.ts test/port.test.ts",
+    "test:unit": "node --test test/capture.test.ts test/page-model.test.ts test/refs.test.ts test/create-daemon.test.ts test/fuzzy.test.ts test/agent.test.ts test/ergonomics.test.ts test/port.test.ts test/wire-gen.test.ts",
     "test:e2e": "node test/e2e-browser.mjs",
     "bench": "node test/bench.mjs",
     "test:pack": "node test/pack.mjs",
     "calibrate": "node test/calibrate-fuzzy.mjs --sweep",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.extension.json",
     "lint": "biome check",
     "lint:fix": "biome check --write",
     "format": "biome format --write",
     "format:check": "biome format",
     "version:check": "node scripts/check-versions.mjs",
-    "check": "npm run version:check && npm run typecheck && npm run lint && npm run test:unit && npm test && npm run test:pack"
+    "gen": "node scripts/gen-wire.mjs",
+    "gen:check": "node scripts/gen-wire.mjs --check",
+    "check": "npm run version:check && npm run gen:check && npm run typecheck && npm run lint && npm run test:unit && npm test && npm run test:pack"
   },
   "dependencies": {
     "ws": "^8.18.0"
   },
   "booey": {
-    "protocolVersion": 7
+    "protocolVersion": 8
   },
   "engines": {
     "node": ">=22.18"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.5.10",
+    "@types/chrome": "^0.3.7",
     "@types/node": "^26.2.0",
     "@types/ws": "^8.18.1",
     "typescript": "^7.0.2"

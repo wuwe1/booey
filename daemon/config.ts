@@ -1,9 +1,9 @@
-// Shared daemon constants. See ../docs/SPEC.md for the protocol contract.
+// Shared daemon constants. See ../docs/SPEC.md for the protocol contract. The
+// wire constants (PROTOCOL_VERSION, DEFAULT_PORT) live in wire.ts; the lane
+// classification lives in sched.ts.
 
-import { httpError } from "./http-error.ts";
-
-export const PROTOCOL_VERSION = 7; // bumped from 6: tabs.* commands (open/close/activate/list), see SPEC.md
-export const DEFAULT_PORT = 9224; // 9223 is the legacy v1 relay's port; keep them separate
+import { BooeyError } from "./errors.ts";
+import type { WireFilter } from "./wire.ts";
 
 /**
  * Parse a positive-finite number from the environment, falling back
@@ -33,54 +33,14 @@ export const MAX_INFLIGHT_PER_TAB = 8; // cap on concurrent unordered commands p
 /** How long /act waits for an element to get a box and come uncovered before NOT_INTERACTABLE. */
 export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
 
-/**
- * CDP methods safe to run concurrently within one tab: pure reads with no focus,
- * input, or navigation semantics. Everything not listed here is treated as
- * ordered (serialized per tab), so the default is always the safe one.
- *
- * The payoff is real: a page model wants one Accessibility.getFullAXTree per
- * frame (browser-use fans these out with asyncio.gather), and serializing them
- * costs one full relay round-trip each.
- */
-export const UNORDERED_CDP_METHODS = new Set([
-  "Accessibility.getFullAXTree",
-  "Accessibility.getPartialAXTree",
-  "Accessibility.getRootAXNode",
-  "Accessibility.queryAXTree",
-  "Browser.getVersion",
-  "CSS.getComputedStyleForNode",
-  "CSS.getInlineStylesForNode",
-  "CSS.getMatchedStylesForNode",
-  "DOM.describeNode",
-  "DOM.getBoxModel",
-  "DOM.getContentQuads",
-  "DOM.getDocument",
-  "DOM.getFrameOwner",
-  "DOM.getNodeForLocation",
-  "DOM.getOuterHTML",
-  "DOM.querySelector",
-  "DOM.querySelectorAll",
-  "DOM.resolveNode",
-  "DOMSnapshot.captureSnapshot",
-  "Network.getCookies",
-  "Network.getRequestPostData",
-  "Network.getResponseBody",
-  "Page.captureScreenshot",
-  "Page.getFrameTree",
-  "Page.getLayoutMetrics",
-  "Page.getNavigationHistory",
-  "Page.getResourceTree",
-  "Runtime.getProperties",
-  "Target.getTargetInfo",
-  "Target.getTargets",
-]);
-
 // ---- event subscriptions ----
 //
 // A selector is "Domain.method" or "Domain.*". Two levels come out of the same
-// list and both matter:
-//   - the DOMAINS to enable, which decides what Chrome bothers to generate
-//   - the METHODS to forward, which decides what crosses the SW → daemon wire
+// list and both matter, and the daemon owns both:
+//   - the DOMAINS to enable (domainsOf), which decides what Chrome bothers to
+//     generate; the daemon sends the `X.enable` calls in `attach.setup`
+//   - the METHODS to forward (compileFilter), which decides what crosses the
+//     SW → daemon wire; the extension only runs the compiled filter
 //
 // v3 and earlier enabled Network + Runtime + Page on every attach and forwarded
 // every event. Runtime was the expensive one: it exists to deliver
@@ -162,23 +122,52 @@ const SELECTOR_RE = /^[A-Za-z][A-Za-z0-9]*\.(\*|[A-Za-z][A-Za-z0-9]*)$/;
 export function expandEventSelectors(input: unknown): string[] {
   if (input == null) return expandEventSelectors(DEFAULT_EVENTS);
   if (!Array.isArray(input))
-    throw httpError(400, "events must be an array of selectors or preset names");
+    throw new BooeyError("BAD_REQUEST", "events must be an array of selectors or preset names");
   const out = new Set<string>(REQUIRED_EVENTS);
   for (const raw of input) {
     if (typeof raw !== "string" || !raw)
-      throw httpError(400, `bad event selector: ${JSON.stringify(raw)}`);
+      throw new BooeyError("BAD_REQUEST", `bad event selector: ${JSON.stringify(raw)}`);
     const preset = EVENT_PRESETS[raw];
     if (preset) {
       for (const sel of preset) out.add(sel);
       continue;
     }
     if (!SELECTOR_RE.test(raw)) {
-      throw httpError(
-        400,
+      throw new BooeyError(
+        "BAD_REQUEST",
         `bad event selector ${JSON.stringify(raw)} — want "Domain.method", "Domain.*", or a preset (${Object.keys(EVENT_PRESETS).join(" / ")})`,
       );
     }
     out.add(raw);
   }
   return [...out].sort();
+}
+
+/** Expanded selectors → the filter the extension runs on every event. */
+export function compileFilter(selectors: readonly string[]): WireFilter {
+  const exact: string[] = [];
+  const wild: string[] = [];
+  for (const sel of selectors) {
+    const dot = sel.indexOf(".");
+    if (sel.slice(dot + 1) === "*") wild.push(sel.slice(0, dot));
+    else exact.push(sel);
+  }
+  return { exact, wild };
+}
+
+/**
+ * Domains that deliver events without an enable call. `Target.enable` does not
+ * exist (-32601); Target events come from Target.setAutoAttach. Enabling it would
+ * put a permanent entry in `failed`, whose whole job is to flag a typo'd domain.
+ */
+const NO_ENABLE_DOMAINS: ReadonlySet<string> = new Set(["Target"]);
+
+/** Expanded selectors → the CDP domains the daemon enables for them. */
+export function domainsOf(selectors: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const sel of selectors) {
+    const domain = sel.slice(0, sel.indexOf("."));
+    if (!NO_ENABLE_DOMAINS.has(domain)) out.add(domain);
+  }
+  return out;
 }

@@ -25,19 +25,18 @@
 import type { WebSocket } from "ws";
 import {
   CMD_TIMEOUT_MS,
+  compileFilter,
   DEFAULT_EVENTS,
   DIRTY_EVENT_METHODS,
+  domainsOf,
   EVENT_CACHE_CAP,
   expandEventSelectors,
   MAX_INFLIGHT_PER_TAB,
-  PROTOCOL_VERSION,
-  UNORDERED_CDP_METHODS,
 } from "./config.ts";
-import { httpError } from "./http-error.ts";
+import { BooeyError, fromExtErr } from "./errors.ts";
 import {
   buildPageModel,
   type CdpCall,
-  CdpRefused,
   capturePage,
   type FrameSession,
   type PageModel,
@@ -46,37 +45,54 @@ import { parseRef, type RefIdentity, RefTable } from "./page/refs.ts";
 import { render } from "./page/render.ts";
 import { fingerprintOf, nodeRecords, type Snapshot } from "./page-model.ts";
 import { RingBuffer } from "./ring-buffer.ts";
+import { classify, type Order } from "./sched.ts";
+import {
+  type CmdBody,
+  type DaemonCmd,
+  type EventStats,
+  type ExtMsg,
+  type ExtPush,
+  type Hello,
+  PROTOCOL_VERSION,
+  type CdpCall as WireCall,
+  type WireResults,
+  type WireTab,
+} from "./wire.ts";
 
 /** Lane key for commands that address the browser rather than a tab. */
 const BROWSER_LANE = "browser";
 
-/**
- * chrome.tabs reports an unknown id as "No tab with id: N." That is a bad
- * address from the caller, not a debugger refusal, so it leaves the 200 branch.
- */
-const TAB_NOT_FOUND_RE = /^No tab with id: \d+/;
+/** Every attach: a background tab then takes input like a focused one. */
+const FOCUS_EMULATION: WireCall = {
+  method: "Emulation.setFocusEmulationEnabled",
+  params: { enabled: true },
+};
 
 /**
- * `tabs.*` commands go through chrome.tabs, never through the tab's debugger
- * session, so they ride the browser lane even when they name a tab. On the tab's
- * lane, closing a tab would queue behind a wedged command and wait out its
- * timeout.
+ * Flat auto-attach, so out-of-process iframes become addressable sessions.
+ * Pausing every new target until we release it would hold up page loads the
+ * caller never asked us to inspect, so `waitForDebuggerOnStart` is off.
  */
-function laneKey(msg: { type: string; tabId?: unknown }): number | string {
-  if (msg.type.startsWith("tabs.") || typeof msg.tabId !== "number") return BROWSER_LANE;
-  return msg.tabId;
-}
+const AUTO_ATTACH: WireCall = {
+  method: "Target.setAutoAttach",
+  params: { autoAttach: true, flatten: true, waitForDebuggerOnStart: false },
+};
 
+/** The HTTP shape of a tab (the wire calls the id `tab`). */
 export interface TabInfo {
   tabId: number;
   url: string;
   title: string;
 }
 
-export interface ExtStats {
-  matchedEvents: number;
-  filteredEvents: number;
-  droppedEvents: number;
+const tabInfo = (t: WireTab): TabInfo => ({ tabId: t.tab, url: t.url, title: t.title });
+
+/** What /attach and /events/subscribe answer. */
+export interface Subscription {
+  events: string[];
+  enabled?: string[];
+  failed?: { domain: string; message: string }[];
+  sessions?: SessionInfo[];
 }
 
 export interface PageStateEntry {
@@ -112,25 +128,27 @@ export interface CachedEvent {
 /** A command's waiter: promise resolve/reject + its lane + ordering + timer. */
 export interface Waiter {
   lane: Lane;
-  ordered: boolean;
+  exclusive: boolean;
+  /** Names the command in an error message: the CDP method, else the command type. */
+  what: string;
   resolve: (value: any) => void;
-  reject: (reason?: any) => void;
+  reject: (reason: BooeyError) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
 export interface QueueEntry {
   id: number;
-  msg: any;
-  ordered: boolean;
+  msg: DaemonCmd;
+  exclusive: boolean;
   timeoutMs: number;
   resolve: (value: any) => void;
-  reject: (reason?: any) => void;
+  reject: (reason: BooeyError) => void;
 }
 
 export interface Lane {
   key: number | string;
   inflight: Set<number>;
-  orderedInflight: boolean;
+  exclusiveInflight: boolean;
   queue: QueueEntry[];
 }
 
@@ -155,17 +173,14 @@ export interface Captured {
 function scopeIndex(model: PageModel, ref: string): number {
   const at = parseRef(ref);
   if (!at)
-    throw httpError(400, `bad scope ${JSON.stringify(ref)}; expected a ref like e88 or f1e33`);
+    throw new BooeyError(
+      "BAD_REQUEST",
+      `bad scope ${JSON.stringify(ref)}; expected a ref like e88 or f1e33`,
+    );
   const i = model.nodes.findIndex((n) => n.frame === at.frame && n.node === at.node);
-  if (i < 0) throw httpError(404, `scope ${ref} is not on the page; take a new snapshot`);
+  if (i < 0)
+    throw new BooeyError("NOT_FOUND", `scope ${ref} is not on the page; take a new snapshot`);
   return i;
-}
-
-/** A command's answer from the ext: ok:true carries `result`, ok:false carries `error`. */
-export interface ExtResult {
-  ok: boolean;
-  result?: any;
-  error?: { message: string; code?: string };
 }
 
 export class ExtConn {
@@ -175,7 +190,8 @@ export class ExtConn {
   label: string;
   helloed: boolean;
   lastSeen: number;
-  tabs: TabInfo[];
+  /** The tab list the extension last pushed (or answered tabs.list with). */
+  tabs: WireTab[];
   attachedTabs: Set<number>;
   nextMsgId: number;
   /** In-flight commands across every lane, keyed by wire message id. */
@@ -196,8 +212,14 @@ export class ExtConn {
    * for everything else that matters (focus, navigation, dialogs).
    */
   subscriptions: Map<number, string[]>;
+  /**
+   * tabId → the CDP domains this daemon enabled on it. The daemon owns domains:
+   * it diffs this against a new subscription and sends the `X.enable` /
+   * `X.disable` calls in `attach.setup`. Dies with the attachment.
+   */
+  domains: Map<number, Set<string>>;
   /** Last stats from a pong. */
-  stats: ExtStats | null;
+  stats: EventStats | null;
   /**
    * tabId → { revision, lastDirty }. `revision` is monotonic and bumped by any
    * event in DIRTY_EVENT_METHODS.
@@ -250,6 +272,7 @@ export class ExtConn {
     this.events = new Map();
     this.eventSeqFloor = new Map();
     this.subscriptions = new Map();
+    this.domains = new Map();
     this.stats = null;
     this.pageState = new Map();
     this.sessions = new Map();
@@ -270,36 +293,45 @@ export class ExtConn {
     return this.label || this.id || "(pending)";
   }
 
-  send(msg: any): void {
+  send(msg: DaemonCmd | { type: "ping" }): void {
     this.ws.send(JSON.stringify(msg));
   }
 
   // ---- command scheduler ----
 
   /**
-   * Send a command to the ext and resolve with its response.
+   * Send a command to the ext and resolve with its answer; a failure rejects
+   * with a BooeyError (the extension's ExtErr mapped by kind).
    *
-   * `ordered` commands hold their tab exclusively: nothing else in that lane
-   * starts until they finish, and they wait for the lane to drain first. That is
-   * the default, because CDP's racy surfaces — input dispatch, navigation, focus,
-   * dialogs — are all tab-scoped. Unordered commands (pure reads) overlap up to
+   * Where it queues comes from sched.ts: its lane (the tab's, or the browser's
+   * for chrome.tabs work) and its order. An exclusive command holds its lane: it
+   * waits for the lane to drain, and nothing starts behind it until it answers.
+   * That is the default for CDP, because input dispatch, navigation, focus, and
+   * dialogs are all tab-scoped. Shared commands (pure reads) overlap up to
    * MAX_INFLIGHT_PER_TAB.
    *
-   * @param msg the wire command (without an id — one is added here)
-   * @param ordered take the tab exclusively
-   * @param timeoutMs override CMD_TIMEOUT_MS for this one command
+   * @param body the wire command (without an id — one is added here)
+   * @param opts.order override the table's order for this one command
+   * @param opts.timeoutMs override CMD_TIMEOUT_MS for this one command
    */
-  callExt(msg: any, ordered = true, timeoutMs?: number): Promise<ExtResult> {
+  call<B extends CmdBody>(
+    body: B,
+    opts: { order?: Order; timeoutMs?: number } = {},
+  ): Promise<WireResults[B["type"]]> {
     return new Promise((resolve, reject) => {
-      if (!this.helloed)
-        return reject(httpError(503, "extension not ready", { code: "EXT_NOT_READY" }));
+      if (!this.helloed) return reject(new BooeyError("EXT_NOT_READY", "extension not ready"));
       const id = this.nextMsgId++;
-      const lane = this._lane(laneKey(msg));
+      const sched = classify(body, opts.order);
+      const lane = this._lane(
+        sched.scope === "browser" ? BROWSER_LANE : (body as { tab: number }).tab,
+      );
       const budget =
-        timeoutMs != null && Number.isFinite(timeoutMs) && timeoutMs > 0
-          ? timeoutMs
+        opts.timeoutMs != null && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+          ? opts.timeoutMs
           : CMD_TIMEOUT_MS;
-      lane.queue.push({ id, msg: { ...msg, id }, ordered, timeoutMs: budget, resolve, reject });
+      const msg = { ...body, id } as DaemonCmd;
+      const exclusive = sched.order === "exclusive";
+      lane.queue.push({ id, msg, exclusive, timeoutMs: budget, resolve, reject });
       this._pumpLane(lane);
     });
   }
@@ -307,7 +339,7 @@ export class ExtConn {
   _lane(key: number | string): Lane {
     let lane = this.lanes.get(key);
     if (!lane) {
-      lane = { key, inflight: new Set(), orderedInflight: false, queue: [] };
+      lane = { key, inflight: new Set(), exclusiveInflight: false, queue: [] };
       this.lanes.set(key, lane);
     }
     return lane;
@@ -316,9 +348,9 @@ export class ExtConn {
   _pumpLane(lane: Lane): void {
     if (this._closed) return;
     while (lane.queue.length > 0) {
-      if (lane.orderedInflight) return; // an exclusive command owns the lane
+      if (lane.exclusiveInflight) return; // an exclusive command owns the lane
       const head = lane.queue[0]!;
-      if (head.ordered) {
+      if (head.exclusive) {
         if (lane.inflight.size > 0) return; // let the reads finish first
         lane.queue.shift();
         this._dispatch(lane, head);
@@ -332,22 +364,25 @@ export class ExtConn {
   }
 
   _dispatch(lane: Lane, entry: QueueEntry): void {
-    const { id, msg, ordered, timeoutMs, resolve, reject } = entry;
+    const { id, msg, exclusive, timeoutMs, resolve, reject } = entry;
+    const what = msg.type === "cdp" ? msg.method : msg.type;
     const timer = setTimeout(() => {
       // The ext has no cancel; it may still answer this id later. Retiring the id
       // here means that answer lands nowhere, which is exactly what we want.
       this._settle(id, (w) =>
-        w.reject(httpError(504, `timeout after ${timeoutMs}ms`, { code: "TIMEOUT" })),
+        w.reject(new BooeyError("TIMEOUT", `${what}: timeout after ${timeoutMs}ms`)),
       );
     }, timeoutMs);
-    this.inflight.set(id, { lane, ordered, resolve, reject, timer });
+    this.inflight.set(id, { lane, exclusive, what, resolve, reject, timer });
     lane.inflight.add(id);
-    if (ordered) lane.orderedInflight = true;
+    if (exclusive) lane.exclusiveInflight = true;
     try {
       this.send(msg);
     } catch (e) {
       this._settle(id, (w) =>
-        w.reject(httpError(503, "extension send failed: " + (e as Error).message)),
+        w.reject(
+          new BooeyError("EXT_DISCONNECTED", `extension send failed: ${(e as Error).message}`),
+        ),
       );
     }
   }
@@ -363,7 +398,7 @@ export class ExtConn {
     this.inflight.delete(id);
     clearTimeout(w.timer);
     w.lane.inflight.delete(id);
-    if (w.ordered) w.lane.orderedInflight = false;
+    if (w.exclusive) w.lane.exclusiveInflight = false;
     finish(w);
     this._pumpLane(w.lane);
     return true;
@@ -384,65 +419,114 @@ export class ExtConn {
    *   cannot be maintained, and a caller asking for sessions but not getting
    *   Target events would silently get an empty pool.
    */
-  async attach(tabId: number, events: string[] | null, sessions = false): Promise<ExtResult> {
+  async attach(tabId: number, events: string[] | null, sessions = false): Promise<Subscription> {
     const requested = events ?? null;
     const withTargets = sessions ? [...(requested ?? DEFAULT_EVENTS), "targets"] : requested;
     const selectors = expandEventSelectors(withTargets);
     if (this.attachedTabs.has(tabId)) {
       // Already attached: honour the subscription the caller just asked for
       // rather than silently keeping whatever the first attach set up.
-      if (requested != null || sessions) {
-        const r = await this.setEvents(tabId, selectors);
-        if (!r.ok || !sessions) return r;
-        return this.enableSessions(tabId);
-      }
-      return { ok: true, result: { events: this.subscriptions.get(tabId) ?? selectors } };
+      if (requested != null || sessions) return this.subscribe(tabId, selectors, sessions);
+      return { events: this.subscriptions.get(tabId) ?? selectors };
     }
-    const r = await this.callExt({ type: "attach", tabId, events: selectors });
-    if (!r.ok) return r;
-    this.attachedTabs.add(tabId);
-    this.subscriptions.set(tabId, selectors);
+    // Marked attached before the command goes out: the setup's own events (an
+    // auto-attached frame's Target.attachedToTarget) arrive ahead of its answer,
+    // and an event for an unattached tab is dropped.
     this.clearTabCache(tabId);
-    // A background tab then takes input like a focused one. Not awaited: the tab's
-    // lane runs it before any later ordered command.
-    this.background(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
-    const base = { ok: true, result: { events: selectors, ...(r.result || {}) } };
-    if (!sessions) return base;
-    const s = await this.enableSessions(tabId);
-    if (!s.ok) return s;
-    return { ok: true, result: { ...base.result, sessions: s.result.sessions } };
+    this.attachedTabs.add(tabId);
+    return this.subscribe(tabId, selectors, sessions, true);
   }
 
   /**
    * Replace a tab's event subscription wholesale. Declarative on purpose: the
-   * daemon pushes the desired end state and the ext diffs it, so a reconnect is
-   * repaired by re-pushing rather than by replaying a history of changes.
+   * daemon pushes the desired end state, so a reconnect is repaired by
+   * re-pushing rather than by replaying a history of changes.
    */
-  async setEvents(tabId: number, events: string[]): Promise<ExtResult> {
+  async setEvents(tabId: number, events: string[]): Promise<Subscription> {
     if (!this.attachedTabs.has(tabId))
-      throw httpError(409, `tab ${tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
-    const selectors = expandEventSelectors(events);
-    const r = await this.callExt({ type: "events.set", tabId, events: selectors });
-    if (!r.ok) return r;
+      throw new BooeyError("TAB_NOT_ATTACHED", `tab ${tabId} not attached`);
+    return this.subscribe(tabId, expandEventSelectors(events), false);
+  }
+
+  /**
+   * One `attach` round trip: the extension attaches if it has not (idempotent),
+   * installs the compiled filter, and runs every setup call at once. The daemon
+   * owns the domains: the setup enables what the subscription now needs and
+   * disables what it no longer does. A refused enable is a typo'd domain, so it
+   * comes back in `failed` instead of failing the attach.
+   *
+   * @param fresh a new attachment: it also turns on focus emulation, and if the
+   *   wire attach fails the tab is forgotten again.
+   */
+  async subscribe(
+    tabId: number,
+    selectors: string[],
+    sessions: boolean,
+    fresh = false,
+  ): Promise<Subscription> {
+    const have = this.domains.get(tabId) ?? new Set<string>();
+    const want = domainsOf(selectors);
+    const enable = [...want].filter((d) => !have.has(d)).sort();
+    const disable = [...have].filter((d) => !want.has(d)).sort();
+    const tail = [...(fresh ? [FOCUS_EMULATION] : []), ...(sessions ? [AUTO_ATTACH] : [])];
+    const setup: WireCall[] = [
+      ...enable.map((d) => ({ method: `${d}.enable` })),
+      ...disable.map((d) => ({ method: `${d}.disable` })),
+      ...tail,
+    ];
+    let r: WireResults["attach"];
+    try {
+      r = await this.call({ type: "attach", tab: tabId, filter: compileFilter(selectors), setup });
+    } catch (e) {
+      if (fresh) {
+        this.attachedTabs.delete(tabId);
+        this.clearTabCache(tabId);
+      }
+      throw e;
+    }
+    const now = new Set([...have].filter((d) => want.has(d)));
+    const failed: { domain: string; message: string }[] = [];
+    enable.forEach((d, i) => {
+      const o = r.setup[i];
+      if (o?.ok) now.add(d);
+      else failed.push({ domain: d, message: o ? o.err.message : "no answer" });
+    });
+    this.domains.set(tabId, now);
     this.subscriptions.set(tabId, selectors);
-    return { ok: true, result: { events: selectors, ...(r.result || {}) } };
+    // The tab is attached and subscribed whatever these answered. Focus emulation
+    // failing is worth a log line; auto-attach failing means no sessions, so it
+    // fails the call.
+    for (const [i, call] of tail.entries()) {
+      const o = r.setup[enable.length + disable.length + i];
+      if (!o || o.ok) continue;
+      if (call === AUTO_ATTACH) throw fromExtErr(o.err, call.method);
+      this._log(`[${this.name}] ${call.method} on tab ${tabId}: ${o.err.message}`);
+    }
+    return {
+      events: selectors,
+      enabled: [...now].sort(),
+      failed,
+      ...(sessions ? { sessions: this.sessionList(tabId) } : {}),
+    };
   }
 
   subscription(tabId: number): string[] {
     return this.subscriptions.get(tabId) ?? [];
   }
 
-  async detach(tabId: number): Promise<ExtResult> {
-    if (!this.attachedTabs.has(tabId)) return { ok: true };
-    const r = await this.callExt({ type: "detach", tabId });
-    this.attachedTabs.delete(tabId);
-    this.subscriptions.delete(tabId);
-    this.clearTabCache(tabId);
-    return r.ok ? { ok: true } : r;
+  async detach(tabId: number): Promise<void> {
+    if (!this.attachedTabs.has(tabId)) return;
+    try {
+      await this.call({ type: "detach", tab: tabId });
+    } finally {
+      this.attachedTabs.delete(tabId);
+      this.subscriptions.delete(tabId);
+      this.clearTabCache(tabId);
+    }
   }
 
   /**
-   * @param opts.ordered override the UNORDERED_CDP_METHODS classification
+   * @param opts.order override the sched.ts classification
    * @param opts.timeoutMs override the daemon-wide command timeout
    * @param opts.sessionId address a flat auto-attached session (an OOPIF or
    *   worker) instead of the tab's own session
@@ -450,41 +534,46 @@ export class ExtConn {
   async sendCdp(
     tabId: number,
     method: string,
-    params?: any,
-    opts: { ordered?: boolean; timeoutMs?: number; sessionId?: string } = {},
-  ): Promise<ExtResult> {
+    params?: Record<string, unknown>,
+    opts: { order?: Order; timeoutMs?: number; sessionId?: string } = {},
+  ): Promise<unknown> {
     if (!this.attachedTabs.has(tabId))
-      throw httpError(409, `tab ${tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
-    const exclusive = opts.ordered ?? !UNORDERED_CDP_METHODS.has(method);
-    const msg: { type: string; tabId: number; method: string; params: any; sessionId?: string } = {
-      type: "cdp",
-      tabId,
-      method,
-      params: params ?? {},
-    };
-    if (opts.sessionId) msg.sessionId = opts.sessionId;
+      throw new BooeyError("TAB_NOT_ATTACHED", `tab ${tabId} not attached`);
     // Lane is still the tab: an OOPIF's session shares the tab's focus, dialogs,
     // and navigation, so ordering has to be decided at tab granularity.
-    return this.callExt(msg, exclusive, opts.timeoutMs);
-  }
-
-  /** Fire one command nobody waits on; a failure is logged, not thrown. */
-  background(tabId: number, method: string, params: object, sessionId?: string): void {
-    this.sendCdp(tabId, method, params, sessionId ? { sessionId } : {}).then(
-      (r) => {
-        if (!r.ok) this._log(`[${this.name}] ${method} on tab ${tabId}: ${r.error?.message}`);
+    return this.call(
+      {
+        type: "cdp",
+        tab: tabId,
+        method,
+        params: params ?? {},
+        ...(opts.sessionId ? { session: opts.sessionId } : {}),
       },
-      (e) => this._log(`[${this.name}] ${method} on tab ${tabId}: ${(e as Error).message}`),
+      opts,
     );
   }
 
-  /** CDP on one tab for code that wants Chrome's refusals thrown (CdpRefused). */
+  /** Fire one command nobody waits on; a failure is logged, not thrown. */
+  background(
+    tabId: number,
+    method: string,
+    params: Record<string, unknown>,
+    sessionId?: string,
+  ): void {
+    this.sendCdp(tabId, method, params, sessionId ? { sessionId } : {}).catch((e) =>
+      this._log(`[${this.name}] ${method} on tab ${tabId}: ${(e as Error).message}`),
+    );
+  }
+
+  /** CDP on one tab; Chrome's refusals throw (isCdpRefusal). */
   cdpCall(tabId: number): CdpCall {
-    return async (method, params, sessionId) => {
-      const r = await this.sendCdp(tabId, method, params, sessionId ? { sessionId } : {});
-      if (!r.ok) throw new CdpRefused(r);
-      return r.result;
-    };
+    return (method, params, sessionId) =>
+      this.sendCdp(
+        tabId,
+        method,
+        params as Record<string, unknown>,
+        sessionId ? { sessionId } : {},
+      );
   }
 
   refTable(tabId: number): RefTable {
@@ -512,8 +601,9 @@ export class ExtConn {
    * opened by a user gesture, which interrupts someone actually using the
    * browser.
    */
-  async openTab(url: string): Promise<ExtResult> {
-    return this.callExt({ type: "tabs.open", url });
+  async openTab(url: string): Promise<{ tab: TabInfo }> {
+    const r = await this.call({ type: "tabs.open", url });
+    return { tab: tabInfo(r.tab) };
   }
 
   /**
@@ -521,28 +611,28 @@ export class ExtConn {
    * `detached` push. Chrome does not order that push against this answer, so a
    * caller's next command could otherwise still see the tab as attached.
    */
-  async closeTab(tabId: number): Promise<ExtResult> {
-    const r = await this.callExt({ type: "tabs.close", tabId });
-    if (!r.ok) return r;
+  async closeTab(tabId: number): Promise<void> {
+    await this.call({ type: "tabs.close", tab: tabId });
     this.dropTab(tabId, `tab ${tabId} closed`);
-    return { ok: true };
   }
 
   /** `focus` also raises the window, which takes OS focus from the human. */
-  async activateTab(tabId: number, focus: boolean): Promise<ExtResult> {
-    return this.callExt({ type: "tabs.activate", tabId, focus });
+  async activateTab(tabId: number, focus: boolean): Promise<{ tab: TabInfo }> {
+    const r = await this.call({ type: "tabs.activate", tab: tabId, focus });
+    return { tab: tabInfo(r.tab) };
   }
 
-  async listTabs(): Promise<ExtResult> {
-    const r = await this.callExt({ type: "tabs.list" });
-    if (r.ok) this.tabs = r.result?.tabs || [];
-    return r;
+  /** @param fresh false: the list the extension last pushed, no round trip. */
+  async listTabs(fresh = true): Promise<TabInfo[]> {
+    if (fresh) this.tabs = (await this.call({ type: "tabs.list" })).tabs;
+    return this.tabs.map(tabInfo);
   }
 
   // ---- inbound message dispatch ----
 
+  /** Decode one frame from the extension: the wire boundary. */
   _onMessage(raw: string): void {
-    let m: any;
+    let m: ExtMsg;
     try {
       m = JSON.parse(raw);
     } catch {
@@ -550,56 +640,50 @@ export class ExtConn {
       return;
     }
     this.lastSeen = Date.now();
-    // v3 shapes: has `id` → command response; has `type` → push. Never both.
-    if (typeof m.id === "number") {
-      const failed = m.ok === false && m.error && typeof m.error === "object" && !m.error.code;
-      const tabNotFound = failed && TAB_NOT_FOUND_RE.test(String(m.error.message));
-      // chrome.debugger's own failures stay a 200 + ok:false business branch
-      // (they are not infra failures), but they get a code like everything else.
-      if (failed && !tabNotFound) m.error.code = "DEBUGGER_ERROR";
-      // The wire id is how the daemon pairs the response; it means nothing to an
-      // HTTP caller. Strip it here rather than leaking internal plumbing into
-      // the public contract.
-      const { id: _wireId, ...payload } = m;
-      const finish = tabNotFound
-        ? (w: Waiter) => w.reject(httpError(404, m.error.message, { code: "TAB_NOT_FOUND" }))
-        : (w: Waiter) => w.resolve(payload);
-      if (!this._settle(m.id, finish)) {
-        this._log(`[${this.name}] response for retired id ${m.id} — dropping`);
-      }
+    // A response carries a numeric `id`; a push carries `type` and no numeric id.
+    if ("id" in m && typeof m.id === "number") {
+      const r = m;
+      // The wire id pairs the answer with its waiter and goes no further.
+      const finish = (w: Waiter) =>
+        r.ok === true
+          ? w.resolve(r.result)
+          : w.reject(fromExtErr(r.err ?? { kind: "chrome", message: "malformed answer" }, w.what));
+      if (!this._settle(r.id, finish))
+        this._log(`[${this.name}] response for retired id ${r.id} — dropping`);
       return;
     }
-    if (typeof m.type === "string") {
-      this._handlePush(m);
+    if ("type" in m && typeof m.type === "string") {
+      this._handlePush(m as ExtPush);
       return;
     }
     this._log(`[${this.name}] message with neither id nor type — dropping`);
   }
 
-  _handlePush(m: any): void {
+  _handlePush(m: ExtPush): void {
     switch (m.type) {
       case "hello":
         this._handleHello(m);
         return;
-      case "tabs-changed":
+      case "tabs":
         this.tabs = Array.isArray(m.tabs) ? m.tabs : [];
         return;
       case "event": {
         // Per-tab state lives exactly as long as the attachment. An event can
         // still be on the wire after a detach; it must not bring that state back.
-        if (!this.attachedTabs.has(m.tabId)) return;
-        this._trackSession(m.tabId, m.method, m.params);
-        if (m.method === "Page.frameNavigated" && m.params?.frame?.id && m.params.frame.loaderId)
-          this.refTable(m.tabId).frameNavigated(m.params.frame.id, m.params.frame.loaderId);
-        const ev: CachedEvent = { method: m.method, params: m.params, ts: Date.now() };
-        if (m.sessionId) ev.sessionId = m.sessionId; // came from an OOPIF/worker session
-        this.cacheEvent(m.tabId, ev);
-        if (DIRTY_EVENT_METHODS.has(m.method)) this.bumpRevision(m.tabId, m.method, ev.ts);
+        if (!this.attachedTabs.has(m.tab)) return;
+        const params = m.params as any;
+        this._trackSession(m.tab, m.method, params);
+        if (m.method === "Page.frameNavigated" && params?.frame?.id && params.frame.loaderId)
+          this.refTable(m.tab).frameNavigated(params.frame.id, params.frame.loaderId);
+        const ev: CachedEvent = { method: m.method, params, ts: Date.now() };
+        if (m.session) ev.sessionId = m.session; // came from an OOPIF/worker session
+        this.cacheEvent(m.tab, ev);
+        if (DIRTY_EVENT_METHODS.has(m.method)) this.bumpRevision(m.tab, m.method, ev.ts);
         return;
       }
       case "detached":
-        if (typeof m.tabId === "number")
-          this.dropTab(m.tabId, `tab ${m.tabId} detached: ${m.reason || "unknown"}`);
+        if (typeof m.tab === "number")
+          this.dropTab(m.tab, `tab ${m.tab} detached: ${m.reason || "unknown"}`);
         return;
       case "pong":
         // The ext rides its event counters on the heartbeat. matched/filtered is
@@ -607,11 +691,12 @@ export class ExtConn {
         if (m.stats && typeof m.stats === "object") this.stats = m.stats;
         return;
       default:
-        this._log(`[${this.name}] unknown push type: ${m.type}`);
+        this._log(`[${this.name}] unknown push type: ${(m as { type: string }).type}`);
     }
   }
 
-  _handleHello(m: any): void {
+  /** A v7 extension's hello reaches here too (same `type`/`version`) and gets 4000. */
+  _handleHello(m: Hello): void {
     if (m.version !== PROTOCOL_VERSION) {
       this._log(
         `[${this.name}] hello version mismatch: got ${m.version}, want ${PROTOCOL_VERSION}; closing`,
@@ -619,12 +704,12 @@ export class ExtConn {
       this.close(4000, "version mismatch");
       return;
     }
-    if (typeof m.id !== "string" || !m.id) {
-      this._log(`[${this.name}] hello missing id; closing`);
+    if (typeof m.browser !== "string" || !m.browser) {
+      this._log(`[${this.name}] hello missing browser id; closing`);
       this.close(4000, "missing id");
       return;
     }
-    this.id = m.id;
+    this.id = m.browser;
     this.label = typeof m.label === "string" ? m.label : "";
     this.tabs = Array.isArray(m.tabs) ? m.tabs : [];
     const wasHelloed = this.helloed;
@@ -690,18 +775,9 @@ export class ExtConn {
    * Turn on flat auto-attach for a tab. Idempotent — Target.setAutoAttach is,
    * and re-sending it is how a caller repairs the pool after a reload.
    */
-  async enableSessions(tabId: number): Promise<ExtResult> {
-    if (!this.attachedTabs.has(tabId))
-      throw httpError(409, `tab ${tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
-    const r = await this.sendCdp(tabId, "Target.setAutoAttach", {
-      autoAttach: true,
-      flatten: true,
-      // Pausing every new target until we release it would hold up page loads
-      // the caller never asked us to inspect. Opt-in territory, not a default.
-      waitForDebuggerOnStart: false,
-    });
-    if (!r.ok) return r;
-    return { ok: true, result: { sessions: this.sessionList(tabId) } };
+  async enableSessions(tabId: number): Promise<{ sessions: SessionInfo[] }> {
+    await this.sendCdp(tabId, AUTO_ATTACH.method, AUTO_ATTACH.params);
+    return { sessions: this.sessionList(tabId) };
   }
 
   // ---- page model (snapshot) ----
@@ -713,7 +789,7 @@ export class ExtConn {
    */
   async capturePage(tabId: number): Promise<Captured> {
     if (!this.attachedTabs.has(tabId))
-      throw httpError(409, `tab ${tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
+      throw new BooeyError("TAB_NOT_ATTACHED", `tab ${tabId} not attached`);
     const table = this.refTable(tabId);
     const before = new Map(table.frames);
     const frames: FrameSession[] = [];
@@ -732,15 +808,8 @@ export class ExtConn {
   }
 
   /** Capture, render, and record the refs the text shows (page/refs.ts). */
-  async snapshot(tabId: number, opts: SnapshotOpts = {}): Promise<ExtResult> {
-    let cap: Captured;
-    try {
-      cap = await this.capturePage(tabId);
-    } catch (e) {
-      if (e instanceof CdpRefused) return e.result;
-      throw e;
-    }
-    const { model, pins } = cap;
+  async snapshot(tabId: number, opts: SnapshotOpts = {}): Promise<Snapshot> {
+    const { model, pins } = await this.capturePage(tabId);
     const table = this.refTable(tabId);
     const scope = opts.scope === undefined ? undefined : scopeIndex(model, opts.scope);
     const r = render(model, {
@@ -763,7 +832,7 @@ export class ExtConn {
       text: r.text,
       cut: r.cut,
     };
-    return { ok: true, result: snapshot };
+    return snapshot;
   }
 
   // ---- page revision ----
@@ -777,7 +846,7 @@ export class ExtConn {
 
   page(tabId: number): PageInfo {
     const st = this.pageState.get(tabId) ?? { revision: 0, lastDirty: null };
-    const tab = this.tabs.find((t) => t.tabId === tabId);
+    const tab = this.tabs.find((t) => t.tab === tabId);
     return {
       tabId,
       attached: this.attachedTabs.has(tabId),
@@ -826,9 +895,11 @@ export class ExtConn {
     // re-attaching ends that observation, so the count starts over rather than
     // letting a stale baseline look valid across the gap.
     this.pageState.delete(tabId);
-    // Sessions die with the attachment; keeping them would hand out sessionIds
-    // the browser has already invalidated.
+    // Sessions and enabled domains die with the attachment; keeping them would
+    // hand out sessionIds the browser has already invalidated, and skip enables
+    // a reattach needs.
     this.sessions.delete(tabId);
+    this.domains.delete(tabId);
     // Unobserved while detached, the frame table cannot be trusted afterwards;
     // the refs pinned to it go with it (an old ref then reads UNKNOWN_REF).
     this.refs.delete(tabId);
@@ -856,12 +927,9 @@ export class ExtConn {
     const lane = this.lanes.get(tabId);
     if (!lane) return;
     const queued = lane.queue.splice(0);
-    for (const e of queued)
-      e.reject(httpError(409, reason, { code: "TAB_DETACHED", retriable: true }));
+    for (const e of queued) e.reject(new BooeyError("TAB_DETACHED", reason));
     for (const id of [...lane.inflight])
-      this._settle(id, (w) =>
-        w.reject(httpError(409, reason, { code: "TAB_DETACHED", retriable: true })),
-      );
+      this._settle(id, (w) => w.reject(new BooeyError("TAB_DETACHED", reason)));
     this._reapLane(lane);
   }
 
@@ -872,10 +940,10 @@ export class ExtConn {
     // the middle of tearing down.
     for (const lane of this.lanes.values()) {
       const queued = lane.queue.splice(0);
-      for (const e of queued) e.reject(httpError(503, reason, { code: "EXT_DISCONNECTED" }));
+      for (const e of queued) e.reject(new BooeyError("EXT_DISCONNECTED", reason));
     }
     for (const id of [...this.inflight.keys()])
-      this._settle(id, (w) => w.reject(httpError(503, reason, { code: "EXT_DISCONNECTED" })));
+      this._settle(id, (w) => w.reject(new BooeyError("EXT_DISCONNECTED", reason)));
     this.lanes.clear();
   }
 

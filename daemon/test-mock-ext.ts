@@ -28,14 +28,20 @@
 //   Test.cover {on}       a div#cookie-banner over the add-cart button
 //   Test.clicks           what got a mouseReleased, and what text was inserted, since
 //                         the last call
+//   Test.devtools         the tab's next attach is refused the way Chrome refuses a tab
+//                         DevTools holds ("Another debugger is already attached")
 // The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
 // errors (measured): quads and box models in viewport coordinates, a hit test in
 // document coordinates (viewport + scroll), scrollIntoViewIfNeeded scrolling the
 // main frame; a detached node still has getContentQuads (no quads) and
 // resolveNode, but scrollIntoViewIfNeeded refuses it.
-// Every subscription change re-emits the fake event burst, so a test can advance
-// the /events cursor without reattaching. tabs.* edit FAKE_TABS for real, and
-// tabs.close of an attached tab pushes `detached` after it answers.
+// Every `attach` (a subscription change is one) re-emits the fake event burst, so
+// a test can advance the /events cursor without detaching. tabs.* edit FAKE_TABS
+// for real, and tabs.close of an attached tab pushes `detached` after it answers.
+//
+// The wire is daemon/wire.ts: the command handlers are typed by WireHandlers,
+// so the mock cannot drift from the daemon. Errors go through the same
+// classifyChromeError the extension runs, on the text Chrome would give.
 import WebSocket from "ws";
 import { PAGE_FN } from "./page/input.ts";
 import {
@@ -44,24 +50,39 @@ import {
   type MockBox,
   type MockElement,
 } from "./test-mock-snapshot.ts";
+import {
+  type CdpCall,
+  type ChromeApi,
+  type CmdType,
+  classifyChromeError,
+  type DaemonCmd,
+  type ExtMsg,
+  matchesFilter,
+  type Outcome,
+  PROTOCOL_VERSION,
+  type WireFilter,
+  type WireHandlers,
+  type WireTab,
+} from "./wire.ts";
 
-const PROTOCOL_VERSION = 7;
 const PORT = Number(process.argv[2] || 9229);
 const ID = process.argv[3] || `mock-${process.pid}`;
 const LABEL = process.argv[4] || "";
 
 const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ext`);
 
-const FAKE_TABS = [
+const FAKE_TABS: WireTab[] = [
   {
-    tabId: 1001,
+    tab: 1001,
     url: "https://seller.shopee.tw/portal/product/list",
     title: `${LABEL || ID} 賣場`,
   },
-  { tabId: 1002, url: "chrome://newtab/", title: "New Tab" },
+  { tab: 1002, url: "chrome://newtab/", title: "New Tab" },
 ];
 
-const attached = new Set();
+const attached = new Set<number>();
+/** Tabs whose next attach Chrome refuses: DevTools holds them (Test.devtools). */
+const devtools = new Set<number>();
 /** Tabs whose next capture sees the page change mid-capture (Test.dirtyOnSnapshot). */
 const dirtyOnSnapshot = new Set<number>();
 
@@ -313,7 +334,7 @@ function navigate(tabId: number, to: MockEl[]): void {
   if (subscribed(tabId, "Page.frameNavigated"))
     send({
       type: "event",
-      tabId,
+      tab: tabId,
       method: "Page.frameNavigated",
       params: {
         frame: {
@@ -409,57 +430,32 @@ function frameDoc(tabId: number) {
 }
 
 let nextFakeTabId = 2001;
-const FRESH_ONLY_TAB = { tabId: 1999, url: "mock://fresh-only", title: "only via tabs.list" };
-/** tabId → {exact:Set, wild:Set, domains:Set} — mirrors the real ext's filter */
-const subs = new Map();
+const FRESH_ONLY_TAB: WireTab = {
+  tab: 1999,
+  url: "mock://fresh-only",
+  title: "only via tabs.list",
+};
+/** tabId → the filter `attach` installed, run the way the real ext runs it. */
+const filters = new Map<number, WireFilter>();
 
-function setSubscription(
-  tabId: number,
-  selectors: string[],
-): { enabled: string[]; failed: { domain: string; message: string }[] } {
-  const exact = new Set<string>();
-  const wild = new Set<string>();
-  const domains = new Set<string>();
-  for (const sel of selectors || []) {
-    const dot = sel.indexOf(".");
-    const domain = sel.slice(0, dot);
-    domains.add(domain);
-    if (sel.slice(dot + 1) === "*") wild.add(domain);
-    else exact.add(sel);
-  }
-  subs.set(tabId, { exact, wild, domains });
-  // A domain the real ext could not enable comes back as `failed`; "Bogus" is
-  // the mock's stand-in for a typo'd domain name.
-  const failed = [...domains]
-    .filter((d) => d === "Bogus")
-    .map((d) => ({ domain: d, message: `'${d}.enable' wasn't found` }));
-  // Target is skipped rather than enabled, mirroring NO_ENABLE_DOMAINS in the
-  // extension: it must appear in NEITHER list.
-  const enabled = [...domains].filter((d) => d !== "Bogus" && d !== "Target").sort();
-  return { enabled, failed };
-}
-
-/** Throws Chrome's own message for an unknown id; the daemon maps it to TAB_NOT_FOUND. */
-function tabById(tabId: number): { tabId: number; url: string; title: string } {
-  const tab = FAKE_TABS.find((t) => t.tabId === tabId);
+/** Throws Chrome's own message for an unknown id; it classifies as no_tab. */
+function tabById(tabId: number): WireTab {
+  const tab = FAKE_TABS.find((t) => t.tab === tabId);
   if (!tab) throw new Error(`No tab with id: ${tabId}.`);
   return tab;
 }
 
 function subscribed(tabId: number, method: string): boolean {
-  const e = subs.get(tabId);
-  if (!e) return false;
-  if (e.exact.has(method)) return true;
-  const dot = method.indexOf(".");
-  return dot > 0 && e.wild.has(method.slice(0, dot));
+  const f = filters.get(tabId);
+  return f !== undefined && matchesFilter(f, method);
 }
 
 ws.on("open", () => {
   log("connected, sending hello");
-  send({ type: "hello", version: PROTOCOL_VERSION, id: ID, label: LABEL, tabs: FAKE_TABS });
+  send({ type: "hello", version: PROTOCOL_VERSION, browser: ID, label: LABEL, tabs: FAKE_TABS });
 });
 
-function send(msg: any): void {
+function send(msg: ExtMsg): void {
   ws.send(JSON.stringify(msg));
 }
 
@@ -469,7 +465,7 @@ function send(msg: any): void {
 function pushFakeEvents(tabId: number): void {
   setTimeout(() => {
     const emit = (method: string, params: any) => {
-      if (subscribed(tabId, method)) send({ type: "event", tabId, method, params });
+      if (subscribed(tabId, method)) send({ type: "event", tab: tabId, method, params });
     };
     emit("Page.loadEventFired", { timestamp: Date.now() / 1000 });
     emit("Network.requestWillBeSent", {
@@ -540,20 +536,24 @@ function resultFor(m: any): any {
   }
 }
 
-/** @returns {Promise<any>|any} the `result` payload, or null to answer nothing */
-function runCdp(m: any): any {
+/** The `result` payload (or a promise of it); null answers nothing. */
+function runCdp(tab: number, call: CdpCall): any {
+  const m: any = { tabId: tab, method: call.method, params: call.params, sessionId: call.session };
   if (m.method === "Test.noReply") return null;
   // Chrome has no Target.enable — Target events come from setAutoAttach. The
-  // real browser answers -32601, so the double must too, or the extension's
+  // real browser answers -32601, so the double must too, or the daemon's
   // NO_ENABLE_DOMAINS skip has nothing holding it in place.
   if (m.method === "Target.enable")
     throw new Error(`{"code":-32601,"message":"'Target.enable' wasn't found"}`);
+  // "Bogus" stands in for a typo'd domain name: the browser has no such domain.
+  if (m.method === "Bogus.enable")
+    throw new Error(`{"code":-32601,"message":"'Bogus.enable' wasn't found"}`);
   if (m.method === "Target.setAutoAttach") {
     // Announce one fake OOPIF, the way a real browser would on auto-attach.
     if (subscribed(m.tabId, "Target.attachedToTarget")) {
       send({
         type: "event",
-        tabId: m.tabId,
+        tab: m.tabId,
         method: "Target.attachedToTarget",
         params: {
           sessionId: `SESS-${m.tabId}-1`,
@@ -589,7 +589,7 @@ function runCdp(m: any): any {
     // The page navigates while it is being captured: the event reaches the daemon
     // before the capture does, exactly the order the wire guarantees.
     if (dirtyOnSnapshot.delete(m.tabId) && subscribed(m.tabId, "Page.loadEventFired"))
-      send({ type: "event", tabId: m.tabId, method: "Page.loadEventFired", params: {} });
+      send({ type: "event", tab: m.tabId, method: "Page.loadEventFired", params: {} });
     return captureSnapshotOf(mainDoc());
   }
   if (m.method === "Page.getLayoutMetrics")
@@ -605,7 +605,7 @@ function runCdp(m: any): any {
     if (subscribed(m.tabId, "Target.detachedFromTarget")) {
       send({
         type: "event",
-        tabId: m.tabId,
+        tab: m.tabId,
         method: "Target.detachedFromTarget",
         params: { sessionId: `SESS-${m.tabId}-1`, targetId: `TGT-${m.tabId}-1` },
       });
@@ -620,7 +620,7 @@ function runCdp(m: any): any {
   if (m.method === "Test.dirty") {
     // Emit a dirtying event, subject to the tab's subscription like any other.
     const method = m.params?.method || "Page.loadEventFired";
-    if (subscribed(m.tabId, method)) send({ type: "event", tabId: m.tabId, method, params: {} });
+    if (subscribed(m.tabId, method)) send({ type: "event", tab: m.tabId, method, params: {} });
     return { emitted: method };
   }
   if (m.method === "Test.page") {
@@ -668,6 +668,10 @@ function runCdp(m: any): any {
     }
     if (el?.navigates) navigate(m.tabId, page);
   }
+  if (m.method === "Test.devtools") {
+    devtools.add(m.tabId);
+    return {};
+  }
   if (m.method === "Test.dirtyOnSnapshot") {
     dirtyOnSnapshot.add(m.tabId);
     return {};
@@ -675,11 +679,11 @@ function runCdp(m: any): any {
   if (m.method === "Test.strayEvent") {
     // An event for another tab that slipped onto the wire around a detach.
     const { tabId, method, params } = m.params;
-    send({ type: "event", tabId, method, params: params ?? {} });
+    send({ type: "event", tab: tabId, method, params: params ?? {} });
     return {};
   }
   if (m.method === "Test.detach") {
-    send({ type: "detached", tabId: m.tabId, reason: "canceled_by_user" });
+    send({ type: "detached", tab: m.tabId, reason: "canceled_by_user" });
     return null;
   }
   // `params.ms` delays ANY method without changing what it answers. That lets a
@@ -692,70 +696,80 @@ function runCdp(m: any): any {
   return resultFor(m);
 }
 
-// Mirrors the real ext: no per-command serialization here. Whatever the daemon
-// sends concurrently is handled concurrently, and every response quotes its id.
-async function handleCommand(m: any): Promise<any> {
-  switch (m.type) {
-    case "tabs.list":
-      // FRESH_ONLY_TAB is returned by an actual tabs.list round-trip but never
-      // included in hello / tabs-changed pushes. That is what makes `fresh=0`
-      // (read the pushed snapshot, don't ask the ext) distinguishable from a
-      // plain /tabs — otherwise both return the same thing and a test asserting
-      // "fresh=0 works" would pass with the feature deleted.
-      return { tabs: [...FAKE_TABS, FRESH_ONLY_TAB] };
-    case "tabs.open": {
-      // Actually add it, so a caller polling /tabs for the new tab converges.
-      const tab = { tabId: nextFakeTabId++, url: m.url, title: `mock ${m.url}` };
-      FAKE_TABS.push(tab);
-      send({ type: "tabs-changed", tabs: FAKE_TABS });
-      return { tab };
-    }
-    case "tabs.close": {
-      FAKE_TABS.splice(FAKE_TABS.indexOf(tabById(m.tabId)), 1);
-      send({ type: "tabs-changed", tabs: FAKE_TABS });
-      if (attached.delete(m.tabId)) {
-        subs.delete(m.tabId);
-        // Chrome does not order onDetach against the tabs.remove answer. Pushing
-        // `detached` after the answer is the worst case for the daemon, so the
-        // double takes it.
-        setTimeout(() => send({ type: "detached", tabId: m.tabId, reason: "target_closed" }), 50);
-      }
-      return {};
-    }
-    case "tabs.activate":
-      return { tab: tabById(m.tabId) };
-    case "attach": {
-      attached.add(m.tabId);
-      const r = setSubscription(m.tabId, m.events);
-      pushFakeEvents(m.tabId);
-      return r;
-    }
-    case "events.set": {
-      if (!attached.has(m.tabId)) throw new Error(`tab ${m.tabId} not attached`);
-      const r = setSubscription(m.tabId, m.events);
-      pushFakeEvents(m.tabId); // a fresh burst per subscription change, so tests can advance the cursor
-      return r;
-    }
-    case "detach":
-      attached.delete(m.tabId);
-      subs.delete(m.tabId);
-      return {};
-    case "cdp":
-      return await runCdp(m);
-    default:
-      throw new Error("unknown command type: " + m.type);
+/** Answer a setup call (or anything) as an Outcome, the way the ext's attach does. */
+async function outcomeOf(tab: number, call: CdpCall): Promise<Outcome> {
+  try {
+    return { ok: true, result: await runCdp(tab, call) };
+  } catch (e) {
+    return { ok: false, err: classifyChromeError("send", String((e as Error)?.message || e)) };
   }
 }
 
+// Mirrors the real ext: no per-command serialization here. Whatever the daemon
+// sends concurrently is handled concurrently, and every response quotes its id.
+const COMMANDS: WireHandlers = {
+  // FRESH_ONLY_TAB is returned by an actual tabs.list round-trip but never
+  // included in hello / `tabs` pushes. That is what makes `fresh=0` (read the
+  // pushed list, don't ask the ext) distinguishable from a plain /tabs —
+  // otherwise both return the same thing and a test asserting "fresh=0 works"
+  // would pass with the feature deleted.
+  "tabs.list": async () => ({ tabs: [...FAKE_TABS, FRESH_ONLY_TAB] }),
+  "tabs.open": async (m) => {
+    // Actually add it, so a caller polling /tabs for the new tab converges.
+    const tab = { tab: nextFakeTabId++, url: m.url, title: `mock ${m.url}` };
+    FAKE_TABS.push(tab);
+    send({ type: "tabs", tabs: FAKE_TABS });
+    return { tab };
+  },
+  "tabs.close": async (m) => {
+    FAKE_TABS.splice(FAKE_TABS.indexOf(tabById(m.tab)), 1);
+    send({ type: "tabs", tabs: FAKE_TABS });
+    if (attached.delete(m.tab)) {
+      filters.delete(m.tab);
+      // Chrome does not order onDetach against the tabs.remove answer. Pushing
+      // `detached` after the answer is the worst case for the daemon, so the
+      // double takes it.
+      setTimeout(() => send({ type: "detached", tab: m.tab, reason: "target_closed" }), 50);
+    }
+    return {};
+  },
+  "tabs.activate": async (m) => ({ tab: tabById(m.tab) }),
+  attach: async (m) => {
+    if (devtools.delete(m.tab))
+      throw new Error(`Another debugger is already attached to the tab with id: ${m.tab}.`);
+    attached.add(m.tab);
+    filters.set(m.tab, m.filter);
+    const setup = await Promise.all(m.setup.map((call) => outcomeOf(m.tab, call)));
+    pushFakeEvents(m.tab); // a fresh burst per subscription change, so tests can advance the cursor
+    return { setup };
+  },
+  detach: async (m) => {
+    attached.delete(m.tab);
+    filters.delete(m.tab);
+    return {};
+  },
+  cdp: async (m) => await runCdp(m.tab, m),
+};
+
+const API: Record<CmdType, ChromeApi> = {
+  cdp: "send",
+  attach: "attach",
+  detach: "attach",
+  "tabs.list": "tabs",
+  "tabs.open": "tabs",
+  "tabs.close": "tabs",
+  "tabs.activate": "tabs",
+};
+
 ws.on("message", (data) => {
-  let m: any;
+  let m: DaemonCmd | { type: "ping" };
   try {
     m = JSON.parse(data.toString("utf8"));
   } catch {
     return;
   }
   if (m.type === "ping") {
-    send({ type: "pong", stats: { matchedEvents: 0, filteredEvents: 0, droppedEvents: 0 } });
+    send({ type: "pong", stats: { matched: 0, filtered: 0, shed: 0 } });
     return;
   }
   log("←", JSON.stringify(m));
@@ -763,12 +777,19 @@ ws.on("message", (data) => {
     log("command with no id, ignoring");
     return;
   }
-  handleCommand(m).then(
+  const cmd = m;
+  const handler = COMMANDS[cmd.type] as (c: DaemonCmd) => Promise<unknown>;
+  handler(cmd).then(
     (result) => {
       if (result === null) return; // deliberately silent
-      send({ id: m.id, ok: true, result });
+      send({ id: cmd.id, ok: true, result });
     },
-    (e) => send({ id: m.id, ok: false, error: { message: String(e?.message || e) } }),
+    (e) =>
+      send({
+        id: cmd.id,
+        ok: false,
+        err: classifyChromeError(API[cmd.type], String((e as Error)?.message || e)),
+      }),
   );
 });
 

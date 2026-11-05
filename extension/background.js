@@ -1,3 +1,4 @@
+// @ts-check
 // booey extension background — see ../docs/SPEC.md for protocol.
 //
 // The daemon (WS at ws://127.0.0.1:<port>/ext) is the sole debugger consumer: it
@@ -13,10 +14,22 @@
 // ids automatically. The id (+ optional user label) is sent in hello, letting one
 // daemon address multiple browsers. Do NOT bake an id into the build — the
 // extension build id is identical across browsers and can't tell them apart.
+//
+// THE WIRE is daemon/wire.ts. Message shapes are checked against it (the JSDoc
+// types below, `npm run typecheck`); PROTOCOL_VERSION, DEFAULT_PORT, the event
+// filter, and the Chrome-error classifier come from wire.gen.js, generated from it.
 
-const PROTOCOL_VERSION = 7;
-const DEFAULT_PORT = 9224; // must match daemon/config.ts; 9223 is the legacy v1 relay
-importScripts("port.js"); // resolvePort(config, fallback)
+/** @typedef {import("../daemon/wire.ts").DaemonCmd} DaemonCmd */
+/** @typedef {import("../daemon/wire.ts").DaemonMsg} DaemonMsg */
+/** @typedef {import("../daemon/wire.ts").ExtMsg} ExtMsg */
+/** @typedef {import("../daemon/wire.ts").ExtErr} ExtErr */
+/** @typedef {import("../daemon/wire.ts").ChromeApi} ChromeApi */
+/** @typedef {import("../daemon/wire.ts").CdpCall} CdpCall */
+/** @typedef {import("../daemon/wire.ts").Outcome} Outcome */
+/** @typedef {import("../daemon/wire.ts").WireFilter} WireFilter */
+/** @typedef {import("../daemon/wire.ts").WireTab} WireTab */
+
+importScripts("wire.gen.js", "port.js"); // the wire constants + filter + classifier; resolvePort
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 15_000;
 const TABS_CHANGED_DEBOUNCE_MS = 150;
@@ -36,18 +49,14 @@ const WS_BUFFER_LIMIT_BYTES = 4 * 1024 * 1024; // above this, shed events (never
 //      is precisely why (1) exists.
 const KEEPALIVE_ALARM = "booey-keepalive";
 const KEEPALIVE_PERIOD_MIN = 0.5; // 30s — Chrome's floor; asking for less is ignored
-// Domains that deliver events without an enable call. Target is the one that
-// matters here: `Target.enable` does not exist in CDP (-32601), and its events
-// flow from Target.setAutoAttach instead. Without this, every sessions:true
-// attach reports a failed domain — and `failed` is supposed to mean "you typo'd
-// a domain name", so a permanent entry there trains callers to ignore it.
-const NO_ENABLE_DOMAINS = new Set(["Target"]);
 const HEARTBEAT_PORT = "booey-heartbeat";
 const HEARTBEAT_DOC = "offscreen-heartbeat.html";
 
 // ---- identity (persistent, per-profile) ----
-let identity = null; // { id, label }
+/** @type {{ id: string, label: string } | null} */
+let identity = null;
 
+/** @returns {Promise<{ id: string, label: string }>} */
 async function ensureIdentity() {
   if (identity) return identity;
   // NOTE: the storage keys keep the legacy `cdpRelay*` names on purpose. They are
@@ -56,113 +65,42 @@ async function ensureIdentity() {
   // exactly the identity loss the pinned manifest key exists to prevent. The name
   // on disk is invisible; leave it.
   const got = await chrome.storage.local.get(["cdpRelayId", "cdpRelayLabel"]);
-  let id = got.cdpRelayId;
+  let id = /** @type {string | undefined} */ (got.cdpRelayId);
   if (!id) {
     id = crypto.randomUUID();
     await chrome.storage.local.set({ cdpRelayId: id });
     log("minted new browser id", id);
   }
-  identity = { id, label: got.cdpRelayLabel || "" };
+  identity = { id, label: String(got.cdpRelayLabel || "") };
   return identity;
 }
 
+/** @param {unknown} label */
 async function setLabel(label) {
-  await ensureIdentity();
-  identity.label = String(label || "");
-  await chrome.storage.local.set({ cdpRelayLabel: identity.label });
+  const me = await ensureIdentity();
+  me.label = String(label || "");
+  await chrome.storage.local.set({ cdpRelayLabel: me.label });
   // Re-hello so the daemon picks up the new label immediately (same id → no kick).
   sendHelloToDaemon();
 }
 
 // ---- state ----
-const attachedTabs = new Set();        // tabId
-let droppedEvents = 0;                 // events shed under WS backpressure
-let matchedEvents = 0;                 // events that passed the subscription filter
-let filteredEvents = 0;                // events dropped by the filter (the whole point)
-
-// ---- event subscriptions ----
-//
-// Per tab: the daemon's desired selectors and the compiled match sets. Filtering
-// happens in onEvent BEFORE any stringify or send — an event nobody subscribed to
-// must cost nothing beyond the listener call itself.
-/** @type {Map<number, {daemon:string[], exact:Set<string>, wild:Set<string>, domains:Set<string>}>} */
-const subs = new Map();
-/** @type {Map<number, Set<string>>} tabId → CDP domains currently enabled on it */
-const enabledDomains = new Map();
-
-function subFor(tabId) {
-  let e = subs.get(tabId);
-  if (!e) {
-    e = { daemon: [], exact: new Set(), wild: new Set(), domains: new Set() };
-    subs.set(tabId, e);
-  }
-  return e;
-}
-
-function compile(entry) {
-  const exact = new Set();
-  const wild = new Set();
-  const domains = new Set();
-  for (const sel of entry.daemon) {
-    const dot = sel.indexOf(".");
-    const domain = sel.slice(0, dot);
-    domains.add(domain);
-    if (sel.slice(dot + 1) === "*") wild.add(domain);
-    else exact.add(sel);
-  }
-  entry.exact = exact;
-  entry.wild = wild;
-  entry.domains = domains;
-}
-
-function matches(entry, method) {
-  if (entry.exact.has(method)) return true;
-  const dot = method.indexOf(".");
-  return dot > 0 && entry.wild.has(method.slice(0, dot));
-}
-
+/** @type {Set<number>} */
+const attachedTabs = new Set();
 /**
- * Bring a tab's enabled CDP domains in line with its subscription. Declarative:
- * we diff the desired set against what is on and emit only the difference, so
- * calling this repeatedly is free and a re-push after reconnect self-heals.
- *
- * Returns which domains failed to enable — that is how a typo'd domain
- * ("Netwrok.*", shaped correctly so the daemon cannot reject it) surfaces as an
- * error instead of as a subscription that silently matches nothing.
+ * tabId → the filter the daemon installed with `attach`. Checked in onEvent
+ * BEFORE any stringify or send: an event nobody subscribed to costs one lookup.
+ * Which domains are enabled is the daemon's business, not this file's.
+ * @type {Map<number, WireFilter>}
  */
-async function reconcile(tabId) {
-  const entry = subFor(tabId);
-  const want = new Set(entry.domains);
-  const have = enabledDomains.get(tabId) ?? new Set();
-  const failed = [];
-
-  for (const domain of want) {
-    if (have.has(domain) || NO_ENABLE_DOMAINS.has(domain)) continue;
-    try {
-      await sendCdp(tabId, `${domain}.enable`, {});
-      have.add(domain);
-    } catch (e) {
-      failed.push({ domain, message: String(e?.message || e) });
-    }
-  }
-  for (const domain of [...have]) {
-    if (want.has(domain)) continue;
-    try {
-      await sendCdp(tabId, `${domain}.disable`, {});
-    } catch {
-      // A domain that refuses to disable is not worth failing the call over;
-      // the filter still stops its events at the wire.
-    }
-    have.delete(domain);
-  }
-  enabledDomains.set(tabId, have);
-  return { enabled: [...have].sort(), failed };
-}
-
+const filters = new Map();
+const stats = { matched: 0, filtered: 0, shed: 0 };
 
 // ---- daemon WS client ----
+/** @type {WebSocket | null} */
 let ws = null;
 let wsReconnectAttempt = 0;
+/** @type {ReturnType<typeof setTimeout> | null} */
 let wsReconnectTimer = null;
 let stoppedReconnecting = false;       // version mismatch → permanent stop
 
@@ -197,7 +135,7 @@ function connectDaemon() {
   try {
     ws = new WebSocket(url);
   } catch (e) {
-    log("ws ctor threw:", e.message);
+    log("ws ctor threw:", errorText(e));
     scheduleReconnect();
     return;
   }
@@ -207,7 +145,7 @@ function connectDaemon() {
     sendHelloToDaemon();
   };
   ws.onmessage = (ev) => handleDaemonMessage(ev.data);
-  ws.onerror = (e) => log("ws error", e?.message || "(no message)");
+  ws.onerror = () => log("ws error");
   ws.onclose = (ev) => {
     log(`ws close code=${ev.code} reason=${ev.reason || "(none)"}`);
     if (ev.code === 4000) {
@@ -242,13 +180,14 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+/** @param {ExtMsg} msg */
 function sendToDaemon(msg) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return false;
   try {
     ws.send(JSON.stringify(msg));
     return true;
   } catch (e) {
-    log("ws send failed:", e.message);
+    log("ws send failed:", errorText(e));
     return false;
   }
 }
@@ -256,12 +195,13 @@ function sendToDaemon(msg) {
 // Events are lossy by nature (the daemon caches them in a bounded ring anyway),
 // so when the socket backs up they are the right thing to shed. Command
 // responses never go through here — dropping one would hang a caller.
+/** @param {ExtMsg} msg */
 function pushEventToDaemon(msg) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   if (ws.bufferedAmount > WS_BUFFER_LIMIT_BYTES) {
-    droppedEvents++;
-    if (droppedEvents % 500 === 1) {
-      log(`ws backpressure (${ws.bufferedAmount} buffered), dropped ${droppedEvents} events so far`);
+    stats.shed++;
+    if (stats.shed % 500 === 1) {
+      log(`ws backpressure (${ws.bufferedAmount} buffered), shed ${stats.shed} events so far`);
     }
     return;
   }
@@ -271,38 +211,80 @@ function pushEventToDaemon(msg) {
 async function sendHelloToDaemon() {
   const { id, label } = await ensureIdentity();
   const tabs = await listTabsForDaemon();
-  sendToDaemon({ type: "hello", version: PROTOCOL_VERSION, id, label, tabs });
+  sendToDaemon({ type: "hello", version: PROTOCOL_VERSION, browser: id, label, tabs });
 }
 
+/** @returns {Promise<WireTab[]>} */
 async function listTabsForDaemon() {
-  const tabs = await new Promise((r) => chrome.tabs.query({}, r));
-  return tabs.map(tabInfo);
+  return (await chrome.tabs.query({})).map(tabInfo);
 }
 
+/**
+ * @param {chrome.tabs.Tab} t
+ * @returns {WireTab}
+ */
 function tabInfo(t) {
-  return { tabId: t.id, url: t.url || "", title: t.title || "" };
+  return { tab: t.id ?? chrome.tabs.TAB_ID_NONE, url: t.url || "", title: t.title || "" };
 }
 
 // Coalesced: chrome.tabs.onUpdated fires on every title change, and each push
 // costs a full chrome.tabs.query({}) plus a serialization of every tab. One page
 // animating its title used to mean a continuous stream of full tab lists.
+/** @type {ReturnType<typeof setTimeout> | null} */
 let tabsChangedTimer = null;
 function pushTabsChanged() {
   if (tabsChangedTimer) return;
   tabsChangedTimer = setTimeout(() => {
     tabsChangedTimer = null;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    listTabsForDaemon().then((tabs) => sendToDaemon({ type: "tabs-changed", tabs }));
+    listTabsForDaemon().then((tabs) => sendToDaemon({ type: "tabs", tabs }));
   }, TABS_CHANGED_DEBOUNCE_MS);
+}
+
+// ---- errors ----
+
+/** @param {unknown} e */
+function errorText(e) {
+  return e instanceof Error ? e.message : String(e);
+}
+
+/**
+ * Already classified (debugger calls reject with an ExtErr), or something else
+ * that threw.
+ * @param {unknown} e
+ * @returns {ExtErr}
+ */
+function asExtErr(e) {
+  const x = /** @type {Partial<ExtErr> | null} */ (e);
+  if (x && typeof x.kind === "string" && typeof x.message === "string")
+    return /** @type {ExtErr} */ (x);
+  return { kind: "chrome", message: errorText(e) };
+}
+
+/**
+ * A promise-returning chrome.* call whose failure comes back classified.
+ * @template T
+ * @param {ChromeApi} api
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+async function chromeCall(api, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    throw classifyChromeError(api, errorText(e));
+  }
 }
 
 // ---- daemon → ext command dispatch ----
 
-// v3: every command carries `id` and its response quotes it. Nothing here awaits
+// Every command carries `id` and its response quotes it. Nothing here awaits
 // anything else, so commands the daemon sends concurrently run concurrently —
 // chrome.debugger.sendCommand is callback-based and takes as many in flight as
 // we give it. Ordering, where it matters, is the daemon's job (see ExtConn lanes).
+/** @param {string} raw */
 async function handleDaemonMessage(raw) {
+  /** @type {DaemonMsg} */
   let m;
   try {
     m = JSON.parse(raw);
@@ -311,8 +293,8 @@ async function handleDaemonMessage(raw) {
   }
   if (m.type === "ping") {
     // Counters ride the existing 25s heartbeat: the filter's whole value is the
-    // ratio between these two, and it costs nothing to carry them here.
-    sendToDaemon({ type: "pong", stats: { matchedEvents, filteredEvents, droppedEvents } });
+    // ratio between matched and filtered, and it costs nothing to carry them here.
+    sendToDaemon({ type: "pong", stats: { ...stats } });
     return;
   }
   if (typeof m.id !== "number") {
@@ -322,85 +304,104 @@ async function handleDaemonMessage(raw) {
   try {
     sendToDaemon({ id: m.id, ok: true, result: await runCommand(m) });
   } catch (e) {
-    sendToDaemon({ id: m.id, ok: false, error: { message: String(e?.message || e) } });
+    sendToDaemon({ id: m.id, ok: false, err: asExtErr(e) });
   }
 }
 
-async function runCommand(m) {
-  switch (m.type) {
-    case "tabs.list":
-      return { tabs: await listTabsForDaemon() };
-    case "tabs.open": {
-      // active:false is the point. Chrome activates and foregrounds any tab
-      // opened via a page's window.open (it counts as a user gesture), which
-      // interrupts whoever is actually using the browser. chrome.tabs.create is
-      // an extension API: no debugger attachment needed, and no focus stolen.
-      const t = await chrome.tabs.create({ url: m.url, active: false });
-      return { tab: tabInfo(t) };
-    }
-    case "tabs.close":
-      // An attached tab also fires chrome.debugger.onDetach (target_closed),
-      // which sends the daemon its `detached` push.
-      await chrome.tabs.remove(m.tabId);
-      return {};
-    case "tabs.activate": {
-      // Selecting a tab in its window is quiet. Raising the window takes OS focus
-      // from whatever the human is doing, so that is opt-in.
-      const t = await chrome.tabs.update(m.tabId, { active: true });
-      if (m.focus === true) await chrome.windows.update(t.windowId, { focused: true });
-      return { tab: tabInfo(t) };
-    }
-    case "attach": {
-      await attach(m.tabId);
-      const entry = subFor(m.tabId);
-      entry.daemon = Array.isArray(m.events) ? m.events : [];
-      compile(entry);
-      return await reconcile(m.tabId);
-    }
-    case "events.set": {
-      if (!attachedTabs.has(m.tabId)) throw new Error(`tab ${m.tabId} not attached`);
-      const entry = subFor(m.tabId);
-      entry.daemon = Array.isArray(m.events) ? m.events : [];
-      compile(entry);
-      return await reconcile(m.tabId);
-    }
-    case "detach":
-      await detach(m.tabId);
-      return {};
-    case "cdp":
-      return await sendCdp(m.tabId, m.method, m.params || {}, m.sessionId);
-    default:
-      throw new Error("unknown command type: " + m.type);
-  }
+/**
+ * One handler per command. The type is total over the wire's commands and pins
+ * each handler's answer to WireResults, so a new command or a changed answer is a
+ * compile error here.
+ * @type {import("../daemon/wire.ts").WireHandlers}
+ */
+const COMMANDS = {
+  "tabs.list": async () => ({ tabs: await chromeCall("tabs", listTabsForDaemon) }),
+  // active:false is the point. Chrome activates and foregrounds any tab opened
+  // via a page's window.open (it counts as a user gesture), which interrupts
+  // whoever is actually using the browser. chrome.tabs.create is an extension
+  // API: no debugger attachment needed, and no focus stolen.
+  "tabs.open": async (m) => ({
+    tab: tabInfo(await chromeCall("tabs", () => chrome.tabs.create({ url: m.url, active: false }))),
+  }),
+  // An attached tab also fires chrome.debugger.onDetach (target_closed), which
+  // sends the daemon its `detached` push.
+  "tabs.close": async (m) => {
+    await chromeCall("tabs", () => chrome.tabs.remove(m.tab));
+    return {};
+  },
+  // Selecting a tab in its window is quiet. Raising the window takes OS focus
+  // from whatever the human is doing, so that is opt-in.
+  "tabs.activate": async (m) => {
+    const t = await chromeCall("tabs", async () => {
+      const tab = await chrome.tabs.update(m.tab, { active: true });
+      if (!tab) throw new Error(`No tab with id: ${m.tab}.`);
+      if (m.focus) await chrome.windows.update(tab.windowId, { focused: true });
+      return tab;
+    });
+    return { tab: tabInfo(t) };
+  },
+  attach: async (m) => {
+    await attach(m.tab);
+    // Installed before the setup runs, so the events the setup triggers (an
+    // auto-attached frame's Target.attachedToTarget) already pass or drop by it.
+    filters.set(m.tab, m.filter);
+    const setup = await Promise.all(
+      m.setup.map((call) =>
+        sendCdp(m.tab, call).then(
+          (result) => /** @type {Outcome} */ ({ ok: true, result }),
+          (e) => /** @type {Outcome} */ ({ ok: false, err: asExtErr(e) }),
+        ),
+      ),
+    );
+    return { setup };
+  },
+  detach: async (m) => {
+    await detach(m.tab);
+    return {};
+  },
+  cdp: (m) => sendCdp(m.tab, m),
+};
+
+/**
+ * @param {DaemonCmd} m
+ * @returns {Promise<unknown>}
+ */
+function runCommand(m) {
+  const handler = /** @type {(m: DaemonCmd) => Promise<unknown>} */ (COMMANDS[m.type]);
+  return handler(m);
 }
 
 // ---- chrome.debugger plumbing ----
 
+/**
+ * "already attached" means another debugger (DevTools) holds the tab: it is
+ * classified `debugger_busy`, never taken as success.
+ * @param {number} tabId
+ * @returns {Promise<void>}
+ */
 function attach(tabId) {
   return new Promise((resolve, reject) => {
     if (attachedTabs.has(tabId)) return resolve();
     chrome.debugger.attach({ tabId }, "1.3", () => {
-      if (chrome.runtime.lastError) {
-        const msg = chrome.runtime.lastError.message || "";
-        if (msg.includes("already attached")) {
-          attachedTabs.add(tabId);
-          return resolve();
-        }
-        return reject(msg);
-      }
+      const err = chrome.runtime.lastError;
+      if (err) return reject(classifyChromeError("attach", err.message || ""));
       attachedTabs.add(tabId);
       resolve();
     });
   });
 }
 
+/**
+ * @param {number} tabId
+ * @returns {Promise<void>}
+ */
 function detach(tabId) {
   return new Promise((resolve) => {
+    filters.delete(tabId);
     if (!attachedTabs.has(tabId)) return resolve();
     chrome.debugger.detach({ tabId }, () => {
+      void chrome.runtime.lastError; // detaching a tab Chrome already detached is fine
       attachedTabs.delete(tabId);
-      subs.delete(tabId);
-      enabledDomains.delete(tabId);
       resolve();
     });
   });
@@ -411,11 +412,17 @@ function detach(tabId) {
 // reach out-of-process iframes — after Target.setAutoAttach{flatten:true}, each
 // OOPIF gets its own session, and a command addressed to the tab alone never
 // reaches inside it.
-function sendCdp(tabId, method, params, sessionId) {
+/**
+ * @param {number} tabId
+ * @param {CdpCall} call
+ * @returns {Promise<unknown>}
+ */
+function sendCdp(tabId, call) {
   return new Promise((resolve, reject) => {
-    const target = sessionId ? { tabId, sessionId } : { tabId };
-    chrome.debugger.sendCommand(target, method, params || {}, (result) => {
-      if (chrome.runtime.lastError) return reject(chrome.runtime.lastError.message);
+    const target = call.session ? { tabId, sessionId: call.session } : { tabId };
+    chrome.debugger.sendCommand(target, call.method, call.params || {}, (result) => {
+      const err = chrome.runtime.lastError;
+      if (err) return reject(classifyChromeError("send", err.message || ""));
       resolve(result);
     });
   });
@@ -425,34 +432,32 @@ function sendCdp(tabId, method, params, sessionId) {
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
   const tabId = source.tabId;
+  if (tabId === undefined) return;
   // Present when the event came from a flat auto-attached session (an OOPIF or
   // worker) rather than from the tab's own session.
-  const sessionId = source.sessionId;
-  const entry = subs.get(tabId);
+  const session = /** @type {chrome.debugger.DebuggerSession} */ (source).sessionId;
+  const filter = filters.get(tabId);
   // Nothing subscribed to this: drop it here, before stringify, send, or store.
-  // A domain stays enabled only while something wants it, but Chrome can still
-  // deliver events for a domain mid-disable, and enable is per-domain while
-  // subscriptions are per-method — so this filter is not redundant with it.
-  if (!entry || !matches(entry, method)) {
-    filteredEvents++;
+  // Enable is per domain while subscriptions are per method, so Chrome delivers
+  // events nobody asked for; this filter is what keeps them off the wire.
+  if (!filter || !matchesFilter(filter, method)) {
+    stats.filtered++;
     return;
   }
-  matchedEvents++;
-  pushEventToDaemon({ type: "event", tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+  stats.matched++;
+  pushEventToDaemon({ type: "event", tab: tabId, method, params, ...(session ? { session } : {}) });
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
   const tabId = source.tabId;
+  if (tabId === undefined) return;
   attachedTabs.delete(tabId);
-  // The domains died with the session. Left in place, a reattach would diff
-  // against them and skip the enable calls it needs.
-  subs.delete(tabId);
-  enabledDomains.delete(tabId);
+  filters.delete(tabId);
   log(`debugger detached from tab ${tabId}: ${reason}`);
-  sendToDaemon({ type: "detached", tabId, reason: String(reason) });
+  sendToDaemon({ type: "detached", tab: tabId, reason: String(reason) });
 });
 
-// ---- tabs lifecycle → tabs-changed ----
+// ---- tabs lifecycle → the `tabs` push ----
 
 chrome.tabs.onCreated.addListener(pushTabsChanged);
 chrome.tabs.onRemoved.addListener(pushTabsChanged);
@@ -488,12 +493,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           });
           break;
         case "status":
-          sendResponse({
-            attached: [...attachedTabs],
-            matchedEvents,
-            filteredEvents,
-            droppedEvents,
-          });
+          sendResponse({ attached: [...attachedTabs], ...stats });
           break;
         case "reconnect-daemon":
           stoppedReconnecting = false;
@@ -506,7 +506,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           sendResponse({ error: "unknown message type: " + msg.type });
       }
     } catch (e) {
-      sendResponse({ ok: false, error: String(e?.message || e) });
+      sendResponse({ ok: false, error: errorText(e) });
     }
   })();
   return true; // async response
@@ -519,7 +519,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // it. Prevention beats the alarm's resurrection: a dead SW is a service gap of
 // up to Chrome's 30s alarm floor, and reconnect on top of that.
 
+/** @type {chrome.runtime.Port | null} */
 let heartbeatPort = null;
+/** @type {Promise<void> | null} */
 let creatingHeartbeatDoc = null;
 
 async function ensureHeartbeatDocument() {
@@ -550,7 +552,7 @@ async function ensureHeartbeatDocument() {
     // Racing with another creation attempt is fine; anything else is worth seeing.
     // Never throw: this runs unawaited at bootstrap and a rejection here would be
     // an unhandled rejection in the SW, not a failure anyone can act on.
-    const msg = String(e?.message || e);
+    const msg = errorText(e);
     if (!msg.includes("Only a single offscreen document")) {
       log("offscreen heartbeat unavailable:", msg);
     }
@@ -572,6 +574,7 @@ chrome.runtime.onStartup.addListener(() => void ensureHeartbeatDocument());
 
 // ---- bootstrap ----
 
+/** @param {...unknown} args */
 function log(...args) {
   console.log("[booey]", ...args);
 }

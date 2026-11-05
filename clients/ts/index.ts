@@ -16,6 +16,7 @@
  */
 
 import type { ActionDraft, ActionMethod, ActionResult } from "../../daemon/actions.ts";
+import type { ErrorCode } from "../../daemon/errors.ts";
 import type { ElementFingerprint, NodeRecord, Snapshot } from "../../daemon/page-model.ts";
 
 export type { ActionDraft, ActionMethod, ActionResult, ElementFingerprint, NodeRecord, Snapshot };
@@ -25,27 +26,13 @@ export type { ActionDraft, ActionMethod, ActionResult, ElementFingerprint, NodeR
 /**
  * Machine-readable failure classes. Branch on these, never on message text:
  * messages get reworded, and a caller that regex-matches them breaks silently
- * when they do.
+ * when they do. The daemon's codes are its ERRORS table (daemon/errors.ts); two
+ * more are the client's own.
  */
 export type RelayErrorCode =
-  | "NO_BROWSER" // nothing connected
-  | "UNKNOWN_BROWSER" // selector matched no browser
-  | "AMBIGUOUS_BROWSER" // selector needed, or matched several
-  | "EXT_NOT_READY" // connected but pre-hello
-  | "EXT_DISCONNECTED" // the browser went away mid-command
-  | "TAB_NOT_ATTACHED" // attach before sending
-  | "TAB_DETACHED" // the debugger was taken away (DevTools opened, tab closed)
-  | "TAB_NOT_FOUND" // no tab with that id (closed, or never existed)
-  | "TIMEOUT" // no answer within the command budget
-  | "BAD_REQUEST"
-  | "NOT_FOUND"
-  | "UNKNOWN_REF" // a ref no snapshot of this tab showed (or malformed)
-  | "STALE_REF" // a ref whose page has navigated, or whose element is gone
-  | "NOT_INTERACTABLE" // the element has no box, or something covers it
-  | "UNAVAILABLE"
-  | "INTERNAL"
-  | "DEBUGGER_ERROR" // chrome.debugger refused the command
-  | "UNREACHABLE"; // the daemon itself isn't answering (client-side)
+  | ErrorCode
+  | "UNREACHABLE" // the daemon itself isn't answering
+  | "NAV_FAILED"; // Page.navigate answered with an errorText (net::ERR_*)
 
 /** A transport / daemon / debugger failure. Distinct from a page-level error. */
 export class RelayError extends Error {
@@ -284,16 +271,14 @@ export class RelayClient {
     return json as T;
   }
 
-  /** POST /send, unwrapping the ok:false business branch into a RelayError. */
+  /** POST /send. A refusal arrives as a non-2xx (CDP_ERROR) and throws in req(). */
   private async cdp<T>(
     tabId: number,
     method: string,
     params?: Record<string, unknown>,
     opts: { ordered?: boolean; timeoutMs?: number; sessionId?: string } = {},
   ): Promise<T> {
-    const r = await this.req<
-      { ok: true; result: T } | { ok: false; error: { message: string; code?: RelayErrorCode } }
-    >("POST", "/send", {
+    const r = await this.req<{ ok: true; result: T }>("POST", "/send", {
       tabId,
       method,
       params: params ?? {},
@@ -301,12 +286,6 @@ export class RelayClient {
       ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
       ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
     });
-    if (!r.ok)
-      throw new RelayError(
-        `${method}: ${r.error.message}`,
-        r.error.code ?? "DEBUGGER_ERROR",
-        false,
-      );
     return r.result;
   }
 
@@ -514,7 +493,7 @@ export class RelayClient {
    */
   async navigate(tabId: number, url: string): Promise<void> {
     const r = await this.cdp<{ errorText?: string }>(tabId, "Page.navigate", { url });
-    if (r.errorText) throw new RelayError(`Page.navigate: ${r.errorText}`, "DEBUGGER_ERROR", false);
+    if (r.errorText) throw new RelayError(`Page.navigate: ${r.errorText}`, "NAV_FAILED", true);
   }
 
   /** PNG bytes, base64-decoded. */

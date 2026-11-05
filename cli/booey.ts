@@ -9,6 +9,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_PORT } from "../daemon/wire.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -29,7 +30,6 @@ const EXTENSION_DIR = firstExisting(
   resolve(__dirname, "..", "extension"),
   resolve(__dirname, "..", "..", "extension"),
 );
-const DEFAULT_PORT = 9224; // match daemon/config.ts; 9223 is the legacy v1 relay
 
 // ---- arg parse ----
 
@@ -242,11 +242,11 @@ function sleep(ms: number): Promise<void> {
 }
 
 // The extension is plain JS and ships uncompiled, so its PROTOCOL_VERSION is
-// only readable as source. Cheap, and it is the number that actually decides
-// whether a browser can connect.
+// only readable as source (wire.gen.js, generated from daemon/wire.ts). Cheap,
+// and it is the number that actually decides whether a browser can connect.
 function bundledExtProtocol(): number | null {
   try {
-    const src = readFileSync(resolve(EXTENSION_DIR, "background.js"), "utf8");
+    const src = readFileSync(resolve(EXTENSION_DIR, "wire.gen.js"), "utf8");
     const m = src.match(/PROTOCOL_VERSION\s*=\s*(\d+)/);
     return m ? Number(m[1]) : null;
   } catch {
@@ -435,11 +435,6 @@ const cmds: Record<string, () => Promise<void>> = {
       }),
     );
     const body = ensureOk(r, "eval");
-    if (body.ok === false) {
-      out({ ok: false, error: body.error });
-      process.exitCode = 2;
-      return;
-    }
     const ex = body.result?.exceptionDetails;
     if (ex) {
       out({ ok: false, exception: ex.exception?.description || ex.text, stack: ex.stackTrace });
@@ -511,11 +506,6 @@ const cmds: Record<string, () => Promise<void>> = {
         }),
       );
       const body = ensureOk(r, "net body");
-      if (body.ok === false) {
-        out({ ok: false, error: body.error });
-        process.exitCode = 2;
-        return;
-      }
       const result = body.result || {};
       const decoded = result.base64Encoded
         ? Buffer.from(result.body || "", "base64").toString("utf8")
@@ -546,11 +536,6 @@ const cmds: Record<string, () => Promise<void>> = {
       }),
     );
     const body = ensureOk(r, "screenshot");
-    if (body.ok === false) {
-      out({ ok: false, error: body.error });
-      process.exitCode = 2;
-      return;
-    }
     const data = body.result?.data;
     if (!data) fail("screenshot: no data in response");
     writeFileSync(path, Buffer.from(data, "base64"));
@@ -614,7 +599,6 @@ const cmds: Record<string, () => Promise<void>> = {
     const r = ensureOk(await post("/snapshot", withBrowser(body)), "snapshot");
     const snap = r.result;
     if (flags.full) return out(snap);
-    if (r.ok === false) fail(`snapshot: ${r.error?.message}`);
     // Default: the agent's view (`e52 button "Add to cart"`), printed as-is.
     console.log(snap?.text ?? "(empty snapshot)");
   },
@@ -674,7 +658,6 @@ async function historyStep(ctx: string, delta: number): Promise<void> {
     await post("/send", withBrowser({ tabId, method: "Page.getNavigationHistory" })),
     ctx,
   );
-  if (h.ok === false) fail(`${ctx}: ${h.error?.message}`);
   const entry = h.result.entries[h.result.currentIndex + delta];
   if (!entry) fail(`${ctx}: no history entry to go ${ctx} to`);
   const params = { entryId: entry.id };

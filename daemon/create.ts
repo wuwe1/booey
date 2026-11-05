@@ -12,22 +12,17 @@
 //   await d.close();
 //
 // The HTTP layer is a thin router: resolve the target browser via the registry,
-// delegate to its ExtConn, translate httpCode → response.
+// delegate to its ExtConn, and turn a thrown BooeyError into its status and body
+// (errors.ts). Every failure is non-2xx; a success is 200.
 
 import http from "node:http";
 import { WebSocketServer } from "ws";
 import { type ActTab, act } from "./act.ts";
-import {
-  ACTIONABLE_MS,
-  DEFAULT_PORT,
-  HEARTBEAT_MS,
-  NO_DATA_TIMEOUT_MS,
-  PROTOCOL_VERSION,
-} from "./config.ts";
-import { ExtConn, type ExtResult, type SnapshotOpts } from "./ext-conn.ts";
-import { httpError } from "./http-error.ts";
-import { CdpRefused } from "./page/capture.ts";
+import { ACTIONABLE_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
+import { BooeyError } from "./errors.ts";
+import { ExtConn, type SnapshotOpts } from "./ext-conn.ts";
 import { ExtRegistry } from "./registry.ts";
+import { DEFAULT_PORT, PROTOCOL_VERSION } from "./wire.ts";
 
 export interface DaemonOptions {
   /** TCP port to bind. Default `DEFAULT_PORT` (9224). */
@@ -79,7 +74,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         try {
           resolve(JSON.parse(s));
         } catch {
-          reject(httpError(400, "invalid json body"));
+          reject(new BooeyError("BAD_REQUEST", "invalid json body"));
         }
       });
       req.on("error", reject);
@@ -93,7 +88,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
 
   function num(v: string | null): number {
     const n = Number(v);
-    if (!Number.isFinite(n)) throw httpError(400, "tabId must be a number");
+    if (!Number.isFinite(n)) throw new BooeyError("BAD_REQUEST", "tabId must be a number");
     return n;
   }
 
@@ -101,12 +96,13 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   function snapshotOpts(body: any): SnapshotOpts {
     const o: SnapshotOpts = {};
     if (body.scope !== undefined) {
-      if (typeof body.scope !== "string") throw httpError(400, "scope must be a ref string");
+      if (typeof body.scope !== "string")
+        throw new BooeyError("BAD_REQUEST", "scope must be a ref string");
       o.scope = body.scope;
     }
     if (body.max !== undefined) {
       if (!Number.isInteger(body.max) || body.max <= 0)
-        throw httpError(400, "max must be a positive integer");
+        throw new BooeyError("BAD_REQUEST", "max must be a positive integer");
       o.max = body.max;
     }
     if (body.all === true) o.all = true;
@@ -115,18 +111,33 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     return o;
   }
 
-  /** `POST /tabs/<op>`: chrome.tabs operations, keyed by the path's last segment. */
-  const TAB_OPS = new Map<string, (conn: ExtConn, body: any) => Promise<ExtResult>>([
+  /**
+   * `POST /tabs/<op>`: chrome.tabs operations, keyed by the path's last segment.
+   * Each answers its HTTP result body.
+   */
+  const TAB_OPS = new Map<string, (conn: ExtConn, body: any) => Promise<object>>([
     [
       "open",
-      (conn, body) => {
+      async (conn, body) => {
         const openUrl = String(body.url || "");
-        if (!openUrl) throw httpError(400, "missing url");
-        return conn.openTab(openUrl);
+        if (!openUrl) throw new BooeyError("BAD_REQUEST", "missing url");
+        return { ok: true, result: await conn.openTab(openUrl) };
       },
     ],
-    ["close", (conn, body) => conn.closeTab(num(body.tabId))],
-    ["activate", (conn, body) => conn.activateTab(num(body.tabId), body.focus === true)],
+    [
+      "close",
+      async (conn, body) => {
+        await conn.closeTab(num(body.tabId));
+        return { ok: true };
+      },
+    ],
+    [
+      "activate",
+      async (conn, body) => ({
+        ok: true,
+        result: await conn.activateTab(num(body.tabId), body.focus === true),
+      }),
+    ],
   ]);
 
   /** One tab's view for L3 (daemon/act.ts): the few ExtConn operations it uses. */
@@ -139,11 +150,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         return conn.refTable(tabId);
       },
       sessionOf: (targetId) => conn.sessionOf(tabId, targetId),
-      capture: () =>
-        conn.capturePage(tabId).catch((e) => {
-          if (e instanceof CdpRefused) return null;
-          throw e;
-        }),
+      capture: () => conn.capturePage(tabId),
       actionableMs: ACTIONABLE_MS,
     };
   }
@@ -180,13 +187,12 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     // GET endpoints take the browser selector from the query string.
     if (method === "GET" && path === "/tabs") {
       const conn = registry.resolve(url.searchParams.get("browser"));
-      // fresh=0 reads the snapshot the ext pushes on every tabs-changed instead of
+      // fresh=0 reads the list the ext pushes on every tab change instead of
       // asking it again. Saves a round-trip on a hot path (find-the-tab runs before
       // basically everything), at the cost of being up to one debounce interval
       // stale — which for "is the site already open" is fine.
-      if (url.searchParams.get("fresh") === "0") return sendJson(res, 200, { tabs: conn.tabs });
-      const r = await conn.listTabs();
-      return sendJson(res, 200, r.ok ? { tabs: conn.tabs } : r);
+      const fresh = url.searchParams.get("fresh") !== "0";
+      return sendJson(res, 200, { tabs: await conn.listTabs(fresh) });
     }
     if (method === "GET" && path === "/events") {
       const conn = registry.resolve(url.searchParams.get("browser"));
@@ -199,7 +205,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         try {
           re = new RegExp(filter);
         } catch (e) {
-          throw httpError(400, "invalid filter regex: " + (e as Error).message);
+          throw new BooeyError("BAD_REQUEST", `invalid filter regex: ${(e as Error).message}`);
         }
       }
       return sendJson(res, 200, conn.readEvents(tabId, { since, filterRe: re }));
@@ -224,49 +230,53 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       const body = await readBody(req);
       if (path === "/attach") {
         const conn = registry.resolve(body.browser);
-        return sendJson(
-          res,
-          200,
-          await conn.attach(num(body.tabId), body.events ?? null, body.sessions === true),
+        const result = await conn.attach(
+          num(body.tabId),
+          body.events ?? null,
+          body.sessions === true,
         );
+        return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/sessions/enable") {
         const conn = registry.resolve(body.browser);
-        return sendJson(res, 200, await conn.enableSessions(num(body.tabId)));
+        return sendJson(res, 200, { ok: true, result: await conn.enableSessions(num(body.tabId)) });
       }
       const tabOp = path.startsWith("/tabs/") ? TAB_OPS.get(path.slice("/tabs/".length)) : null;
       if (tabOp) return sendJson(res, 200, await tabOp(registry.resolve(body.browser), body));
       if (path === "/events/subscribe") {
         const conn = registry.resolve(body.browser);
-        if (!Array.isArray(body.events)) throw httpError(400, "events must be an array");
-        return sendJson(res, 200, await conn.setEvents(num(body.tabId), body.events));
+        if (!Array.isArray(body.events))
+          throw new BooeyError("BAD_REQUEST", "events must be an array");
+        const result = await conn.setEvents(num(body.tabId), body.events);
+        return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/detach") {
         const conn = registry.resolve(body.browser);
-        return sendJson(res, 200, await conn.detach(num(body.tabId)));
+        await conn.detach(num(body.tabId));
+        return sendJson(res, 200, { ok: true });
       }
       if (path === "/send") {
         const conn = registry.resolve(body.browser);
         const cdpMethod = String(body.method || "");
-        if (!cdpMethod) throw httpError(400, "missing method");
-        // `ordered` overrides the read/write classification in config.ts: force a
-        // read to take the tab exclusively, or let a caller that knows better
-        // overlap something we default to serializing.
-        const ordered = typeof body.ordered === "boolean" ? body.ordered : undefined;
+        if (!cdpMethod) throw new BooeyError("BAD_REQUEST", "missing method");
+        // `ordered` overrides the classification in sched.ts: force a read to take
+        // the tab exclusively, or let a caller that knows better overlap something
+        // we default to serializing.
+        const order =
+          typeof body.ordered === "boolean" ? (body.ordered ? "exclusive" : "shared") : undefined;
         // Per-command timeout. The daemon-wide default is deliberately generous;
         // a caller that knows its command should be quick shouldn't have to wait
         // out a 30s budget to find out the page is wedged.
         const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
         const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
-        return sendJson(
-          res,
-          200,
-          await conn.sendCdp(num(body.tabId), cdpMethod, body.params, {
-            ordered,
-            timeoutMs,
-            sessionId,
-          }),
-        );
+        // A page exception from Runtime.evaluate stays a success: Chrome answered,
+        // with exceptionDetails in the result. A CDP error is a 422 CDP_ERROR.
+        const result = await conn.sendCdp(num(body.tabId), cdpMethod, body.params, {
+          ...(order ? { order } : {}),
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          ...(sessionId ? { sessionId } : {}),
+        });
+        return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/events/clear") {
         const conn = registry.resolve(body.browser);
@@ -275,35 +285,31 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       }
       if (path === "/snapshot") {
         const conn = registry.resolve(body.browser);
-        return sendJson(res, 200, await conn.snapshot(num(body.tabId), snapshotOpts(body)));
+        const result = await conn.snapshot(num(body.tabId), snapshotOpts(body));
+        return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/act") {
         const tab = actTab(registry.resolve(body.browser), num(body.tabId));
-        if (!Array.isArray(body.actions)) throw httpError(400, "actions must be an array");
+        if (!Array.isArray(body.actions))
+          throw new BooeyError("BAD_REQUEST", "actions must be an array");
         return sendJson(res, 200, { ok: true, result: { results: await act(tab, body.actions) } });
       }
     }
 
-    return sendJson(res, 404, { error: "not found", code: "NOT_FOUND", retriable: false });
+    throw new BooeyError("NOT_FOUND", `no route ${method} ${path}`);
   }
 
   // ---- bootstrap ----
 
   const httpServer = http.createServer((req, res) => {
     handleHttp(req, res).catch((e) => {
-      const status = e?.httpCode || 500;
-      if (status === 500) log("unhandled http error:", e);
+      const err =
+        e instanceof BooeyError
+          ? e
+          : new BooeyError("INTERNAL", (e as Error)?.message || String(e));
+      if (err.code === "INTERNAL") log("unhandled http error:", e);
       try {
-        // `error` stays a human-readable string — callers read that field and
-        // reworded messages must not break them. `code`/`retriable` are additive,
-        // and are what a caller should branch on instead of the message text.
-        sendJson(res, status, {
-          error: e?.message || String(e),
-          code: e?.code || "INTERNAL",
-          retriable: e?.retriable ?? false,
-          // /act: the actions that ran before the one that failed.
-          ...(Array.isArray(e?.results) ? { results: e.results } : {}),
-        });
+        sendJson(res, err.http, err.body());
       } catch {
         /* response already sent */
       }

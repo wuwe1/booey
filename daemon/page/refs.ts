@@ -9,7 +9,7 @@
 // node removed from a live document is caught by the node-addressed CDP call
 // itself (page/input.ts).
 
-import { httpError } from "../http-error.ts";
+import { BooeyError } from "../errors.ts";
 import type { ElementFingerprint } from "../page-model.ts";
 import type { PageModel, PageNode } from "./capture.ts";
 
@@ -160,13 +160,15 @@ export class RefTable {
     const ref = parsed ? refOf(parsed) : null;
     const entry = ref ? this.byRef.get(ref) : undefined;
     if (!ref || !entry)
-      throw httpError(404, `${JSON.stringify(raw)} was never shown for this tab; take a snapshot`, {
-        code: "UNKNOWN_REF",
-      });
+      throw new BooeyError(
+        "UNKNOWN_REF",
+        `${JSON.stringify(raw)} was never shown for this tab; take a snapshot`,
+      );
     const stale = () =>
-      httpError(409, `${ref} belongs to a page that has since navigated; take a snapshot`, {
-        code: "STALE_REF",
-      });
+      new BooeyError(
+        "STALE_REF",
+        `${ref} belongs to a page that has since navigated; take a snapshot`,
+      );
     if (this.frames.get(entry.frameId) !== entry.loaderId) throw stale();
     if (entry.frame === 0)
       return { ref, node: entry.node, session: null, oopif: null, id: entry.id };

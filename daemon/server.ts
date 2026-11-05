@@ -5,8 +5,8 @@
 // failure, and a /shutdown that exits. All the daemon itself lives in create.ts
 // so it can also be embedded in another process (import { createDaemon }).
 
-import { DEFAULT_PORT } from "./config.ts";
 import { createDaemon } from "./create.ts";
+import { DEFAULT_PORT } from "./wire.ts";
 
 const port = Number(process.env.BOOEY_PORT || process.argv[2] || DEFAULT_PORT);
 

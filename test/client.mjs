@@ -474,6 +474,17 @@ try {
     chk("...not a connection failure", isRelayConnectionFailure(e), false);
   }
   try {
+    await relay.send(1001, "Bogus.enable");
+    chk("a CDP method Chrome refuses throws", false, true);
+  } catch (e) {
+    chk(
+      "...RelayError CDP_ERROR, HTTP 422, not retriable",
+      `${e instanceof RelayError} ${e.code} ${e.status} ${e.retriable}`,
+      "true CDP_ERROR 422 false",
+    );
+    chkc("...the message names the method", e.message, "Bogus.enable");
+  }
+  try {
     await relay.send(1001, "Test.noReply", {}, { timeoutMs: 200 });
     chk("per-command timeout fires", false, true);
   } catch (e) {

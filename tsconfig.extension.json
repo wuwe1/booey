@@ -1,0 +1,22 @@
+{
+  // The extension ships as plain JS, but background.js opts into checking
+  // (`// @ts-check`) against daemon/wire.ts through JSDoc types. The scripts are
+  // classic service-worker scripts sharing one global scope (importScripts),
+  // hence `moduleDetection: legacy`.
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023", "webworker"],
+    "types": ["chrome"],
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "moduleDetection": "legacy",
+    "allowJs": true,
+    "checkJs": false,
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "skipLibCheck": true
+  },
+  "files": ["extension/wire.gen.js", "extension/port.js", "extension/background.js"]
+}

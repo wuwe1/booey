@@ -26,9 +26,3 @@ test("a bad port falls through to the fallback", () => {
     assert.equal(resolvePort({ port }, 9224), 9224, String(port));
   }
 });
-
-test("background.js uses resolvePort with DEFAULT_PORT 9224", () => {
-  const bg = readFileSync(new URL("../extension/background.js", import.meta.url), "utf8");
-  assert.match(bg, /const DEFAULT_PORT = 9224;/);
-  assert.match(bg, /resolvePort\(config, DEFAULT_PORT\)/);
-});

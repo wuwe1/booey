@@ -1,10 +1,15 @@
-// Two numbers, five files. This asserts they agree, because every way they can
+// Two numbers, four files. This asserts they agree, because every way they can
 // disagree is a silent failure at a different layer:
 //
 //   PROTOCOL_VERSION mismatch  → the daemon closes the socket with 4000 and the
 //                                extension stops reconnecting *permanently*
 //   package/manifest mismatch  → a user cannot tell which extension build is
 //                                loaded in which browser
+//
+// PROTOCOL_VERSION has one source, daemon/wire.ts. The mock imports it, and
+// extension/wire.gen.js is generated from it (`npm run gen:check` guards the
+// copy); this script reads both anyway, because the extension's copy is the
+// number a browser actually speaks.
 //
 // The package version and the protocol version are INDEPENDENT (the package is
 // on normal semver; the protocol is a wire number that only moves when the wire
@@ -62,9 +67,8 @@ const protoOf = (file, re) => {
   return m ? Number(m[1]) : null;
 };
 const sources = {
-  "daemon/config.ts": protoOf("daemon/config.ts", /PROTOCOL_VERSION\s*=\s*(\d+)/),
-  "extension/background.js": protoOf("extension/background.js", /PROTOCOL_VERSION\s*=\s*(\d+)/),
-  "daemon/test-mock-ext.ts": protoOf("daemon/test-mock-ext.ts", /PROTOCOL_VERSION\s*=\s*(\d+)/),
+  "daemon/wire.ts": protoOf("daemon/wire.ts", /PROTOCOL_VERSION\s*=\s*(\d+)/),
+  "extension/wire.gen.js": protoOf("extension/wire.gen.js", /PROTOCOL_VERSION\s*=\s*(\d+)/),
 };
 for (const [file, v] of Object.entries(sources)) {
   if (v === null) problems.push(`${file}: no PROTOCOL_VERSION found`);

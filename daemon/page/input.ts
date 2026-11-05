@@ -19,8 +19,8 @@
 // detached node still answers getContentQuads (with no quads) and resolveNode,
 // while scrollIntoViewIfNeeded refuses it.
 
-import { httpError } from "../http-error.ts";
-import { type CdpCall, CdpRefused } from "./capture.ts";
+import { BooeyError, isCdpRefusal } from "../errors.ts";
+import type { CdpCall } from "./capture.ts";
 import type { ResolvedRef } from "./refs.ts";
 
 export interface Point {
@@ -48,13 +48,11 @@ const OBJECT_GROUP = "booey";
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 function notInteractable(el: ResolvedRef, why: string) {
-  return httpError(409, `${el.ref} ${why}`, { code: "NOT_INTERACTABLE", retriable: true });
+  return new BooeyError("NOT_INTERACTABLE", `${el.ref} ${why}`);
 }
 
 function stale(el: ResolvedRef) {
-  return httpError(409, `${el.ref} is no longer in the page; take a snapshot`, {
-    code: "STALE_REF",
-  });
+  return new BooeyError("STALE_REF", `${el.ref} is no longer in the page; take a snapshot`);
 }
 
 /** Chrome refused a node-addressed call: the node is gone (STALE_REF) or not rendered. */
@@ -73,7 +71,7 @@ async function diagnose(cdp: CdpCall, el: ResolvedRef): Promise<Error> {
     );
     if (r?.result?.value === true) return notInteractable(el, "is not rendered");
   } catch (e) {
-    if (!(e instanceof CdpRefused)) throw e;
+    if (!isCdpRefusal(e)) throw e;
   }
   return stale(el);
 }
@@ -83,7 +81,7 @@ async function onNode(cdp: CdpCall, el: ResolvedRef, method: string, params: obj
   try {
     return await cdp(method, { backendNodeId: el.node, ...params }, el.session ?? undefined);
   } catch (e) {
-    if (e instanceof CdpRefused) throw await diagnose(cdp, el);
+    if (isCdpRefusal(e)) throw await diagnose(cdp, el);
     throw e;
   }
 }
@@ -104,7 +102,7 @@ async function callOn(cdp: CdpCall, el: ResolvedRef, fn: string, args: unknown[]
   try {
     objectId = await objectOf(cdp, el.node, s);
   } catch (e) {
-    if (e instanceof CdpRefused) throw await diagnose(cdp, el);
+    if (isCdpRefusal(e)) throw await diagnose(cdp, el);
     throw e;
   }
   const r = await cdp(
@@ -149,7 +147,7 @@ async function label(cdp: CdpCall, backendNodeId: number, session?: string): Pro
     const cls = get("class").split(/\s+/).filter(Boolean).slice(0, 2);
     return cls.length ? `${tag}.${cls.join(".")}` : tag;
   } catch (e) {
-    if (e instanceof CdpRefused) return "another element";
+    if (isCdpRefusal(e)) return "another element";
     throw e;
   }
 }
@@ -172,7 +170,7 @@ async function holds(cdp: CdpCall, el: ResolvedRef, hit: number): Promise<boolea
     );
     return r?.result?.value === true;
   } catch (e) {
-    if (e instanceof CdpRefused) return false;
+    if (isCdpRefusal(e)) return false;
     throw e;
   }
 }
@@ -199,7 +197,7 @@ async function hitAt(
     );
     return typeof r?.backendNodeId === "number" ? r.backendNodeId : null;
   } catch (e) {
-    if (e instanceof CdpRefused) return null;
+    if (isCdpRefusal(e)) return null;
     throw e;
   }
 }
@@ -211,7 +209,7 @@ async function frameOrigin(cdp: CdpCall, el: ResolvedRef): Promise<{ owner: numb
     const { model } = await cdp("DOM.getBoxModel", { backendNodeId: owner });
     return { owner, x: model.content[0], y: model.content[1] };
   } catch (e) {
-    if (e instanceof CdpRefused) throw stale(el);
+    if (isCdpRefusal(e)) throw stale(el);
     throw e;
   }
 }
@@ -398,12 +396,15 @@ export function parseChord(chord: string): { mods: KeyDef[]; bits: number; key: 
   for (const m of parts) {
     const bit = MODIFIER_BITS[m];
     if (!bit)
-      throw httpError(400, `unknown modifier ${JSON.stringify(m)} in ${JSON.stringify(chord)}`);
+      throw new BooeyError(
+        "BAD_REQUEST",
+        `unknown modifier ${JSON.stringify(m)} in ${JSON.stringify(chord)}`,
+      );
     bits |= bit;
     mods.push(KEY_TABLE[m]!);
   }
   const key = keyDef(last, (bits & MODIFIER_BITS.Shift!) !== 0);
-  if (!key) throw httpError(400, `unknown key ${JSON.stringify(last)}`);
+  if (!key) throw new BooeyError("BAD_REQUEST", `unknown key ${JSON.stringify(last)}`);
   return { mods, bits, key };
 }
 

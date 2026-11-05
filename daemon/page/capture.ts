@@ -141,17 +141,12 @@ export interface CaptureInput {
 
 // ---- I/O: what the daemon sends ----
 
-/** One CDP call on the tab (sessionId: an out-of-process frame). Throws CdpRefused on a CDP error. */
+/**
+ * One CDP call on the tab (sessionId: an out-of-process frame). Chrome's refusal
+ * throws a CDP_ERROR BooeyError (isCdpRefusal); anything else thrown is the
+ * relay's own failure.
+ */
 export type CdpCall = (method: string, params: object, sessionId?: string) => Promise<any>;
-
-/** Chrome answered a CDP call with an error. Anything else thrown is the relay's own failure. */
-export class CdpRefused extends Error {
-  result: { ok: boolean; error?: { message: string; code?: string } };
-  constructor(result: { ok: boolean; error?: { message: string; code?: string } }) {
-    super(result.error?.message ?? "cdp error");
-    this.result = result;
-  }
-}
 
 /** frameId → loaderId over a Page.getFrameTree answer (in-process child frames included). */
 function loadersOf(tree: any, into: Record<string, string>): Record<string, string> {

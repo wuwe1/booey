@@ -9,8 +9,8 @@
 // browser is connected; otherwise the caller must name one. Matches the
 // chrome-devtools-mcp "optional sessionId, default-if-single" shape.
 
+import { BooeyError } from "./errors.ts";
 import type { ExtConn } from "./ext-conn.ts";
-import { httpError } from "./http-error.ts";
 
 export interface BrowserInfo {
   id: string;
@@ -73,12 +73,11 @@ export class ExtRegistry {
     const ready = this.ready();
     if (selector == null || selector === "") {
       if (ready.length === 1) return ready[0]!;
-      if (ready.length === 0) throw httpError(503, "no browser connected", { code: "NO_BROWSER" });
+      if (ready.length === 0) throw new BooeyError("NO_BROWSER", "no browser connected");
       const names = ready.map((c) => c.label || c.id).join(", ");
-      throw httpError(
-        400,
+      throw new BooeyError(
+        "AMBIGUOUS_BROWSER",
         `${ready.length} browsers connected (${names}); specify browser=<id|label>`,
-        { code: "AMBIGUOUS_BROWSER" },
       );
     }
     // Exact id wins.
@@ -88,12 +87,11 @@ export class ExtRegistry {
     const byLabel = ready.filter((c) => c.label === selector);
     if (byLabel.length === 1) return byLabel[0]!;
     if (byLabel.length > 1)
-      throw httpError(
-        400,
+      throw new BooeyError(
+        "AMBIGUOUS_BROWSER",
         `ambiguous label "${selector}" (${byLabel.length} matches); use the browser id`,
-        { code: "AMBIGUOUS_BROWSER" },
       );
-    throw httpError(404, `no browser matching "${selector}"`, { code: "UNKNOWN_BROWSER" });
+    throw new BooeyError("UNKNOWN_BROWSER", `no browser matching "${selector}"`);
   }
 
   /** Discovery view. */
@@ -105,7 +103,12 @@ export class ExtRegistry {
       tabCount: c.tabs.length,
       inflight: c.inflight.size, // concurrent commands right now; 0..n since v3
       subscriptions: Object.fromEntries(c.subscriptions),
-      stats: c.stats, // ext-side event counters, refreshed on each pong
+      // ext-side event counters, refreshed on each pong
+      stats: c.stats && {
+        matchedEvents: c.stats.matched,
+        filteredEvents: c.stats.filtered,
+        droppedEvents: c.stats.shed,
+      },
     }));
   }
 }

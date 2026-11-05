@@ -7,6 +7,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import WebSocket from "ws";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.argv[2] || 9231);
@@ -41,9 +42,15 @@ async function pollUntil(fn, tries = 100, gap = 50) {
   }
   return null;
 }
+/** Every 2xx whose body says ok:false. A failure must never look like a success. */
+const okFalse2xx = [];
+function seen(path, status, body) {
+  if (status < 300 && body?.ok === false) okFalse2xx.push(`${status} ${path}`);
+  return { status, body };
+}
 async function jget(path) {
   const r = await fetch(base + path);
-  return { status: r.status, body: await r.json() };
+  return seen(path, r.status, await r.json());
 }
 async function jpost(path, body) {
   const r = await fetch(base + path, {
@@ -51,7 +58,7 @@ async function jpost(path, body) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  return { status: r.status, body: await r.json() };
+  return seen(path, r.status, await r.json());
 }
 
 let pass = 0,
@@ -389,7 +396,55 @@ try {
     "id" in (await sendA(1001, "Runtime.evaluate", {})).body,
     false,
   );
-  chk("status version", (await jget("/status")).body.version, 7);
+  chk("status version", (await jget("/status")).body.version, 8);
+
+  // ---- every failure is non-2xx, with a plain-string error and a code beside it ----
+  const refused = await sendA(1001, "Bogus.enable", {});
+  chk(
+    "a CDP method Chrome refuses is 422 CDP_ERROR, not retriable",
+    `${refused.status} ${refused.body.code} ${refused.body.retriable}`,
+    "422 CDP_ERROR false",
+  );
+  chk("...its error is a plain string", typeof refused.body.error, "string");
+  chkc("...naming the method and Chrome's reason", refused.body.error, "Bogus.enable: ");
+  const pageThrew = await sendA(1001, "Runtime.evaluate", { expression: "THROW" });
+  chk(
+    "a page exception through /send stays a 200 with exceptionDetails",
+    `${pageThrew.status} ${pageThrew.body.ok} ${!!pageThrew.body.result?.exceptionDetails}`,
+    "200 true true",
+  );
+  await sendA(1002, "Test.devtools", {});
+  await jpost("/detach", { browser: "shopee-A", tabId: 1002 });
+  const busy = await jpost("/attach", { browser: "shopee-A", tabId: 1002 });
+  chk(
+    "attaching a tab another debugger holds is 409 DEBUGGER_BUSY",
+    `${busy.status} ${busy.body.code}`,
+    "409 DEBUGGER_BUSY",
+  );
+  chk(
+    "...and the tab is not left half-attached",
+    (await sendA(1002, "Runtime.evaluate", {})).body.code,
+    "TAB_NOT_ATTACHED",
+  );
+  const freshSessions = await jpost("/attach", {
+    browser: "shopee-A",
+    tabId: 1002,
+    sessions: true,
+  });
+  chk(
+    "a fresh attach with sessions holds the frame its own setup announced, before it answered",
+    freshSessions.body.result?.sessions?.length,
+    1,
+  );
+  const v7close = await new Promise((resolveClose) => {
+    const old = new WebSocket(`ws://127.0.0.1:${PORT}/ext`);
+    old.on("open", () =>
+      old.send(JSON.stringify({ type: "hello", version: 7, id: "old-ext", label: "", tabs: [] })),
+    );
+    old.on("close", (code) => resolveClose(code));
+    old.on("error", () => resolveClose(-1));
+  });
+  chk("a v7 extension's hello is closed with 4000, so it stops reconnecting", v7close, 4000);
 
   // ---- snapshot (one capture per renderer, rendered in the daemon) ----
   const snap = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
@@ -633,6 +688,8 @@ try {
   });
   chk("still 2 after reconnect", renamed ? renamed.length : -1, 2);
   chkc("label updated", JSON.stringify(renamed || []), "shopee-A-renamed");
+
+  chk("no response in this suite was a 2xx with ok:false", JSON.stringify(okFalse2xx), "[]");
 
   console.log(`\n===== RESULT PASS=${pass} FAIL=${fail} =====`);
 } catch (e) {

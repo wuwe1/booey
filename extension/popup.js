@@ -82,9 +82,9 @@ $("reconnect").addEventListener("click", async () => {
 async function refreshStatus() {
   const s = await bg({ type: "status" });
   $("attached").textContent = s.attached?.length || 0;
-  $("c-matched").textContent = s.matchedEvents || 0;
-  $("c-filtered").textContent = s.filteredEvents || 0;
-  $("c-dropped").textContent = s.droppedEvents || 0;
+  $("c-matched").textContent = s.matched || 0;
+  $("c-filtered").textContent = s.filtered || 0;
+  $("c-dropped").textContent = s.shed || 0;
 }
 
 // ---- refresh loop ----
