@@ -876,10 +876,6 @@ export class RelayClient {
   }
 }
 
-export function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
 // ---- orchestration: the self-maintaining action loop ----
 
 /** 你注入的脑子：看带索引的页面文本，决定要执行的动作。 */

@@ -348,7 +348,6 @@ const REARM = Symbol("rearm");
  * Whether the condition held in time.
  */
 async function pageWait(
-  ctx: Ctx,
   tab: Tab,
   att: Attachment,
   deadline: number,
@@ -469,7 +468,7 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
   async text(ctx, { text }, o) {
     const tab = use(ctx);
     const att = await tab.ensureAttached();
-    const ok = await pageWait(ctx, tab, att, o.deadline, (left) =>
+    const ok = await pageWait(tab, att, o.deadline, (left) =>
       evalWait(tab, ctx.lease, textWaitExpr(text, false, left + 1000), left),
     );
     if (!ok) throw timedOut(`${q(text)} did not appear in ${o.timeout}ms`);
@@ -479,7 +478,7 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
   async gone(ctx, { gone }, o) {
     const tab = use(ctx);
     const att = await tab.ensureAttached();
-    const ok = await pageWait(ctx, tab, att, o.deadline, (left) =>
+    const ok = await pageWait(tab, att, o.deadline, (left) =>
       evalWait(tab, ctx.lease, textWaitExpr(gone, true, left + 1000), left),
     );
     if (!ok) throw timedOut(`${q(gone)} was still on the page after ${o.timeout}ms`);
@@ -492,7 +491,6 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
     const att = tab.attachment!;
     const resolve = () => tab.refs.resolve(ref, (t) => tab.sessionOf(t));
     const ok = await pageWait(
-      ctx,
       tab,
       att,
       o.deadline,

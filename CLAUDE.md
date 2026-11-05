@@ -101,7 +101,7 @@ tsconfig.extension.json  type-checks background.js (classic SW scripts) against 
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
 test/*.test.ts        unit tests (capture, page-model, refs, fuzzy, agent, create-daemon, wire-gen,
-                      events, reconcile, run-parse)
+                      events, reconcile, run-parse, port)
 test/record-capture.mjs  records real Chromium capture output → test/fixtures/capture/*.json.gz
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
 test/bench.mjs        old-vs-new cost benchmark over any checkout; scenarios S1–S8 (fixtures in
@@ -336,24 +336,32 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=186` (protocol) and `PASS=108`
+`npm test` runs two suites in order. Expect `PASS=226` (protocol) and `PASS=110`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=15`, `booey run` from node_modules included) because it builds a tarball — see
-Distribution. `npm run test:unit` runs the pure-function unit tests (72, among
-them the event-log cursors, `planReconcile`, and the /run grammar: every
+Distribution. `npm run test:unit` runs the pure-function unit tests (75, among
+them the event-log cursors and the long-poll `readEvents`, `planReconcile`, and the /run grammar: every
 `COMMAND_SPECS` example round-trips script → steps → script and through JSON,
-and parse errors carry line and column; the
+parse errors carry line and column, and `wait` / `net` take one shape each; the
 generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=49`). It runs /run against the bench shop page served locally: open,
+(`PASS=60`). It runs /run against the bench shop page served locally: open,
 snap, a click whose receipt says `dom changed`, `get text`, a click that waits
 for its five requests, `goto` and a link click that report `navigated →`, eval
 throwing 422 `PAGE_ERROR` while raw `cdp Runtime.evaluate` keeps
 `exceptionDetails`, an alert that ends the click at once and `dialog accept`,
-`wait --idle` answering at once on a quiet page and timing out on a polling one.
+`wait --idle` answering at once on a quiet page and timing out on a polling one
+(504 `WAIT_TIMEOUT`); `wait --text` for text added 300ms later, `wait --gone`,
+`display:none` text that never counts, `wait --text` found in the next document
+after a script navigation (Chrome refuses the old call "Execution context was
+destroyed" about half the time, and never answers it after `Page.navigate`),
+`wait <ref>` for an element made visible again, `wait --response` after a
+click with its JSON body, `net --bodies` (this document's five bodies; an
+earlier document's say "no body"), `net body`, and the client's
+`waitForSelector` (resolves, and `WAIT_TIMEOUT`).
 (Playwright, the harness's own CDP client, dismisses every dialog nobody listens
 for, so the test adds an empty listener.) It stops the extension's service worker
 (`ServiceWorker.stopWorker`) and asserts that the new worker finds its debugger
@@ -382,7 +390,9 @@ a cross-site iframe) pass since `/act` takes refs. The v3 adapter speaks both v3
 `/act` shapes (by index while snapshots were cached, by ref since), so `--root`
 can still compare those checkouts on S1–S6. A checkout whose client no longer
 exports `collectNetRecords` has the daemon's waits: its S3 capture is one `/run`
-(the trigger, `wait --idle`, `net --bodies`).
+(the trigger, `wait --response`, `wait --idle`, `net --bodies`). The `wait
+--response` matters: idle alone answers at once when the trigger's request
+starts late, as the mock's does (its burst lands 200ms after the attach).
 
 `test/integration.mjs` spawns the real daemon and two mock-ext processes. It
 asserts multi-browser addressing (by id, by label, and by tab handle with no

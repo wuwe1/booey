@@ -112,14 +112,17 @@ function v3({ lib, base, browser, rec, cli }) {
     async capture(tab, re, trigger) {
       await ready(tab, hasRun ? {} : { events: ["net"] });
       if (daemonWaits) {
+        // The first matching response to a request the trigger started, then
+        // idle (the rest of its burst), then every matching record with its body.
         const steps = [
           { cmd: "eval", js: `(${trigger})()` },
+          { cmd: "wait", cond: { response: re.source } },
           { cmd: "wait", cond: { idle: true } },
           { cmd: "net", filter: re.source, bodies: true, max: 50_000_000 },
         ];
         const r = await rec.time("capture", () => relay.run(steps, { tab: tab.tabId }));
         if (!r.ok) throw new Error(`capture failed: ${r.text}`);
-        return r.steps[2].result.records.filter((x) => x.body != null);
+        return r.steps[3].result.records.filter((x) => x.body != null);
       }
       await rec.time("click", () => relay.evalFn(tab.tabId, trigger));
       return await rec.time("capture", () => relay.captureResponses(tab.tabId, re));
