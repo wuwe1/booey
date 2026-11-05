@@ -164,6 +164,16 @@ try {
   const [refB] = refOf(snap.text, "button", "Add B");
   ok("snapshot gives the target button a ref", /^e\d+$/.test(refB ?? ""), snap.text);
   ok("a live region's text shows in the snapshot", snap.text.includes('"Cart (1)"'), snap.text);
+  const refused = await relay.send(l3.tabId, "Bogus.enable").then(
+    () => null,
+    (e) => e,
+  );
+  ok(
+    "a CDP method real Chrome refuses is 422 CDP_ERROR, with Chrome's reason parsed out",
+    `${refused?.status} ${refused?.code}` === "422 CDP_ERROR" &&
+      refused.message === "Bogus.enable: 'Bogus.enable' wasn't found",
+    `${refused?.status} ${refused?.code} ${refused?.message}`,
+  );
   await relay.eval(
     l3.tabId,
     `document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button class=add onclick="this.dataset.clicked=1">Add B</button></li>')`,
