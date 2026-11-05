@@ -17,6 +17,10 @@
 
 > **2026-11-03 修订：不再以 lilto 为主消费者；booey 定位为独立的 agent 浏览器控制工具，HTTP 面可随协议一起破坏性变更。下文涉及 lilto 的推理保留为历史。**
 
+> **2026-11-05 修订：batch 2（协议 v8，包 4.0.0）重建了 L1–L3，见 §13。** §2 的分层图、§4 的「三棵树进扩展」、
+> §5 的 NodeRecord / selectorMap / 快照缓存与 revision、§6 的 `/act` 与四级回退都已被取代；原文保留为历史，
+> 因为被推翻的推理才是有用的部分。
+
 ---
 
 ## 1. 一句话定位
@@ -147,6 +151,9 @@ v3 及以前 attach 就无条件 `Network.enable` + `Runtime.enable` + `Page.ena
 
 ## 4. 关键决策：语义层放在 daemon，不放在扩展
 
+> **2026-11-05：** 结论（语义层在 daemon）不变，手段变了：扩展不再取三棵树，daemon 每个渲染进程发一次
+> `DOMSnapshot.captureSnapshot`，原始数据 5.47MB → 约 600KB。见 §13.2。
+
 stagehand 把全部逻辑放进扩展（34k 行）。我们不这么做，理由有三：
 
 **a. 数据量决定了扩展必须做「减法」，但只做减法。**
@@ -189,6 +196,9 @@ stagehand 把全部逻辑放进扩展（34k 行）。我们不这么做，理由
 ---
 
 ## 5. L2 页面模型 —— 两家的合成
+
+> **2026-11-05：** 不再 AX-first 也不再三树合并；没有 index、selectorMap、XPath、快照缓存和 revision。ref 是
+> `e<backendNodeId>`，钉在显示它的文档上，失效即报错。见 §13.2、§13.3。
 
 ### 5.1 路线选择：DOM-first，不是 AX-first
 
@@ -308,6 +318,9 @@ Page.loadEventFired      → 脏
 ---
 
 ## 6. L3 动作层
+
+> **2026-11-05：** `/act` 已删除。动作是 `/run` 的命令，按 ref 执行；愈合搬到客户端 `@wuwe1/booey/heal`，
+> 只剩两级（唯一 elementHash → 唯一清楚的模糊胜者 → `needsInference`）。见 §13.5。
 
 > **状态：已落地（v6 / 里程碑 F）**，但只落地了「可重放的执行」那一半：`POST /act` +
 > 三级回退 + 批量守卫。`observe` / `extract` 需要 LLM，按 §6.3 / §11 属于调用方。
@@ -600,3 +613,121 @@ lilto 有 `contracts/` 和 `recon/`——手工逆向出来的平台端点契约
 - ~~`chrome.debugger` 的 `sessionId` 支持~~ → §8，2026-08-24 实测通过，v5 已落地
 - ~~`chrome.debugger` 并发发命令的稳定性~~ → §3.1，跨 tab 4.19x，不串行化
 - ~~原始三棵树的体积~~ → §4a，2.4–2.7MB（原估 5–10MB）
+
+---
+
+## 13. 2026-11-05 修订：batch 2（协议 v8，包 4.0.0）
+
+这一节记 batch 2 改了什么、为什么、量了多少、拒了什么、还剩什么。契约以 `docs/SPEC.md` 为准；上文被取代的
+推理不删，各节开头有指向这里的注。
+
+### 13.1 起因
+
+v3 让 agent 为 daemon 的内部结构买单：先 attach 才能 eval；处处要 browser + 每浏览器 tabId；`[12]` 这样的
+index 每次快照就死，兄弟 XPath 在插入同款元素后静默指向邻居（S7）；跨站 iframe 里点不到（S8）；客户端每
+100ms 轮询 `/page` 才知道点击落地没有；一次快照 2.27MB，agent 读其中约 6%。内部一个 `ExtConn` 既是连接又是
+浏览器，重连就丢掉 attachment、事件环、revision 和 session；每 tab 的状态散在七个并行 Map 里，四处清理。
+
+### 13.2 快照：每个渲染进程一次 captureSnapshot
+
+daemon 自己发 `DOMSnapshot.captureSnapshot`（主 frame 一次，每个 OOPIF session 一次，同一批并发），在
+daemon 里算可见性、角色、名字和可交互性，渲染成 agent 文本。没有 AX 树调用。U1 在 bench 的 shop.html 上实测：
+
+| | v3（三棵树） | v4（captureSnapshot） |
+|---|---|---|
+| 原始数据 | 5.47MB | 约 600KB |
+| 墙钟 | 约 274ms | 约 58ms |
+| agent 读到的文本 | 153K 字符 | 约 6K 字符（默认预算 6000） |
+
+名字是 daemon 侧的简化 accname。U1 用 Chrome 自己的 AX 名字在 bench fixture 上对照：Chrome 给了名字的
+可交互节点 548 个，daemon 算对 548 个（空白归一后），`test/capture.test.ts` 守着。AX 路径是对照通过之后才删的。
+
+### 13.3 ref 钉在文档上，失效即报错
+
+ref 是 `e<backendNodeId>`（OOPIF 内 `f<n>e<id>`），只有快照显示过的才认，且钉在当时那个 frame 的 loaderId 上。
+导航后是 409 `STALE_REF`，从未显示过是 404 `UNKNOWN_REF`，被遮住是 409 `NOT_INTERACTABLE`（命中测试点在
+元素中心，必须落在元素或它的后代上）。不再按位置、按路径点击：插入的孪生是新节点、新 id，旧 ref 还指原元素。
+backendNodeId 跨 detach / 重新 attach 不变（真 Chromium 实测），所以 RefTable 放在 Tab 上，文档还在时 ref 照样用。
+
+### 13.4 状态模型、线协议 v8、四条路由
+
+- **状态**：Registry > Browser > Tab > Attachment。Browser 比 WS（Link）活得久，Tab 比 attachment 活得久；
+  detached 就是「没有 attachment」。重连时 `hello.attached` 交给纯函数 `planReconcile`，给出 keep / end / adopt；
+  游标是 `boot.gen.seq`，换了 attachment 读 `reset`，丢了事件读 `truncated`。
+- **线协议**：一个 TS 联合类型 `daemon/wire.ts`，daemon 和 mock 直接 import，扩展经 JSDoc `@ts-check` 对它做类型
+  检查，`wire.gen.js` 由它生成。Chrome 的报错文本只在扩展里读一次（`classifyChromeError`）。每个失败都是非
+  2xx，状态码只出现在 `ERRORS` 表里；CDP 拒绝是 422 `CDP_ERROR`，不再是 200 + `ok:false`。
+- **HTTP 面**：`POST /run`、`GET /events`（长轮询）、`GET /status`、`POST /shutdown`。其余能力全是 `/run` 的命令；
+  tab 用 daemon 发的 handle `t<n>` 寻址，跨浏览器唯一。
+
+**拒绝的方案：candidate 2 的六条路由。** 它多出 `/cdp`、`/subscribe`、`/tabs`，和 `/run` 的 `cdp`、`events`、
+`tabs` 命令重复，一件事两条路。选 candidate 1 的理由：公开面更小（四条路由，`cdp` 是一个步骤）；扩展更薄
+（域由 daemon 决定，`attach.setup[]` 一次往返并发执行，过滤器源码从 TS 生成，只有一份）；有显式租约和
+`TAB_BUSY`、可交互性命中测试、按键表；还有 U0 的 bench 适配器（bench 驱动 v3 客户端 API，新旧对比要适配器）。
+两个设计在核心形状上收敛（同一套状态层次、reconcile、代际游标、钉文档的 ref、节点寻址输入、一次
+captureSnapshot），这本身是强信号。另外从 candidate 2 嫁接了五项：`snap -i`、回执写明 settle 结果、OOPIF 每次
+最多抓 20 个、U1 的名字质量对照、`eval` 抛错即 422 `PAGE_ERROR`。
+
+### 13.5 `/run`、daemon 侧 settle、等待、愈合出核心
+
+- **`/run`**：一行一条命令的小脚本，一张语法表 `COMMAND_SPECS` 驱动解析、JSON 步骤校验、回写与帮助（SPEC 的
+  命令表也由它生成）。整段先解析、先静态检查当前 tab，再发任何东西。一个 run 对它动过的 tab 持租约，别的调用方
+  的动作排在后面（最多 10s，然后 `TAB_BUSY`），读照常并发。
+- **settle 在 daemon 里，由事件驱动**：动作后最多等 150ms 看导航是否开始，开始了就等 load，然后等加载和请求都
+  安静 100ms，上限 5s。客户端不再轮询。
+- **等待不轮询**：`--url`、`--response`、`--idle` 看事件；`--text`、`--gone`、`<ref>` 是页面里的一个
+  MutationObserver promise，主 frame 换文档时重新布置（Chrome 不会回答旧文档里的那次调用，实测）。
+- **愈合出核心**：`/act`、`act.ts`、`actions.ts`、`page-model.ts` 删除。daemon 只报指纹（`snap --fp`、动作回执的
+  `target`），从不打分、哈希或缓存。`clients/ts/heal.ts` 的 `replay` 先找唯一的 elementHash，再找唯一清楚的模糊
+  胜者（≥ 0.72 且领先 ≥ 0.12），否则 `needsInference`，交还调用方的 LLM。
+
+### 13.6 bench：v3 对 v4，真 Chromium
+
+`test/bench.mjs --mode real`，同一组场景经版本适配器跑两个 checkout，每个场景 7 次，取中位数（方括号是范围）。
+计数来自代理，不来自被测代码。
+
+| 场景 | 做什么 | v3 | v4 |
+|---|---|---|---|
+| S1 | 打开 URL，读 title | 84ms [68–334] | 93ms [83–106] |
+| S2 | 按 URL 正则找 tab，读 innerText | 527ms，9 个 HTTP 请求 | 20ms，3 个 |
+| S3 | 点一个会发请求的按钮，抓响应和响应体 | 1059ms，19 个 | 122ms，1 个 |
+| S4 | 截图 | 40ms | 45ms |
+| S6 | 快照、点击、等 settle、再快照 | 1034ms，HTTP 响应 4.55MB | 290ms，31KB；agent 文本 153308 → 6058 字符 |
+| S7 | 插入孪生后点原按钮 | 失败（点到了孪生） | 通过，204ms |
+| S8 | 跨站 iframe 里点按钮 | 失败（element not found） | 通过，187ms |
+| S1-cli | S1，走 CLI | 265ms | 252ms |
+| S6-cli | S6，走 CLI | 827ms | 525ms |
+
+S2、S3、S6 的差距来自不再轮询（settle、等待和捕获都在 daemon 里由事件决定）和快照变小。S1、S4 没有变好：
+它们本来就是一两个往返；v4 的 S1 慢 9ms，推测是 `open` 里首用 attach 的那次 setup（未单独量）。
+
+### 13.7 修复：`wait --idle` 的安静窗口
+
+U8 期间 e2e「一直在 fetch 的页面永远不 idle」7 次里有 1 次拿到 200。U9 重现：16 核满载下 60 次，修复前 33 次
+误答 idle，PageWatch 都没看到导航事件（attach 落在导航之后）。两个洞：安静窗口的起点记成 attach 开始的时刻，
+而 attach 往返期间 Network 还没开，看不见请求；加载结束不算活动，attach 时还在加载的页面一 load 就答 idle。
+修复后同条件 5/60，剩下的是满载把页面计时器推迟超过 100ms，页面确实安静了 100ms。不满载时修复前后都是 0/50
+（独立循环 40 次 + 整套 e2e 10 次）。仍有一个结构性限制：attach 打开 Network 时已经在途的请求，结束之前谁也
+看不见（SPEC 的 Settle 写明了）。
+
+### 13.8 还没做的、已知的风险
+
+- **模糊愈合在合成的重复行上召回只有 16%**：只差 `id` 的一排同款元素达不到 0.12 的领先，交给 LLM。方向是安全的
+  （不点错），但阈值可能要重新调。
+- **daemon 重启后 OOPIF session 是否重建，未实测**：adopt 会再发一次 `Target.setAutoAttach`，但 Chrome 是否为
+  已经连着的 frame 再通告一次 `attachedToTarget`，没在真 Chromium 上量过。
+- **CLI 每个进程约 65ms**，没达到 rationale 里 CLI ≤ 200 / ≤ 400ms 场景目标（S1-cli 252ms、S6-cli 525ms）。
+- **每个动作有 150ms 的导航起始等待下限**：没有导航的点击也要等满 150ms 才知道「不会导航」。
+- **Network 和 frame session 总是开着**：WS 消息更多（S6 的 e→d 从 7 条到 20 条），换来 settle、`net` 和 OOPIF
+  不需要先订阅。没有关闭开关，等量到问题再加。
+- **焦点模拟在 Playwright 下无法证明有必要**：Playwright 自己对每个页面模拟焦点，后台 tab 读到的
+  `visibilityState` 本来就是 visible。
+- **嵌套 OOPIF 只到一层**。
+- **`tabs.activate` 的焦点语义**：只选中 tab，`--focus` 才抢 OS 焦点；多窗口时每个窗口各有一个 active。
+- **跨站 iframe 偶发停在初始 about:blank**：U9 的 30 次 e2e 里有 2 次，S8 fixture 的 iframe 连续 10s 的快照都是
+  没有 `f` 前缀的空 `iframe "Feedback"`，`cdp --frame` 随后 404。独立重现是确定的：新启动的浏览器里第一次
+  `open` 这个页面（带等 load），5/5 都这样；页面里 `iframe.contentDocument.URL` 是 `about:blank`，Playwright
+  也看不到子 frame；第二次起都正常。不让 booey attach（`open --no-wait`，或页面载完再 attach）时 iframe 正常
+  载入；失败后 `reload` 能恢复；再发一次 `Target.setAutoAttach` 不能。所以是 attach 落在导航中途时和子 frame 的
+  建立撞上了，但到底是 booey 的 setup、Chrome，还是 Playwright 自己的 auto-attach（它也连着每个页面）卡住了
+  子 frame 的导航，未查明。真实用户浏览器里没有 Playwright，影响未知。
