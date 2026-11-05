@@ -241,6 +241,7 @@ async function setChecked(ctx: Ctx, s: StepOf<"check" | "uncheck">, on: boolean)
       note: `already ${on ? "checked" : "unchecked"}`,
     };
   const done = await act(ctx, s, (cdp) => input.click(cdp, el, { waitMs: ACTIONABLE_MS }));
+  if ((done.result as ActReceipt).settle?.dialog) return done;
   if ((await read()) !== on)
     throw new BooeyError(
       "NOT_INTERACTABLE",
