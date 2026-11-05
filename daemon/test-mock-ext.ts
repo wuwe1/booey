@@ -185,7 +185,7 @@ const PAGES: Record<string, MockEl[]> = {
       rect: [120, 480, 96, 36],
     },
   ],
-  // Nothing tells these apart, so they share an elementHash.
+  // Nothing tells these apart, so their fingerprints are equal.
   twins: [twin(7, 300), twin(8, 340)],
   // Below the fold: acting on it needs a scroll, and a hit test in document coordinates.
   far: [
