@@ -986,6 +986,48 @@ try {
     "504 WAIT_TIMEOUT",
   );
   await wait(150);
+
+  // net: the requests seen since the attach, from the same tracker settle reads.
+  const listed = await run("net --filter /api/mock/ --bodies");
+  const mockLines = listed.body.text.split("\n").filter((l) => l.startsWith("  MOCK-"));
+  chk("net lists the requests a filter matches", listed.status, 200);
+  chk(
+    "...one line each: id, status, method, type, url, time",
+    /^ {2}MOCK-\d+ 200 GET Fetch https:\/\/seller\.shopee\.tw\/api\/mock\/MOCK-\d+ {2}\d+ms$/.test(
+      mockLines[0] ?? "",
+    ),
+    true,
+  );
+  const ids = listed.body.steps?.[0]?.result?.records?.map((r) => r.requestId) ?? [];
+  chk(
+    `...every one the clicks started since the attach, none missing (${ids.length})`,
+    ids.length >= 4 && ids.join() === ids.map((_, i) => `MOCK-${i + 1}`).join(),
+    true,
+  );
+  chk(
+    "...--bodies puts each body under its request",
+    listed.body.text.includes('    {"data":{"products":[]},"code":0}'),
+    true,
+  );
+  chk("...and in the result, parsed", listed.body.steps?.[0]?.result?.records?.[0]?.json?.code, 0);
+  const firstId = listed.body.steps?.[0]?.result?.records?.[0]?.requestId;
+  const one = await run(`net body ${firstId}`);
+  chkc("net body <id> prints that body", one.body.text, '  {"data":{"products":[]},"code":0}');
+  const unknownReq = await run("net body NOPE-1");
+  chk(
+    "net body of a request never seen: 404 NOT_FOUND",
+    `${unknownReq.status} ${unknownReq.body.code}`,
+    "404 NOT_FOUND",
+  );
+  const cutNet = await run("net --filter /api/mock/ --bodies --max 120");
+  chkc("net over its budget says what it cut", cutNet.body.text, "more chars (--max N)");
+  chk("...and flags it", cutNet.body.steps?.[0]?.result?.cut, true);
+  chkc(
+    "net without a filter lists every request since the attach",
+    (await run("net")).body.text,
+    "REQ-001 200 GET XHR https://seller.shopee.tw/api/v3/opt/mpsku/list/v2/get_product_extensive_info",
+  );
+
   await sendA(1001, "Test.page", { name: "base" });
   await run("snap");
   await clicksA();

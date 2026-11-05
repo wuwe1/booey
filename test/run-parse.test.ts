@@ -221,3 +221,21 @@ test("wait takes exactly one condition; regexes are checked; --max goes with --r
     lines: [1],
   });
 });
+
+test("net lists or prints one body; its flags do not mix", () => {
+  assert.deepEqual(steps("net --filter api --bodies\nnet body 12.3 --max 9").steps, [
+    { cmd: "net", filter: "api", bodies: true },
+    { cmd: "net", body: "12.3", max: 9 },
+  ]);
+  const errs = errors(
+    ["net body", "net body 1 --bodies", "net --filter (", "net bodies"].join("\n"),
+  );
+  assert.deepEqual(
+    errs.map((e) => e.line),
+    [1, 2, 3, 4],
+  );
+  assert.match(errs[0]!.message, /net body needs <requestId>/);
+  assert.match(errs[1]!.message, /--filter and --bodies go with net, not net body/);
+  assert.match(errs[2]!.message, /bad regex/);
+  assert.match(errs[3]!.message, /want body, got bodies/);
+});

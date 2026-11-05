@@ -196,7 +196,7 @@ const LONG_LIVED = new Set(["EventSource", "WebSocket"]);
 /**
  * Folds Network.* into request records as events arrive. Network is a base
  * event, so this sees every request from attach on. Settle reads `inflight`,
- * `started` and `lastActivity`; `net` (U6) reads `records`.
+ * `started` and `lastActivity`; `net` and `wait --response` read `records`.
  */
 export class NetTracker {
   readonly records = new Map<string, NetRecord>();
@@ -206,6 +206,8 @@ export class NetTracker {
   started = 0;
   /** When a request last started or ended. */
   lastActivity = 0;
+  /** Records let go to stay within MAX_NET_RECORDS. */
+  dropped = 0;
 
   fold(method: string, p: any, now: number, sessionId?: string): void {
     if (!p?.requestId) return;
@@ -233,6 +235,7 @@ export class NetTracker {
           if (this.records.size <= MAX_NET_RECORDS) break;
           this.records.delete(old);
           this.inflight.delete(old);
+          this.dropped++;
         }
         break;
       }

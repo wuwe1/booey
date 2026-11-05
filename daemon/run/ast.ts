@@ -49,6 +49,8 @@ export type Step =
   | ({ cmd: "scroll"; ref?: Ref; dir?: "up" | "down"; px?: number } & SettleFlags)
   | ({ cmd: "dialog"; accept: boolean; text?: string } & SettleFlags)
   | { cmd: "wait"; cond: WaitCond; timeout?: number; max?: number }
+  | { cmd: "net"; filter?: string; bodies?: boolean; max?: number }
+  | { cmd: "net"; body: string; max?: number }
   | { cmd: "eval"; js: string; max?: number }
   | { cmd: "shot"; ref?: Ref; full?: boolean; out?: string }
   | { cmd: "events"; add?: string[]; remove?: string[] }

@@ -388,6 +388,36 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
       return { ...cond, ...rest };
     },
   },
+  net: {
+    usage: "net [--filter re] [--bodies] [--max N] | net body <requestId> [--max N]",
+    summary:
+      "the requests seen since the attach (the last 500): id, status, method, type, url; --bodies adds each response body; net body prints one",
+    examples: ["net", "net --filter /api/ --bodies", "net body 1234.56 --max 20000"],
+    args: [
+      { name: "sub", kind: ["body"], optional: true },
+      { name: "id", kind: "string", optional: true },
+    ],
+    flags: { filter: "string", bodies: "bool", max: "int" },
+    toStep: ({ sub, id, ...rest }) => {
+      const max = rest.max === undefined ? {} : { max: rest.max as number };
+      if (sub === undefined) {
+        if (rest.filter !== undefined) regexFlag(String(rest.filter), "filter");
+        return {
+          ...(rest.filter === undefined ? {} : { filter: rest.filter as string }),
+          ...(rest.bodies ? { bodies: true } : {}),
+          ...max,
+        };
+      }
+      if (id === undefined) throw new SpecError("net body needs <requestId>", "sub");
+      if (rest.filter !== undefined || rest.bodies)
+        throw new SpecError("--filter and --bodies go with net, not net body", "sub");
+      return { body: id as string, ...max };
+    },
+    toRaw: (s) =>
+      "body" in s
+        ? { sub: "body", id: s.body, max: s.max }
+        : { filter: s.filter, bodies: s.bodies, max: s.max },
+  },
   eval: {
     usage: "eval [--max N] <js>",
     summary: "run JS in the page (the rest of the line); prints the JSON result",

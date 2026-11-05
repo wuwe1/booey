@@ -316,6 +316,17 @@ function bodyText(b: Body, requestId: string): string {
   return b.body;
 }
 
+/** A request on one line: id, status, method, type, url, how long. */
+function requestLine(r: NetRecord): string {
+  const state = r.failed
+    ? `failed ${r.failed}`
+    : r.finishedAt === undefined
+      ? "pending"
+      : String(r.status ?? "-");
+  const took = r.finishedAt === undefined ? "" : `  ${r.finishedAt - r.startedAt}ms`;
+  return `${r.requestId} ${state} ${r.method} ${r.type} ${r.url}${took}`;
+}
+
 /** The tab's page watch, read fresh (a gap replaces it), while this attachment lasts. */
 function watchOf(tab: Tab, att: Attachment): () => PageWatch {
   return () => {
@@ -711,6 +722,55 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
       timeout,
       max: s.max ?? READ_MAX,
     });
+  },
+  async net(ctx, s) {
+    const tab = use(ctx);
+    const att = await tab.ensureAttached();
+    const net = att.watch.net;
+    const max = s.max ?? READ_MAX;
+    if ("body" in s) {
+      const rec = net.records.get(s.body);
+      if (!rec)
+        throw new BooeyError(
+          "NOT_FOUND",
+          `no request ${s.body} among the ${net.records.size} seen since the attach; list them with net`,
+        );
+      const b = await bodyOf(tab, ctx.lease, rec, max);
+      return {
+        result: { requestId: rec.requestId, ...b },
+        note: requestLine(rec),
+        body: bodyText(b, rec.requestId),
+      };
+    }
+    const re = s.filter === undefined ? null : new RegExp(s.filter);
+    const recs = [...net.records.values()].filter((r) => !re || re.test(r.url));
+    const bodies = await Promise.all(
+      recs.map((r) =>
+        s.bodies && r.finishedAt !== undefined && !r.failed ? bodyOf(tab, ctx.lease, r, max) : null,
+      ),
+    );
+    const lines: string[] = [];
+    if (net.dropped) lines.push(`… ${net.dropped} older requests not kept (only the last 500 are)`);
+    recs.forEach((r, i) => {
+      lines.push(requestLine(r));
+      const b = bodies[i];
+      if (b)
+        lines.push(
+          ...bodyText(b, r.requestId)
+            .split("\n")
+            .map((l) => `  ${l}`),
+        );
+    });
+    const { text, cut } = capped(lines.join("\n"), max);
+    return {
+      result: {
+        records: recs.map((r, i) => ({ ...r, ...(bodies[i] ?? {}) })),
+        cut,
+        dropped: net.dropped,
+      },
+      note: `${recs.length} request${recs.length === 1 ? "" : "s"}`,
+      ...(text ? { body: text } : {}),
+    };
   },
   async eval(ctx, s) {
     const tab = use(ctx);

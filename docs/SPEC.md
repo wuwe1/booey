@@ -460,8 +460,8 @@ scripts.
 **Commands** (this daemon): `browsers`, `tabs`, `tab`, `open`, `close`, `goto`,
 `back`, `forward`, `reload`, `snap`, `find`, `get text|value|html|attr|url|title`,
 `click`, `hover`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `scroll`,
-`dialog accept|dismiss`, `wait`, `eval`, `shot`, `events +sel -sel`, `cdp`,
-`detach`. Every input and navigation step settles (see Settle) unless
+`dialog accept|dismiss`, `wait`, `net`, `eval`, `shot`, `events +sel -sel`,
+`cdp`, `detach`. Every input and navigation step settles (see Settle) unless
 `--no-settle`.
 
 **Waits.** `wait` takes exactly one condition and a budget (`--timeout ms`,
@@ -494,13 +494,26 @@ dialog that opens during a page wait ends it with `DIALOG_OPEN`. Since the page
 wait's call is in flight for the whole wait, another caller's exclusive command
 on that tab waits behind it, as it would behind the run's lease.
 
+**Requests.** `net [--filter re] [--bodies] [--max N]` lists the requests the
+attachment saw since it attached (Network is a base event, so nothing to
+subscribe first), the last 500, one line each: `<requestId> <status|pending|failed
+reason> <method> <type> <url>  <ms>`. A line above them says how many older ones
+were let go. `--filter` is a regex on the URL. `--bodies` puts each finished
+response's body under it (`Network.getResponseBody`); `net body <requestId>`
+prints one. A body Chrome no longer holds (an earlier document's, or after a
+detach) reads `(no body: <Chrome's reason>)`; a binary body is named, not
+printed. `--max` (default 4000) caps each body and the step's whole text, with
+the cut printed; the result carries the records with `body`, `base64`, `cut`,
+and `json` when the body parses. `net body` of a request never seen is 404
+`NOT_FOUND`.
+
 **Failure.** The run stops at the first failed step; later steps are `skipped`.
 The response then has the failed step's status, and the body is the error
 fields (`error`, `code`, `retriable`) and the whole RunResult. Nothing is retried
 after it reached the page.
 
 **Budgets.** One `snap` / `find` 6000 characters (`--max N`, `--all`); one `get`
-/ `eval` / `cdp` value 4000; the whole transcript `maxOut` (30000); the run
+/ `eval` / `cdp` value, one `net` step or response body 4000; the whole transcript `maxOut` (30000); the run
 `timeoutMs` (60000); one `wait` 10000 (`--timeout`). A cut is always printed.
 
 **Transcript** (`text`): one line per step, `✓` done (with its receipt), `✗`

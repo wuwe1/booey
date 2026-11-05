@@ -412,7 +412,8 @@ lines and trailer; settle receipts `quiet`, `+2 req`, `dom changed`,
 for get, eval, cdp and click while a dialog is open, then `dialog dismiss`;
 `wait --text` / `--gone` / `<ref>` resolving when the mock's page changes,
 `--text` re-arming across a navigation, `WAIT_TIMEOUT` with its message,
-`--url`, a stale `<ref>`, `--response` after a click and as a first step; `tab /re/` and
+`--url`, a stale `<ref>`, `--response` after a click and as a first step;
+`net` lines, bodies, `net body`, 404 for an unknown id, and its visible cut; `tab /re/` and
 `AMBIGUOUS_TAB`; open and close; `events +x -x`), the CLI round-trip (`booey run`
 exits 1 on a failed step, 2 on `BAD_SCRIPT`), and same-id reconnect.
 
@@ -567,6 +568,10 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   `PageWatch.dialog` is set, the daemon skips its own probes, and a run answers
   it with `dialog accept|dismiss` (browser lane). A second CDP client (DevTools,
   Playwright) may answer it first; then Chrome says "No dialog is showing".
+- **A navigation drops the old document's response bodies.** `net` lists every
+  request since the attach, but `Network.getResponseBody` for one from an
+  earlier document answers "No resource with given identifier found"; the step
+  prints `(no body: ...)` for it instead of going silent.
 - **A detach drops the response-body buffer.** Network is a base event, so a
   subscription change never disables it, but `detach` does. Fetch the bodies
   first.

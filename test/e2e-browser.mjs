@@ -596,6 +596,32 @@ try {
       resp.body.text,
     );
 
+    const listed = await runReq({
+      tab: shopTab,
+      script: "net --filter /api/reviews --bodies --max 20000",
+    });
+    const allReviews = listed.body.steps?.[0]?.result?.records ?? [];
+    const reviews = allReviews.slice(-5);
+    ok(
+      "run: net --bodies lists this document's five review requests with their JSON bodies",
+      listed.status === 200 &&
+        reviews.every((x) => x.status === 200 && Array.isArray(x.json?.reviews)) &&
+        new Set(reviews.map((x) => x.json?.page)).size === 5,
+      listed.body.text,
+    );
+    ok(
+      "run: ...and says so for requests of an earlier document, whose bodies Chrome dropped",
+      allReviews.length === 10 &&
+        allReviews.slice(0, 5).every((x) => x.body === null && /No resource/.test(x.error)),
+      listed.body.text,
+    );
+    const oneBody = await runReq({ tab: shopTab, script: `net body ${reviews[0]?.requestId}` });
+    ok(
+      "run: net body <id> prints that response's body",
+      oneBody.status === 200 && oneBody.body.text?.includes('"reviews":['),
+      oneBody.body.text,
+    );
+
     const t1 = Date.now();
     const idle = await runReq({ tab: shopTab, script: "wait --idle" });
     ok(
