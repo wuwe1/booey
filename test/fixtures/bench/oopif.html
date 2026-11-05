@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Booey Bench OOPIF</title></head>
+<body>
+<h1>Checkout</h1>
+<button type="button">Place order</button>
+<script>
+  // Served from 127.0.0.1; the frame comes from localhost, a different site, so
+  // Chrome puts it in its own renderer process.
+  const f = document.createElement("iframe");
+  f.src = `http://localhost:${location.port}/oopif-frame.html`;
+  f.title = "Feedback";
+  f.width = 400;
+  f.height = 160;
+  document.body.append(f);
+</script>
+</body>
+</html>

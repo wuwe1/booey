@@ -33,6 +33,7 @@ npm run typecheck                                 # tsc --noEmit — strict
 npm run lint / npm run format                     # biome (lint / format)
 npm run build                                     # dist/ — publish-time only, never needed to develop
 npm run calibrate                                 # measure the 2.5-level fuzzy relocate (thresholds/weights)
+npm run bench -- --mode mock|real [--root dir]...  # cost per scenario (HTTP/WS counts, wall ms); see test/bench.mjs
 
 node daemon/server.ts [port]                     # run the daemon (default 9224)
 node daemon/test-mock-ext.ts <port> <id> <label> # a fake browser (protocol test double)
@@ -76,6 +77,8 @@ test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
 test/*.test.ts        unit tests (page-model, actions, fuzzy, agent, create-daemon)
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
+test/bench.mjs        cost benchmark; scenarios S1–S8, counted by a proxy, never by the code under test
+test/bench-adapters.mjs  the client API per package major; scenarios call only these ops
 test/bench.mjs        old-vs-new benchmark: any checkout via counting HTTP/WS proxies
                       (fixture page in test/fixtures/bench/)
 docs/SPEC.md        protocol contract (authoritative)
@@ -197,6 +200,17 @@ is optional.
 Distribution. `npm run test:unit` runs the pure-function unit tests (47).
 `npm run test:e2e` drives real headless Chromium (`PASS=14`), including the L3
 heal against a shifted XPath, twins, and live-region text.
+
+`npm run bench` is not part of `check`. Its scenarios call the client only through
+`test/bench-adapters.mjs`. The adapter is picked by the checkout's package major,
+so one scenario measures old and new side by side (`--root a --root b`). A
+checkout with no adapter fails; it is never skipped. A new client API needs a new
+adapter, not new scenarios. A scenario can name a `knownFail` per major: a run
+that fails that way is reported as `known-fail` with its evidence and does not
+fail the process. Any other failure exits 1, and so does a pass where a known
+failure was expected. Then drop that entry. On v3, S7 (click the original after
+an identical twin is inserted) and S8 (click inside a cross-site iframe) are
+known failures.
 
 `test/integration.mjs` spawns the real daemon and two mock-ext processes. It
 asserts multi-browser addressing (by id and by label), the error codes (400

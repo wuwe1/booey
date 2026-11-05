@@ -1,0 +1,162 @@
+// Bench adapters: the one place that knows a checkout's client API. Scenarios in
+// test/bench.mjs speak only the ops below, so the same scenario measures any
+// version. The adapter is picked by the checkout's package major; a checkout with
+// no adapter is an error, never a skip.
+//
+// make({ lib, base, browser, rec, cli }) returns:
+//   browsers()                  -> connected browsers        uncounted setup only
+//   tabs()                      -> [{ tab, url }]            uncounted setup only
+//   open(url)                   -> tab                       new tab, ready to read
+//   findTab(re)                 -> tab                       first tab whose URL matches
+//   eval(tab, fn)               -> value of fn() in the page
+//   settle(tab)                 -> after an action, the page stopped changing
+//   capture(tab, re, trigger)   -> [{ url, status, body, json }] for responses that
+//                                  match `re` after running `trigger` in the page
+//   screenshot(tab)             -> PNG bytes
+//   reachFrames(tab)            -> later snapshots and clicks cover cross-site iframes
+//   snapshot(tab, phase?)       -> Snap
+//   click(tab, ref)             -> clicks the element a snapshot named; throws if not done
+//   detach(tab) / close(tab)
+//   cli.open(url) -> tab, cli.eval(tab, expr) -> value, cli.snapshot(tab) -> Snap,
+//   cli.click(tab, ref)
+//
+// Snap = { text, nodes, refs(role, name) -> ref[] }. A ref is whatever this
+// version's snapshot hands a caller to act on; scenarios only pass it back.
+// `rec.time(phase, fn)` records a phase; each op names its own phases.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function v3({ lib, base, browser, rec, cli }) {
+  const relay = new lib.RelayClient({ base, browser });
+  const tabOf = (info) => ({ tabId: info.tabId, attached: false });
+  // v3 has attach-before-send: the first op on a tab pays for it, as a caller would.
+  const ready = async (tab, opts) => {
+    if (tab.attached) return;
+    await rec.time("attach", () => relay.attach(tab.tabId, opts));
+    tab.attached = true;
+  };
+  const snapOf = (raw) => ({
+    text: raw.indexedText,
+    nodes: raw.nodes.length,
+    refs(role, name) {
+      const indexOf = new Map(Object.entries(raw.selectorMap).map(([i, m]) => [m.id, Number(i)]));
+      return lib
+        .nodesByRole(raw, role, name)
+        .map((n) => indexOf.get(n.id))
+        .filter((i) => i !== undefined);
+    },
+  });
+  const textSnapOf = (text) => ({
+    text,
+    nodes: undefined,
+    refs: (role, name) =>
+      [...text.matchAll(new RegExp(`\\[(\\d+)\\]<${role}[^>\\n]*>\\s*${escapeRe(name)}`, "g"))].map(
+        (m) => Number(m[1]),
+      ),
+  });
+  const cliTab = async (tab) => {
+    if (tab.attached) return;
+    await cli(["attach", String(tab.tabId)]);
+    tab.attached = true;
+  };
+  return {
+    browsers: () => relay.browsers(),
+    tabs: async () => (await relay.tabs()).map((t) => ({ tab: tabOf(t), url: t.url })),
+    open: async (url) => tabOf(await rec.time("openTab", () => relay.openTab(url))),
+    findTab: async (re) => tabOf(await rec.time("findTab", () => relay.findTab(re))),
+    async eval(tab, fn) {
+      await ready(tab);
+      return await rec.time("eval", () => relay.evalFn(tab.tabId, fn));
+    },
+    async settle(tab) {
+      await ready(tab);
+      await rec.time("settled", () => relay.settled(tab.tabId));
+    },
+    async capture(tab, re, trigger) {
+      await ready(tab, { events: ["net"] });
+      await rec.time("click", () => relay.evalFn(tab.tabId, trigger));
+      return await rec.time("capture", () => relay.captureResponses(tab.tabId, re));
+    },
+    async screenshot(tab) {
+      await ready(tab);
+      return await rec.time("screenshot", () => relay.screenshot(tab.tabId));
+    },
+    // v3 reaches out-of-process iframes only through flat sessions, opted into at attach.
+    async reachFrames(tab) {
+      await rec.time("attach", () => relay.attach(tab.tabId, { sessions: true }));
+      tab.attached = true;
+    },
+    async snapshot(tab, phase = "snapshot") {
+      await ready(tab);
+      return snapOf(await rec.time(phase, () => relay.snapshot(tab.tabId)));
+    },
+    async click(tab, ref) {
+      await ready(tab);
+      const acted = await rec.time("act", () =>
+        relay.act(tab.tabId, [{ index: ref, method: "click" }]),
+      );
+      if (!acted[0]?.ok) throw new Error(`act failed: ${JSON.stringify(acted)}`);
+      return acted[0];
+    },
+    detach: (tab) => relay.detach(tab.tabId),
+    close: (tab) => relay.closeTab(tab.tabId),
+    cli: {
+      open: async (url) => tabOf(JSON.parse(await cli(["open", url]))),
+      async eval(tab, expr) {
+        await cliTab(tab);
+        return JSON.parse(await cli(["eval", String(tab.tabId), expr])).value;
+      },
+      async snapshot(tab) {
+        await cliTab(tab);
+        return textSnapOf(await cli(["snapshot", String(tab.tabId)]));
+      },
+      async click(tab, ref) {
+        await cliTab(tab);
+        const acted = JSON.parse(await cli(["act", String(tab.tabId), `${ref} click`]));
+        if (!acted[0]?.ok) throw new Error(`act failed: ${JSON.stringify(acted)}`);
+        return acted[0];
+      },
+    },
+  };
+}
+
+/** Filled in when the v4 client lands (U7). Until then every op fails loudly. */
+function v4() {
+  const missing = (op) => () => {
+    throw new Error(`bench adapter v4: ${op} is not written yet`);
+  };
+  const ops = [
+    "browsers",
+    "tabs",
+    "open",
+    "findTab",
+    "eval",
+    "settle",
+    "capture",
+    "screenshot",
+    "reachFrames",
+    "snapshot",
+    "click",
+    "detach",
+    "close",
+  ];
+  return {
+    ...Object.fromEntries(ops.map((op) => [op, missing(op)])),
+    cli: Object.fromEntries(
+      ["open", "eval", "snapshot", "click"].map((op) => [op, missing(`cli.${op}`)]),
+    ),
+  };
+}
+
+const ADAPTERS = { 3: v3, 4: v4 };
+
+/** The adapter for the checkout at `root`, by its package major. */
+export function adapterFor(root) {
+  const { name, version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  const major = Number.parseInt(version, 10);
+  const make = ADAPTERS[major];
+  if (!make) throw new Error(`no bench adapter for ${name}@${version} (${root})`);
+  return { major, make };
+}

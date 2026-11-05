@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Booey Bench Twins</title></head>
+<body>
+<ul id="list">
+  <li><button type="button">Add</button></li>
+  <li><button type="button">Add</button></li>
+  <li><button type="button">Add</button></li>
+  <li><button type="button">Add</button></li>
+  <li><button type="button">Add</button></li>
+</ul>
+<script>
+  // Which button was hit is kept in JS memory, never in the DOM: the buttons stay
+  // byte-identical, so no attribute can tell a twin from the original.
+  const originals = [...document.querySelectorAll("#list button")];
+  window.clicks = [];
+  document.getElementById("list").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (b) window.clicks.push(originals.indexOf(b));
+  });
+  window.insertTwinBefore = (i) =>
+    originals[i].closest("li").insertAdjacentHTML("beforebegin", '<li><button type="button">Add</button></li>');
+</script>
+</body>
+</html>

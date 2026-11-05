@@ -12,6 +12,13 @@
 // playwright-core (BOOEY_CHROME / BOOEY_PLAYWRIGHT, as in test/e2e-browser.mjs).
 // A scenario that throws, sees a non-2xx or ok:false response, or fails its
 // correctness check is reported as failed, never as a number. Exit 1 if any did.
+// The exception is a known failure: a scenario may name, per client version, the
+// failure it is expected to show (`knownFail`). A run that fails that way is
+// reported as known-fail with its evidence and does not fail the process; a run
+// that fails any other way, or passes where a known failure was expected, does.
+//
+// Scenarios drive the client only through test/bench-adapters.mjs, picked by the
+// checkout's package version, so one scenario measures every version.
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -20,6 +27,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import WebSocket, { WebSocketServer } from "ws";
+import { adapterFor } from "./bench-adapters.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FIXTURES = join(HERE, "fixtures/bench");
@@ -198,7 +206,13 @@ async function startProxy(daemonPort) {
 // ---- fixture server ----
 
 async function startFixtures() {
-  const files = { "/shop.html": "shop.html", "/frame.html": "frame.html" };
+  const files = {
+    "/shop.html": "shop.html",
+    "/frame.html": "frame.html",
+    "/twins.html": "twins.html",
+    "/oopif.html": "oopif.html",
+    "/oopif-frame.html": "oopif-frame.html",
+  };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
     if (files[url.pathname]) {
@@ -254,6 +268,8 @@ function findChrome() {
 
 // ---- sides: one checkout, its own daemon + proxy + browsers ----
 
+const UNTIMED = { time: (_phase, fn) => fn(), procs: 0 };
+
 const CLI_ENV = Object.fromEntries(
   Object.entries(process.env).filter(
     ([k]) => !["BOOEY_BROWSER", "BOOEY_URL", "BOOEY_PORT"].includes(k),
@@ -262,12 +278,16 @@ const CLI_ENV = Object.fromEntries(
 
 async function until(what, fn, ms = 15_000) {
   const deadline = Date.now() + ms;
+  let last = null;
   while (Date.now() < deadline) {
-    const v = await fn().catch(() => null);
+    const v = await fn().catch((e) => {
+      last = e;
+      return null;
+    });
     if (v) return v;
     await sleep(100);
   }
-  throw new Error(`timed out waiting for ${what}`);
+  throw new Error(`timed out waiting for ${what}${last ? ` (last error: ${last.message})` : ""}`);
 }
 
 async function gitDescribe(root) {
@@ -286,6 +306,7 @@ async function startSide(root, name, mode, ctx) {
   for (const f of ["daemon/create.ts", "clients/ts/index.ts", "cli/booey.ts", "node_modules/ws"])
     if (!existsSync(join(root, f)))
       throw new Error(`${root} has no ${f} (a worktree needs \`npm ci\` or a node_modules link)`);
+  const { major, make } = adapterFor(root);
   const imp = (f) => import(pathToFileURL(join(root, f)).href);
   const { createDaemon } = await imp("daemon/create.ts");
   const lib = await imp("clients/ts/index.ts");
@@ -301,12 +322,21 @@ async function startSide(root, name, mode, ctx) {
     daemon,
     labels: [],
     stops: [],
-    /** A client whose traffic is counted: it dials the proxy. */
-    client: (browser) => new lib.RelayClient({ base: `http://127.0.0.1:${proxy.port}`, browser }),
-    /** Setup/cleanup traffic: it dials the daemon directly and is never counted. */
-    direct: (browser) => new lib.RelayClient({ base: `http://127.0.0.1:${daemonPort}`, browser }),
+    adapter: major,
+    /** Ops whose traffic is counted: they dial the proxy. */
+    api: (rec, browser) =>
+      make({
+        lib,
+        base: `http://127.0.0.1:${proxy.port}`,
+        browser,
+        rec,
+        cli: (args) => cli(rec, args, browser),
+      }),
+    /** Setup/cleanup ops: they dial the daemon directly and are never counted. */
+    direct: (browser) =>
+      make({ lib, base: `http://127.0.0.1:${daemonPort}`, browser, rec: UNTIMED }),
   };
-  side.cli = async (rec, args, browser) => {
+  const cli = async (rec, args, browser) => {
     rec.procs++;
     const argv = [join(root, "cli/booey.ts"), "--port", String(proxy.port), ...args];
     if (browser) argv.push("--browser", browser);
@@ -385,28 +415,28 @@ function expectations(mode, label) {
 
 let tabSeq = 0;
 /** A tab that exists before the scenario starts, as if the user had it open. */
-async function prepareTab(side, env, browser) {
-  if (env.mode === "mock") return { tabId: 1001, re: /seller\.shopee\.tw/, close: async () => {} };
-  const url = `${env.fixtures.base}/shop.html?tab=${++tabSeq}`;
+async function prepareTab(side, env, browser, file = "shop.html") {
+  const direct = side.direct(browser);
+  if (env.mode === "mock") {
+    const re = /seller\.shopee\.tw/;
+    return { handle: await direct.findTab(re), re, close: async () => {} };
+  }
+  const url = `${env.fixtures.base}/${file}?tab=${++tabSeq}`;
   const page = await side.browser.newPage();
   await page.goto(url, { waitUntil: "load" });
-  const tab = await until("the fixture tab in /tabs", async () =>
-    (await side.direct(browser).tabs()).find((t) => t.url === url),
+  const { tab } = await until("the fixture tab in the tab list", async () =>
+    (await direct.tabs()).find((t) => t.url === url),
   );
   return {
-    tabId: tab.tabId,
+    handle: tab,
     re: new RegExp(url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    page,
     close: () => page.close(),
   };
 }
 
 function fixtureUrl(env) {
   return env.mode === "mock" ? "https://bench.invalid/shop.html" : `${env.fixtures.base}/shop.html`;
-}
-
-function indexOf(snap, node) {
-  const hit = Object.entries(snap.selectorMap).find(([, n]) => n.id === node.id);
-  return hit ? Number(hit[0]) : undefined;
 }
 
 function pngSize(bytes) {
@@ -419,9 +449,10 @@ function pngSize(bytes) {
 // ---- scenarios ----
 //
 // Each `run` is written the way a caller following README/SPEC would write it
-// today: that is the cost an agent pays. `setup` and `cleanup` run outside the
-// counted window and go straight to the daemon. `check` returns a failure reason
-// or null.
+// against the version under test: that is the cost an agent pays. `setup` and
+// `cleanup` run outside the counted window and go straight to the daemon.
+// `check` runs after the counted window and returns a failure reason or null.
+// `knownFail` maps an adapter major to the failure that version is known to show.
 
 const SCENARIOS = [
   {
@@ -431,16 +462,14 @@ const SCENARIOS = [
       return { browser: side.labels[0], url: fixtureUrl(env) };
     },
     async run(side, _env, s, rec) {
-      const relay = side.client(s.browser);
-      const tab = await rec.time("openTab", () => relay.openTab(s.url));
-      s.tabId = tab.tabId;
-      await rec.time("attach", () => relay.attach(tab.tabId));
-      return await rec.time("eval", () => relay.evalFn(tab.tabId, () => document.title));
+      const api = side.api(rec, s.browser);
+      s.handle = await api.open(s.url);
+      return await api.eval(s.handle, () => document.title);
     },
     check: (title, env) =>
       title === env.expect.title ? null : `title ${JSON.stringify(title)} != expected`,
     async cleanup(side, _env, s) {
-      if (s.tabId != null) await side.direct(s.browser).closeTab(s.tabId);
+      if (s.handle) await side.direct(s.browser).close(s.handle);
     },
   },
   {
@@ -451,11 +480,10 @@ const SCENARIOS = [
       return { browser, tab: await prepareTab(side, env, browser) };
     },
     async run(side, _env, s, rec) {
-      const relay = side.client(s.browser);
-      const tab = await rec.time("findTab", () => relay.findTab(s.tab.re));
-      await rec.time("attach", () => relay.attach(tab.tabId));
-      await rec.time("settled", () => relay.settled(tab.tabId));
-      return await rec.time("eval", () => relay.evalFn(tab.tabId, () => document.body.innerText));
+      const api = side.api(rec, s.browser);
+      const tab = await api.findTab(s.tab.re);
+      await api.settle(tab);
+      return await api.eval(tab, () => document.body.innerText);
     },
     check: (text, env) =>
       typeof text === "string" && text.includes(env.expect.needle)
@@ -471,13 +499,8 @@ const SCENARIOS = [
       return { browser, tab: await prepareTab(side, env, browser) };
     },
     async run(side, env, s, rec) {
-      const relay = side.client(s.browser);
-      const tabId = s.tab.tabId;
-      await rec.time("attach", () => relay.attach(tabId, { events: ["net"] }));
-      await rec.time("click", () =>
-        relay.evalFn(tabId, () => document.getElementById("load-reviews")?.click()),
-      );
-      return await rec.time("capture", () => relay.captureResponses(tabId, env.expect.netRe));
+      const loadReviews = () => document.getElementById("load-reviews")?.click();
+      return await side.api(rec, s.browser).capture(s.tab.handle, env.expect.netRe, loadReviews);
     },
     check(rs, env) {
       if (rs.length !== env.expect.netCount)
@@ -501,9 +524,7 @@ const SCENARIOS = [
       return { browser, tab: await prepareTab(side, env, browser) };
     },
     async run(side, _env, s, rec) {
-      const relay = side.client(s.browser);
-      await rec.time("attach", () => relay.attach(s.tab.tabId));
-      const png = await rec.time("screenshot", () => relay.screenshot(s.tab.tabId));
+      const png = await side.api(rec, s.browser).screenshot(s.tab.handle);
       rec.extra.pngBytes = png.length;
       return png;
     },
@@ -518,16 +539,16 @@ const SCENARIOS = [
     what: "two browsers at once: find tab, attach, read title",
     modes: ["mock"],
     async setup(side) {
-      return { browsers: side.labels };
+      return { browsers: side.labels, handles: [] };
     },
     async run(side, _env, s, rec) {
       return await rec.time("both", () =>
         Promise.all(
           s.browsers.map(async (b) => {
-            const relay = side.client(b);
-            const tab = await relay.findTab(/seller\.shopee\.tw/);
-            await relay.attach(tab.tabId);
-            return { b, title: await relay.evalFn(tab.tabId, () => document.title) };
+            const api = side.api(UNTIMED, b);
+            const tab = await api.findTab(/seller\.shopee\.tw/);
+            s.handles.push([b, tab]);
+            return { b, title: await api.eval(tab, () => document.title) };
           }),
         ),
       );
@@ -535,7 +556,7 @@ const SCENARIOS = [
     check: (rs) =>
       rs.every((r) => r.title === `${r.b} (mock)`) ? null : `titles ${JSON.stringify(rs)}`,
     async cleanup(side, _env, s) {
-      for (const b of s.browsers) await side.direct(b).detach(1001);
+      for (const [b, tab] of s.handles) await side.direct(b).detach(tab);
     },
   },
   {
@@ -546,21 +567,75 @@ const SCENARIOS = [
       return { browser, tab: await prepareTab(side, env, browser) };
     },
     async run(side, env, s, rec) {
-      const relay = side.client(s.browser);
-      const tabId = s.tab.tabId;
-      await rec.time("attach", () => relay.attach(tabId));
-      const snap = await rec.time("snapshot", () => relay.snapshot(tabId));
-      const node = side.lib.nodesByRole(snap, "button", env.expect.button)[0];
-      const index = node && indexOf(snap, node);
-      if (index === undefined) throw new Error(`no indexed "${env.expect.button}" button`);
-      const acted = await rec.time("act", () => relay.act(tabId, [{ index, method: "click" }]));
-      await rec.time("settled", () => relay.settled(tabId));
-      const after = await rec.time("snapshot2", () => relay.snapshot(tabId));
-      rec.extra.indexedTextChars = snap.indexedText.length;
-      rec.extra.nodes = snap.nodes.length;
-      return { acted, after: after.indexedText, index };
+      const api = side.api(rec, s.browser);
+      const tab = s.tab.handle;
+      const snap = await api.snapshot(tab);
+      const [ref] = snap.refs("button", env.expect.button);
+      if (ref === undefined) throw new Error(`no "${env.expect.button}" button to act on`);
+      await api.click(tab, ref);
+      await api.settle(tab);
+      const after = await api.snapshot(tab, "snapshot2");
+      rec.extra.indexedTextChars = snap.text.length;
+      rec.extra.nodes = snap.nodes;
+      return { after, ref };
     },
     check: checkClick,
+    cleanup: (side, _env, s) => detachAndClose(side, s),
+  },
+  {
+    name: "S7",
+    what: "identical buttons, snapshot, a twin inserted before the target, click the target",
+    modes: ["real"],
+    knownFail: { 3: /clicked the inserted twin/ },
+    async setup(side, env) {
+      const browser = side.labels[0];
+      return { browser, tab: await prepareTab(side, env, browser, "twins.html") };
+    },
+    async run(side, _env, s, rec) {
+      const api = side.api(rec, s.browser);
+      const snap = await api.snapshot(s.tab.handle);
+      const refs = snap.refs("button", "Add");
+      if (refs.length !== TWINS) throw new Error(`saw ${refs.length} "Add" buttons, not ${TWINS}`);
+      // The page changes under the agent, outside booey, between its look and its act.
+      await s.tab.page.evaluate((i) => window.insertTwinBefore(i), TWIN_TARGET);
+      await api.click(s.tab.handle, refs[TWIN_TARGET]);
+    },
+    async check(_r, _env, s) {
+      const clicks = await s.tab.page.evaluate(() => window.clicks);
+      if (clicks.length === 1 && clicks[0] === TWIN_TARGET) return null;
+      if (clicks.includes(-1))
+        return `clicked the inserted twin, not original button #${TWIN_TARGET} (page saw clicks ${JSON.stringify(clicks)})`;
+      return `expected one click on original button #${TWIN_TARGET}, page saw ${JSON.stringify(clicks)}`;
+    },
+    cleanup: (side, _env, s) => detachAndClose(side, s),
+  },
+  {
+    name: "S8",
+    what: "snapshot, click a button inside a cross-site (out-of-process) iframe",
+    modes: ["real"],
+    knownFail: { 3: /act failed: .*"element not found"/ },
+    async setup(side, env) {
+      const browser = side.labels[0];
+      const tab = await prepareTab(side, env, browser, "oopif.html");
+      await assertOopif(tab.page, "/oopif-frame.html");
+      return { browser, tab };
+    },
+    async run(side, _env, s, rec) {
+      const api = side.api(rec, s.browser);
+      await api.reachFrames(s.tab.handle);
+      const snap = await api.snapshot(s.tab.handle);
+      const [ref] = snap.refs("button", "Send feedback");
+      if (ref === undefined)
+        throw new Error(
+          `no "Send feedback" button in the snapshot; buttons seen: ${JSON.stringify(snap.refs("button", ""))}`,
+        );
+      await api.click(s.tab.handle, ref);
+    },
+    async check(_r, _env, s) {
+      const frame = s.tab.page.frames().find((f) => f.url().includes("/oopif-frame.html"));
+      const clicks = await frame.evaluate(() => window.clicks);
+      return clicks === 1 ? null : `the frame's button saw ${clicks} clicks, expected 1`;
+    },
     cleanup: (side, _env, s) => detachAndClose(side, s),
   },
   {
@@ -570,23 +645,20 @@ const SCENARIOS = [
       return { browser: side.labels[0], url: fixtureUrl(env) };
     },
     async run(side, env, s, rec) {
-      const tab = JSON.parse(await side.cli(rec, ["open", s.url], s.browser));
-      s.tabId = tab.tabId;
-      await side.cli(rec, ["attach", String(tab.tabId)], s.browser);
+      const { cli } = side.api(rec, s.browser);
+      s.handle = await cli.open(s.url);
       // `open` returns before the page loads and the CLI has no wait, so a shell
       // caller re-evals until the title shows up.
       for (let i = 0; i < 50; i++) {
-        const r = JSON.parse(
-          await side.cli(rec, ["eval", String(tab.tabId), "document.title"], s.browser),
-        );
-        if (r.value === env.expect.title) return r.value;
+        const title = await cli.eval(s.handle, "document.title");
+        if (title === env.expect.title) return title;
         await sleep(100);
       }
       return null;
     },
     check: (title, env) => (title === env.expect.title ? null : `title never matched`),
     async cleanup(side, _env, s) {
-      if (s.tabId != null) await side.direct(s.browser).closeTab(s.tabId);
+      if (s.handle) await side.direct(s.browser).close(s.handle);
     },
   },
   {
@@ -597,35 +669,50 @@ const SCENARIOS = [
       return { browser, tab: await prepareTab(side, env, browser) };
     },
     async run(side, env, s, rec) {
-      const id = String(s.tab.tabId);
-      await side.cli(rec, ["attach", id], s.browser);
-      const text = await side.cli(rec, ["snapshot", id], s.browser);
-      rec.extra.indexedTextChars = text.length;
-      const m = new RegExp(`\\[(\\d+)\\]<button[^>\\n]*>\\s*${env.expect.button}`).exec(text);
-      if (!m) throw new Error(`no indexed "${env.expect.button}" button in the snapshot text`);
-      const acted = JSON.parse(await side.cli(rec, ["act", id, `${m[1]} click`], s.browser));
-      const after = await side.cli(rec, ["snapshot", id], s.browser);
-      return { acted, after, index: m[1] };
+      const { cli } = side.api(rec, s.browser);
+      const snap = await cli.snapshot(s.tab.handle);
+      rec.extra.indexedTextChars = snap.text.length;
+      const [ref] = snap.refs("button", env.expect.button);
+      if (ref === undefined)
+        throw new Error(`no "${env.expect.button}" button in the snapshot text`);
+      await cli.click(s.tab.handle, ref);
+      return { after: await cli.snapshot(s.tab.handle), ref };
     },
     check: checkClick,
     cleanup: (side, _env, s) => detachAndClose(side, s),
   },
 ];
 
+/** twins.html has five identical "Add" buttons; S7 inserts a sixth before #2. */
+const TWINS = 5;
+const TWIN_TARGET = 2;
+
 /** The fixture relabels a clicked button "Added". (The cart counter would be the
- * natural witness, but a role=status span's text never reaches indexedText.) */
-function checkClick({ acted, after, index }, env) {
-  if (!acted[0]?.ok) return `act failed: ${JSON.stringify(acted)}`;
-  if (!after) return "re-snapshot has no indexedText";
-  if (env.expect.clickVisible && !new RegExp(`\\[${index}\\]<button[^>\\n]*>Added<`).test(after))
-    return `click did not change the page (button [${index}] not "Added")`;
+ * natural witness, but a role=status span's text never reaches the snapshot.) */
+function checkClick({ after, ref }, env) {
+  if (!after.text) return "re-snapshot has no text";
+  if (env.expect.clickVisible && !after.refs("button", "Added").includes(ref))
+    return `click did not change the page (button ${ref} not "Added")`;
   return null;
+}
+
+/** CLAUDE.md: cross-origin is not cross-site. A frame that stayed in-process
+ * would make S8 test nothing, so setup proves Chrome split it out. */
+async function assertOopif(page, path) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { targetInfos } = await cdp.send("Target.getTargets");
+    if (!targetInfos.some((t) => t.type === "iframe" && t.url.includes(path)))
+      throw new Error(`fixture frame ${path} is not an out-of-process iframe`);
+  } finally {
+    await cdp.detach();
+  }
 }
 
 async function detachAndClose(side, s) {
   await side
     .direct(s.browser)
-    .detach(s.tab.tabId)
+    .detach(s.tab.handle)
     .catch(() => {});
   await s.tab.close();
 }
@@ -669,14 +756,22 @@ async function runOnce(side, sc, env) {
   const stats = structuredClone(side.proxy.stats);
   if (!error && stats.http.errors) error = `${stats.http.errors} HTTP responses >= 400`;
   if (!error && stats.http.okFalse) error = `${stats.http.okFalse} ok:false responses`;
-  if (!error) error = sc.check(result, env);
+  if (!error) error = await sc.check(result, env, s);
   const snap = stats.http.byPath["POST /snapshot"];
   if (snap) rec.extra.snapshotResBytes = Math.round(snap.resBytes / snap.n);
   await sc.cleanup(side, env, s).catch((e) => {
     error ??= `cleanup: ${e.message}`;
   });
+  const known = sc.knownFail?.[side.adapter];
+  let outcome = error ? "fail" : "pass";
+  if (known && error && known.test(error)) outcome = "known-fail";
+  else if (known && !error) {
+    outcome = "fail";
+    error = `passed, but its known failure on v${side.adapter} is ${known}: drop that knownFail entry`;
+  }
   return {
-    ok: !error,
+    ok: outcome === "pass",
+    outcome,
     error,
     ms,
     procs: rec.procs,
@@ -720,8 +815,10 @@ function summarize(runs) {
   );
   return {
     ok: ok.length,
+    knownFail: runs.filter((r) => r.outcome === "known-fail").length,
     runs: runs.length,
-    failures: runs.filter((r) => !r.ok).map((r) => r.error),
+    failures: runs.filter((r) => r.outcome === "fail").map((r) => r.error),
+    knownFailures: runs.filter((r) => r.outcome === "known-fail").map((r) => r.error),
     ms: pick((r) => r.ms),
     procs: pick((r) => r.procs),
     http: {
@@ -761,14 +858,16 @@ function table(report) {
   ];
   for (const side of report.sides)
     for (const [name, s] of Object.entries(side.scenarios)) {
-      const failed = s.ok < s.runs;
+      const status = s.failures.length ? " FAILED" : s.knownFail ? " known-fail" : "";
       lines.push(
-        `| ${side.name} | ${name} | ${s.ok}/${s.runs}${failed ? " FAILED" : ""} | ${fmt(s.ms)} | ${fmt(s.http.requests)} | ` +
+        `| ${side.name} | ${name} | ${s.ok}/${s.runs}${status} | ${fmt(s.ms)} | ${fmt(s.http.requests)} | ` +
           `${fmt(s.http.reqBytes)} / ${fmt(s.http.resBytes)} | ${fmt(s.ws.toExtMsgs)} / ${fmt(s.ws.fromExtMsgs)} | ` +
           `${fmt(s.ws.toExtBytes)} / ${fmt(s.ws.fromExtBytes)} | ${fmt(s.extra.snapshotResBytes)} | ` +
           `${fmt(s.extra.indexedTextChars)} | ${s.procs?.max ? fmt(s.procs) : "-"} |`,
       );
       for (const f of [...new Set(s.failures)]) lines.push(`|  |  | ↳ ${f} | | | | | | | | |`);
+      for (const f of [...new Set(s.knownFailures)])
+        lines.push(`|  |  | ↳ known-fail: ${f} | | | | | | | | |`);
     }
   return lines.join("\n");
 }
@@ -810,7 +909,7 @@ async function main() {
           if (iter >= opts.warmup) results[si][sc.name].push(r);
           process.stderr.write(
             `${side.name} ${sc.name} #${iter - opts.warmup + 1}${iter < opts.warmup ? " (warmup)" : ""}: ` +
-              `${r.ok ? `${r.ms.toFixed(0)} ms, ${r.stats.http.requests} req` : `FAIL ${r.error}`}\n`,
+              `${r.ok ? `${r.ms.toFixed(0)} ms, ${r.stats.http.requests} req` : `${r.outcome.toUpperCase()} ${r.error}`}\n`,
           );
         }
       }
@@ -836,6 +935,7 @@ async function main() {
         name: side.name,
         root: side.root,
         commit: side.commit,
+        adapter: `v${side.adapter}`,
         chrome: side.chromeVersion ?? null,
         scenarios: Object.fromEntries(
           scenarios.map((s) => [s.name, { what: s.what, ...summarize(results[si][s.name]) }]),
@@ -851,7 +951,9 @@ async function main() {
       console.log(JSON.stringify(report, null, 2));
       console.error(md);
     }
-    const failed = report.sides.some((s) => Object.values(s.scenarios).some((x) => x.ok < x.runs));
+    const failed = report.sides.some((s) =>
+      Object.values(s.scenarios).some((x) => x.failures.length),
+    );
     process.exitCode = failed ? 1 : 0;
   } finally {
     for (const side of sides) await side.close().catch(() => {});
