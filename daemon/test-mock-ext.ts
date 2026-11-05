@@ -47,7 +47,9 @@
 //                         (Page.handleJavaScriptDialog, or a navigate/reload, which dismiss it)
 // A page-side wait (WAIT_FN.text by its evaluate, WAIT_FN.shown by callFunctionOn) answers
 // at once when its condition holds on the button model, else when Test.page / insertTwin /
-// cover makes it hold, or false at its backstop; a navigation leaves it unanswered.
+// cover makes it hold, or false at its backstop; a navigation leaves it unanswered, and
+// Test.navigate {fromPage: true} refuses it "Execution context was destroyed." between
+// frameStartedLoading and frameNavigated (Chrome does both, measured).
 //   Test.objects          how many DOM.resolveNode objects are alive (unreleased groups)
 //   Test.received         how many commands arrived since the last Test.received (itself not counted)
 // The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
@@ -223,6 +225,7 @@ interface PageWaitEntry {
   tab: number;
   test: () => boolean;
   answer: (v: boolean) => void;
+  refuse: (chromeError: string) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 let pageWaits: PageWaitEntry[] = [];
@@ -230,11 +233,12 @@ const boolResult = (value: boolean) => ({ result: { type: "boolean", value } });
 
 function parkWait(tab: number, test: () => boolean, backstop: number): any {
   if (test()) return boolResult(true);
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const entry: PageWaitEntry = {
       tab,
       test,
       answer: (v) => resolve(boolResult(v)),
+      refuse: (chromeError) => reject(new Error(chromeError)),
       timer: setTimeout(() => {
         pageWaits = pageWaits.filter((x) => x !== entry);
         entry.answer(false);
@@ -489,12 +493,12 @@ function emit(tabId: number, method: string, params: object): void {
  * loading a little later). The commit is pushed before this returns.
  */
 function navigate(tabId: number, to: MockEl[]): void {
-  for (const w of pageWaits.filter((x) => x.tab === tabId)) clearTimeout(w.timer);
-  pageWaits = pageWaits.filter((x) => x.tab !== tabId);
   loaderId = `LOADER-${++loaderSeq}`;
   page = to;
   mutations = 0;
   emit(tabId, "Page.frameStartedLoading", { frameId: "MAIN" });
+  for (const w of pageWaits.filter((x) => x.tab === tabId)) clearTimeout(w.timer);
+  pageWaits = pageWaits.filter((x) => x.tab !== tabId);
   setTimeout(() => {
     emit(tabId, "Page.domContentEventFired", { timestamp: Date.now() / 1000 });
     emit(tabId, "Page.loadEventFired", { timestamp: Date.now() / 1000 });
@@ -516,6 +520,22 @@ function navigate(tabId: number, to: MockEl[]): void {
         type: "Navigation",
       },
     });
+}
+
+/**
+ * A navigation the page started itself (it set location.href): Chrome refuses
+ * the old document's pending page-side calls "Execution context was destroyed"
+ * after the navigation started and before its commit event (measured).
+ */
+async function navigateFromPage(tabId: number, to: MockEl[]): Promise<void> {
+  emit(tabId, "Page.frameStartedLoading", { frameId: "MAIN" });
+  for (const w of pageWaits.filter((x) => x.tab === tabId)) {
+    clearTimeout(w.timer);
+    w.refuse(`{"code":-32000,"message":"Execution context was destroyed."}`);
+  }
+  pageWaits = pageWaits.filter((x) => x.tab !== tabId);
+  await new Promise((r) => setTimeout(r, 5));
+  navigate(tabId, to);
 }
 
 /** The main frame as Chrome lays it out: body > the page's buttons, then an iframe host. */
@@ -917,7 +937,10 @@ function runCdp(tab: number, call: CdpCall): any {
     return {};
   }
   if (m.method === "Test.navigate") {
-    navigate(m.tabId, PAGES[m.params?.name] ?? page);
+    const to = PAGES[m.params?.name] ?? page;
+    if (m.params?.fromPage === true)
+      return navigateFromPage(m.tabId, to).then(() => ({ loaderId }));
+    navigate(m.tabId, to);
     return { loaderId };
   }
   if (m.method === "Test.insertTwin") {

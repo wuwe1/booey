@@ -291,6 +291,7 @@ try {
   const other = await relay.openTab(
     `data:text/html,${encodeURIComponent("<title>booey-own</title>")}`,
   );
+  await relay.detach(other.tabId); // openTab attached it to wait for the commit
   const direct = await extWorker().evaluate(
     (id) =>
       new Promise((r) =>
@@ -620,6 +621,32 @@ try {
       "run: net body <id> prints that response's body",
       oneBody.status === 200 && oneBody.body.text?.includes('"reviews":['),
       oneBody.body.text,
+    );
+
+    await runReq({
+      tab: shopTab,
+      script: `eval setTimeout(() => document.body.insertAdjacentHTML("beforeend", "<b id=appears-later>x</b>"), 300), 1`,
+    });
+    const tSel = Date.now();
+    const selected = await relay.waitForSelector(shopTab, "#appears-later", {
+      timeoutMs: 3000,
+      visible: true,
+    });
+    ok(
+      "client: waitForSelector resolves when the element appears (300ms later)",
+      selected === true && Date.now() - tSel >= 200,
+      `${selected} ${Date.now() - tSel}ms`,
+    );
+    let selCode = null;
+    try {
+      await relay.waitForSelector(shopTab, "#never-there", { timeoutMs: 300 });
+    } catch (e) {
+      selCode = e.code;
+    }
+    ok(
+      "client: waitForSelector that never matches is WAIT_TIMEOUT",
+      selCode === "WAIT_TIMEOUT",
+      String(selCode),
     );
 
     const t1 = Date.now();

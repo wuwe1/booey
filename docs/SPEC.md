@@ -1007,28 +1007,32 @@ const title = await relay.evalFn(tab.tabId, () => document.title);
 
 ### Ergonomic helpers
 
-`clients/ts` adds thin helpers over L1 and L2. They are client-side only; the
-daemon does not change.
+`clients/ts` adds thin helpers over L1, L2 and `/run`. None of them polls: each
+waiting helper is one daemon wait.
 
-- `relay.withTab(target, fn, {events?})` — attach the tab, run `fn`, and detach.
-  It detaches only a tab it attached itself; it leaves a pre-attached tab as
-  found. `target` is a URL regex, a tabId, or a `TabInfo`.
-- `relay.waitForSelector(tabId, selector, {timeoutMs?, visible?})` — poll the page
-  until the selector matches (and has a non-zero box when `visible`). It throws a
-  `RelayError` with code `TIMEOUT` if it does not match in time.
+- `relay.openTab(url, {timeoutMs?})` — open a background tab, then `/run`
+  `wait --url` until its first document commits (this attaches the tab), so the
+  returned `TabInfo` carries the real URL. A timeout returns the blank tab.
+- `relay.withTab(target, fn, {events?, openUrl?})` — attach the tab, run `fn`,
+  and detach. It detaches only a tab it attached (or opened) itself; it leaves a
+  pre-attached tab as found. `target` is a URL regex, a tabId, or a `TabInfo`.
+- `relay.waitForSelector(tabId, selector, {timeoutMs?, visible?})` — one shared
+  `Runtime.evaluate` awaiting a MutationObserver promise in the page, with the
+  daemon's command budget as the deadline; `visible` also wants a non-zero box.
+  It throws a `RelayError` with code `WAIT_TIMEOUT` if it does not match in time
+  (a navigation meanwhile included).
 - `relay.settled(tabId, {timeoutMs?})` — `/run` `wait --idle` (see Settle):
   `{quiet: true, ms}`, or `{quiet: false}` when the timeout ran out.
 - `relay.run(script | steps, {tab?, timeoutMs?})` — `POST /run`; a failed step
   comes back as data (`ok: false`), not a throw.
-- `relay.waitForResponse(tabId, urlRe, {timeoutMs?})` — resolve with the first
-  response whose URL matches, body included (`json` set when it parses). It reads
-  the event cache (Network is a base event, recorded from the attach on). It matches on
-  `Network.loadingFinished` (when the body buffer is ready), joined to the URL by
-  `requestId`. For an API-driven page this is more durable than the rendered DOM.
-- `relay.captureResponses(tabId, urlRe, {settleMs?})` — collect every matching
-  response until the page is network-quiet for `settleMs`.
-- `collectNetRecords` / `matchFinishedResponses` are the net-capture primitives,
-  exported for reuse.
+- `relay.waitForResponse(tabId, urlRe, {timeoutMs?})` — `/run` `wait
+  --response`: the next response whose URL matches (a request that starts after
+  the call), body included (`json` set when it parses). To catch one your own
+  action starts, put both in one `run()`. Only `urlRe.source` crosses the wire.
+- `relay.captureResponses(tabId, urlRe, {timeoutMs?})` — `/run` `wait --idle`
+  then `net --filter --bodies`: every matching response since the attach, with
+  its body; a page that never goes idle is read as it is at the timeout, and a
+  response whose body Chrome no longer holds is left out.
 
 ### The agent loop (`relay.agent`)
 

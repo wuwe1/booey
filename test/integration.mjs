@@ -919,6 +919,17 @@ try {
     "200 true",
   );
   await sendA(1001, "Test.navigate", { name: "base" });
+  later = wait(150).then(() =>
+    sendA(1001, "Test.navigate", { name: "form", fromPage: true }, { ordered: false }),
+  );
+  const destroyed = await timed(run("wait --text 提交 --timeout 2000"));
+  await later;
+  chk(
+    `...also when Chrome refuses the old call "Execution context was destroyed" (${destroyed.ms}ms)`,
+    `${destroyed.r.status} ${destroyed.ms >= 130 && destroyed.ms < 600}`,
+    "200 true",
+  );
+  await sendA(1001, "Test.navigate", { name: "base" });
 
   chk(
     "wait --url resolves at once when the URL already matches",

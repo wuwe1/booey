@@ -366,21 +366,18 @@ export class RelayClient {
     const tab = r.result?.tab;
     if (!tab) throw new RelayError(`tabs/open returned no tab for ${url}`, "INTERNAL", false);
 
-    // chrome.tabs.create returns before navigation, so the URL is usually still
-    // blank at this instant. Wait for the extension to report the real one.
-    const deadline = Date.now() + (opts.timeoutMs ?? 15_000);
-    while (Date.now() < deadline) {
-      const seen = (await this.tabs()).find((t) => t.tabId === tab.tabId);
-      if (seen?.url && seen.url !== "about:blank") return seen;
-      if (!seen)
-        throw new RelayError(
-          `tab ${tab.tabId} vanished right after opening ${url}`,
-          "NOT_FOUND",
-          false,
-        );
-      await sleep(300);
-    }
-    return tab;
+    // chrome.tabs.create answers before the navigation commits, so the URL is
+    // usually still blank here. The daemon waits for the commit event (this
+    // attaches the tab); a timeout leaves the blank tab, as it was.
+    const run = await this.run(
+      [{ cmd: "wait", cond: { url: "^(?!about:blank$)." }, timeout: opts.timeoutMs ?? 15_000 }],
+      { tab: tab.handle },
+    );
+    const step = run.steps[0];
+    if (step && "ok" in step && step.ok)
+      return { ...tab, url: run.tab?.url ?? tab.url, title: run.tab?.title ?? tab.title };
+    if (step && "error" in step && step.error.code === "WAIT_TIMEOUT") return tab;
+    throw this._runError(run);
   }
 
   async findOrOpenTab(urlRe: RegExp, openUrl: string): Promise<TabInfo> {
@@ -679,41 +676,53 @@ export class RelayClient {
   /**
    * Wait until a selector matches in the page, then return `true`.
    *
-   * It polls `document.querySelector` in the page. With `visible: true` it also
-   * requires a non-zero box, so it waits for a rendered element and not just an
-   * element in the DOM. It throws a `RelayError` with code `TIMEOUT` if the
-   * selector does not match within `timeoutMs` — a slow page may work on a retry.
+   * One shared `Runtime.evaluate` awaits a MutationObserver promise in the page
+   * (nothing polls, and other callers' reads keep running); the daemon's
+   * command budget is the deadline. With `visible: true` it also requires a
+   * non-zero box. It throws a `RelayError` with code `WAIT_TIMEOUT` if the
+   * selector does not match within `timeoutMs`, a navigation meanwhile included
+   * (Chrome never answers the old document's promise).
    */
   async waitForSelector(
     tabId: number,
     selector: string,
-    opts: { timeoutMs?: number; pollMs?: number; visible?: boolean } = {},
+    opts: { timeoutMs?: number; visible?: boolean } = {},
   ): Promise<true> {
     const timeoutMs = opts.timeoutMs ?? 5_000;
-    const pollMs = opts.pollMs ?? 100;
     const visible = opts.visible ?? false;
-    const deadline = Date.now() + timeoutMs;
-    // Built as a string so the page globals (`document`) are not TS-checked here.
-    const expr =
-      `(() => { const el = document.querySelector(${JSON.stringify(selector)});` +
-      ` if (!el) return false; if (!${visible}) return true;` +
-      ` const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; })()`;
-    while (Date.now() < deadline) {
-      const found = await this.eval<boolean>(tabId, expr);
-      if (found) return true;
-      await sleep(pollMs);
+    const expression =
+      `new Promise((resolve) => { const ok = () => { const el = document.querySelector(${JSON.stringify(selector)});` +
+      ` if (!el) return false; if (!${visible}) return true; const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };` +
+      " if (ok()) return resolve(true); const done = (v) => { mo.disconnect(); clearTimeout(t); resolve(v); };" +
+      " const mo = new MutationObserver(() => { if (ok()) done(true); });" +
+      ` const t = setTimeout(() => done(false), ${timeoutMs + 1_000});` +
+      " mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); })";
+    const timedOut = () =>
+      new RelayError(`waitForSelector timed out: ${selector}`, "WAIT_TIMEOUT", true);
+    let r: { result?: { value?: unknown }; exceptionDetails?: { text?: string } };
+    try {
+      r = await this.send(
+        tabId,
+        "Runtime.evaluate",
+        { expression, awaitPromise: true, returnByValue: true },
+        { ordered: false, timeoutMs },
+      );
+    } catch (e) {
+      if (e instanceof RelayError && e.code === "TIMEOUT") throw timedOut();
+      throw e;
     }
-    throw new RelayError(`waitForSelector timed out: ${selector}`, "TIMEOUT", true);
+    if (r.exceptionDetails) throw new PageJsError(r.exceptionDetails.text ?? "exception");
+    if (r.result?.value === false) throw timedOut();
+    return true;
   }
 
   /**
-   * Wait for the first network response whose URL matches, then return its body.
-   *
-   * This reads the event cache, so the tab must be subscribed to `net` before the
-   * request happens (subscriptions are not retroactive); if it is not, this
-   * throws. It matches on `Network.loadingFinished`, the point at which the body
-   * buffer is ready, joined to the request's URL by `requestId`. The body comes
-   * from `Network.getResponseBody`; `json` is set when the body parses as JSON.
+   * Wait for the next network response whose URL matches, and return it with
+   * its body (`json` when it parses): `/run` `wait --response`, decided in the
+   * daemon from the Network events it always records. "Next" means a request
+   * that starts after this call; to catch one your own action starts, put both
+   * in one `run()` (`click e5` then `wait --response re`). Only `urlRe.source`
+   * crosses the wire, so regex flags are ignored.
    *
    * For a page whose data arrives over an API, this is more durable than reading
    * the rendered DOM: the API shape outlives a visual redesign.
@@ -721,57 +730,42 @@ export class RelayClient {
   async waitForResponse(
     tabId: number,
     urlRe: RegExp,
-    opts: { timeoutMs?: number; pollMs?: number; cursor?: string } = {},
+    opts: { timeoutMs?: number } = {},
   ): Promise<CapturedResponse> {
-    const timeoutMs = opts.timeoutMs ?? 10_000;
-    const pollMs = opts.pollMs ?? 100;
-    const deadline = Date.now() + timeoutMs;
-    let cursor = opts.cursor;
-    const records = new Map<string, NetRecord>();
-    while (Date.now() < deadline) {
-      const page = await this.readEvents(tabId, { cursor });
-      cursor = page.cursor;
-      collectNetRecords(page.events, records);
-      const hit = matchFinishedResponses(records, urlRe)[0];
-      if (hit) return await this._fetchBody(tabId, hit);
-      await sleep(pollMs);
-    }
-    throw new RelayError(`waitForResponse timed out for ${urlRe}`, "TIMEOUT", true);
+    const [r] = await this._steps(tabId, [
+      {
+        cmd: "wait",
+        cond: { response: urlRe.source },
+        timeout: opts.timeoutMs ?? 10_000,
+        max: BODY_MAX,
+      },
+    ]);
+    return capturedOf((r as { response: DaemonRecord }).response);
   }
 
   /**
-   * Collect every matching network response until the page goes network-quiet for
-   * `settleMs` (or until `timeoutMs`). Each entry carries its body. Use it to grab
-   * a burst of API calls a page makes while it loads.
+   * Every matching response since the tab was attached, with its body, once
+   * the page is network-idle (`wait --idle`, then `net --filter --bodies`). A
+   * page that never goes idle within `timeoutMs` is read as it is then. A
+   * response whose body Chrome no longer holds (an earlier document's) is left
+   * out. Only `urlRe.source` crosses the wire.
    */
   async captureResponses(
     tabId: number,
     urlRe: RegExp,
-    opts: { settleMs?: number; timeoutMs?: number; pollMs?: number; cursor?: string } = {},
+    opts: { timeoutMs?: number } = {},
   ): Promise<CapturedResponse[]> {
-    const settleMs = opts.settleMs ?? 1_000;
-    const timeoutMs = opts.timeoutMs ?? 15_000;
-    const pollMs = opts.pollMs ?? 100;
-    const deadline = Date.now() + timeoutMs;
-    let cursor = opts.cursor;
-    const records = new Map<string, NetRecord>();
-    const done = new Set<string>();
-    const out: CapturedResponse[] = [];
-    let lastHit = Date.now();
-    while (Date.now() < deadline) {
-      const page = await this.readEvents(tabId, { cursor });
-      cursor = page.cursor;
-      collectNetRecords(page.events, records);
-      for (const rec of matchFinishedResponses(records, urlRe)) {
-        if (done.has(rec.requestId)) continue;
-        done.add(rec.requestId);
-        out.push(await this._fetchBody(tabId, rec));
-        lastHit = Date.now();
-      }
-      if (Date.now() - lastHit >= settleMs) break;
-      await sleep(pollMs);
-    }
-    return out;
+    const net = { cmd: "net", filter: urlRe.source, bodies: true, max: BODY_MAX };
+    let run = await this.run(
+      [{ cmd: "wait", cond: { idle: true }, timeout: opts.timeoutMs ?? 15_000 }, net],
+      { tab: tabId },
+    );
+    const idle = run.steps[0];
+    if (idle && "error" in idle && idle.error.code === "WAIT_TIMEOUT")
+      run = await this.run([net], { tab: tabId });
+    if (!run.ok) throw this._runError(run);
+    const listed = run.steps.at(-1) as { result: { records: DaemonRecord[] } };
+    return listed.result.records.filter((r) => r.body != null).map(capturedOf);
   }
 
   /**
@@ -784,8 +778,9 @@ export class RelayClient {
     fn: (tab: TabInfo) => Promise<T>,
     opts: { events?: EventSelector[]; openUrl?: string } = {},
   ): Promise<T> {
-    const tab = await this._resolveTab(target, opts.openUrl);
-    const wasAttached = (await this.page(tab.tabId).catch(() => null))?.attached ?? false;
+    const { tab, opened } = await this._resolveTab(target, opts.openUrl);
+    const wasAttached =
+      !opened && ((await this.page(tab.tabId).catch(() => null))?.attached ?? false);
     await this.attach(tab.tabId, opts.events ? { events: opts.events } : {});
     try {
       return await fn(tab);
@@ -794,44 +789,49 @@ export class RelayClient {
     }
   }
 
-  private async _resolveTab(target: RegExp | number | TabInfo, openUrl?: string): Promise<TabInfo> {
+  /** The tab `target` names; `opened` when this call opened it (openTab attaches). */
+  private async _resolveTab(
+    target: RegExp | number | TabInfo,
+    openUrl?: string,
+  ): Promise<{ tab: TabInfo; opened: boolean }> {
     if (typeof target === "number") {
       const found =
         (await this.tabs({ fresh: false })).find((t) => t.tabId === target) ??
         (await this.tabs()).find((t) => t.tabId === target);
       if (!found) throw new RelayError(`no tab ${target}`, "UNKNOWN_TAB", false, 404);
-      return found;
+      return { tab: found, opened: false };
     }
     if (target instanceof RegExp) {
-      return openUrl ? await this.findOrOpenTab(target, openUrl) : await this.findTab(target);
-    }
-    return target;
-  }
-
-  private async _fetchBody(tabId: number, rec: NetRecord): Promise<CapturedResponse> {
-    const r = await this.cdp<{ body: string; base64Encoded: boolean }>(
-      tabId,
-      "Network.getResponseBody",
-      { requestId: rec.requestId },
-    );
-    let json: unknown;
-    if (!r.base64Encoded) {
       try {
-        json = JSON.parse(r.body);
-      } catch {
-        /* not JSON; leave json undefined */
+        return { tab: await this.findTab(target), opened: false };
+      } catch (e) {
+        if (!openUrl || !(e instanceof RelayError) || e.code !== "NOT_FOUND") throw e;
+        return { tab: await this.openTab(openUrl), opened: true };
       }
     }
-    return {
-      requestId: rec.requestId,
-      url: rec.url ?? "",
-      method: rec.method ?? "",
-      status: rec.status ?? 0,
-      mimeType: rec.mimeType ?? "",
-      body: r.body,
-      base64Encoded: r.base64Encoded,
-      ...(json === undefined ? {} : { json }),
-    };
+    return { tab: target, opened: false };
+  }
+
+  /** Steps through /run on one tab; the first failed step thrown as a RelayError. */
+  private async _steps(
+    tab: string | number,
+    steps: object[],
+    timeoutMs?: number,
+  ): Promise<unknown[]> {
+    const run = await this.run(steps, { tab, ...(timeoutMs ? { timeoutMs } : {}) });
+    if (!run.ok) throw this._runError(run);
+    return run.steps.map((s) => ("result" in s ? s.result : undefined));
+  }
+
+  /** A failed run's first failed step as a RelayError, the run attached. */
+  private _runError(run: RunResult): RelayError {
+    const bad = run.steps.find((s) => "error" in s);
+    const e =
+      bad && "error" in bad
+        ? new RelayError(bad.error.error, bad.error.code, bad.error.retriable)
+        : new RelayError(run.text, "INTERNAL", false);
+    e.run = run;
+    return e;
   }
 
   // ---- escape hatch ----
@@ -1096,77 +1096,30 @@ export interface CapturedResponse {
   base64Encoded: boolean;
 }
 
-/** What we fold the per-request `Network.*` events into. */
-export interface NetRecord {
+/** Response bodies the client asks the daemon for whole (the step's own default is 4000 chars). */
+const BODY_MAX = 50_000_000;
+
+/** A request record as `wait --response` and `net --bodies` answer it. */
+interface DaemonRecord {
   requestId: string;
-  url?: string;
-  method?: string;
-  /** Resource type from `requestWillBeSent` (XHR / Document / WebSocket / …). */
-  type?: string;
+  url: string;
+  method: string;
   status?: number;
   mimeType?: string;
-  finished?: boolean;
-  failed?: boolean;
+  body: string | null;
+  base64: boolean;
+  json?: unknown;
 }
 
-/**
- * Fold a batch of `Network.*` events into per-request records, keyed by
- * requestId. `requestWillBeSent` gives the URL and method; `responseReceived`
- * gives the status and MIME type; `loadingFinished` marks the body as ready;
- * `loadingFailed` marks a failure. Pass the same `into` map across polls to
- * accumulate. Pure, so it is unit-tested directly.
- */
-export function collectNetRecords(
-  events: RelayEvent[],
-  into: Map<string, NetRecord> = new Map(),
-): Map<string, NetRecord> {
-  for (const e of events) {
-    const p = e.params as any;
-    const requestId: string | undefined = p?.requestId;
-    if (!requestId) continue;
-    const rec = into.get(requestId) ?? { requestId };
-    if (e.method === "Network.requestWillBeSent") {
-      rec.url = p.request?.url ?? rec.url;
-      rec.method = p.request?.method ?? rec.method;
-      rec.type = p.type ?? rec.type;
-    } else if (e.method === "Network.responseReceived") {
-      rec.status = p.response?.status ?? rec.status;
-      rec.mimeType = p.response?.mimeType ?? rec.mimeType;
-      rec.url = p.response?.url ?? rec.url;
-    } else if (e.method === "Network.loadingFinished") {
-      rec.finished = true;
-    } else if (e.method === "Network.loadingFailed") {
-      rec.failed = true;
-    }
-    into.set(requestId, rec);
-  }
-  return into;
-}
-
-/** Finished records whose URL matches, in requestId insertion order. */
-export function matchFinishedResponses(
-  records: Map<string, NetRecord>,
-  urlRe: RegExp,
-): NetRecord[] {
-  return [...records.values()].filter((r) => r.finished && r.url != null && urlRe.test(r.url));
-}
-
-/** Resource types that never finish, so they must not count toward network idle. */
-const NON_SETTLING_TYPES: ReadonlySet<string> = new Set(["WebSocket", "EventSource"]);
-
-/**
- * How many requests are still in flight — not finished, not failed, and not of a
- * long-lived type (WebSocket/EventSource). A `data:` URL completes at
- * `responseReceived` without a `loadingFinished`, so a record with a status set is
- * not counted. This is the basis of network-idle in `settled({net})`.
- */
-export function inFlightCount(records: Map<string, NetRecord>): number {
-  let n = 0;
-  for (const r of records.values()) {
-    if (r.finished || r.failed) continue;
-    if (r.type != null && NON_SETTLING_TYPES.has(r.type)) continue;
-    if (r.url?.startsWith("data:") && r.status != null) continue;
-    n++;
-  }
-  return n;
+function capturedOf(r: DaemonRecord): CapturedResponse {
+  return {
+    requestId: r.requestId,
+    url: r.url,
+    method: r.method,
+    status: r.status ?? 0,
+    mimeType: r.mimeType ?? "",
+    body: r.body ?? "",
+    base64Encoded: r.base64,
+    ...(r.json === undefined ? {} : { json: r.json }),
+  };
 }

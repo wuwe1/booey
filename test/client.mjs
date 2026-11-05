@@ -460,17 +460,40 @@ try {
     chk("...classified as a connection failure", isRelayConnectionFailure(e), true);
   }
   // ---- L1 ergonomics: network capture + waits (single browser, tab 1001) ----
-  await relay.subscribe(1001, []); // mock re-emits its burst on a sub change
-  const resp = await relay.waitForResponse(1001, /get_product_extensive_info/, { timeoutMs: 3000 });
-  chk("waitForResponse matches the api url", /get_product_extensive_info/.test(resp.url), true);
+  await relay.send(1001, "Test.page", { name: "settle" });
+  const fetchClick = () =>
+    relay.send(1001, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: 168,
+      y: 178,
+      button: "left",
+      clickCount: 1,
+    });
+  setTimeout(fetchClick, 100);
+  const t0 = Date.now();
+  const resp = await relay.waitForResponse(1001, /\/api\/mock\//, { timeoutMs: 3000 });
+  chk("waitForResponse matches the next api url", /\/api\/mock\//.test(resp.url), true);
+  chk("...after it happened (click at 100ms, 80ms fetch)", Date.now() - t0 >= 170, true);
   chk("...carries status", resp.status, 200);
   chk("...body parsed as json", resp.json?.code, 0);
+  try {
+    await relay.waitForResponse(1001, /never-requested/, { timeoutMs: 200 });
+    chk("waitForResponse with none throws", false, true);
+  } catch (e) {
+    chk(
+      "waitForResponse with none: RelayError WAIT_TIMEOUT, retriable",
+      `${e.code} ${e.retriable}`,
+      "WAIT_TIMEOUT true",
+    );
+  }
 
-  const captured = await relay.captureResponses(1001, /get_product_extensive_info/, {
-    settleMs: 400,
-    timeoutMs: 3000,
-  });
-  chk("captureResponses collects the matching call", captured.length >= 1, true);
+  const captured = await relay.captureResponses(1001, /\/api\/mock\//, { timeoutMs: 3000 });
+  chk(
+    "captureResponses collects the matching calls since the attach, with bodies",
+    captured.length === 2 && captured.every((c) => c.json?.code === 0 && c.status === 200),
+    true,
+  );
+  await relay.send(1001, "Test.page", { name: "base" });
 
   chk(
     "waitForSelector resolves",

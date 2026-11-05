@@ -340,10 +340,12 @@ const REARM = Symbol("rearm");
 
 /**
  * One page-side wait: `arm(left)` sends the page's promise with the time left
- * as its call budget. Chrome never answers that call once its document is gone
- * (measured: a navigation leaves it pending until the budget), so a main-frame
- * commit re-arms it in the new document. `check` runs on every event and may
- * throw (a ref that went stale). Whether the condition held in time.
+ * as its call budget. When its document goes away Chrome either never answers
+ * the call (measured after Page.navigate) or refuses it with "Execution context
+ * was destroyed" just before the commit event (measured after a script set
+ * location.href): a main-frame commit re-arms it in the new document either
+ * way. `check` runs on every event and may throw (a ref that went stale).
+ * Whether the condition held in time.
  */
 async function pageWait(
   ctx: Ctx,
@@ -358,6 +360,7 @@ async function pageWait(
     const left = deadline - Date.now();
     if (left <= 0) return false;
     const seen = watch().commits;
+    const started = watch().starts;
     const stop = { done: false };
     const quit = new AbortController();
     const call = arm(left);
@@ -386,7 +389,10 @@ async function pageWait(
       if (v !== REARM) return v;
     } catch (e) {
       if (e instanceof BooeyError && e.code === "TIMEOUT") return false;
-      throw e;
+      const navigating = watch().starts !== started || watch().commits !== seen;
+      if (!isCdpRefusal(e) || !navigating) throw e;
+      const committed = until(watch, (w) => (w.commits !== seen ? true : null), deadline);
+      if (!(await committed)) return false;
     } finally {
       stop.done = true;
       quit.abort();

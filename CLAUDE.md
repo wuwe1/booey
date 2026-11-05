@@ -380,7 +380,10 @@ failure was expected. Then drop that entry. No scenario has a known failure now:
 S7 (click the original after an identical twin is inserted) and S8 (click inside
 a cross-site iframe) pass since `/act` takes refs. The v3 adapter speaks both v3
 `/act` shapes (by index while snapshots were cached, by ref since), so `--root`
-can still compare those checkouts on S1–S6.
+can still compare those checkouts on S1–S6. A checkout whose client no longer
+exports `collectNetRecords` has the daemon's waits: its S3 capture is one `/run`
+(the trigger, `wait --idle`, `net --bodies`), and its `openTab` leaves the tab
+attached.
 
 `test/integration.mjs` spawns the real daemon and two mock-ext processes. It
 asserts multi-browser addressing (by id, by label, and by tab handle with no
@@ -460,7 +463,9 @@ click opened one" fails "a click (it never lands, so it is no ✓)"; a
 `readEvents` that re-reads on a 100ms interval instead of the log's pulse fails
 "long-poll: answered <= 20ms after the event landed" (about 50ms each); no
 re-arm on a main-frame commit fails "wait --text re-arms in the new document"
-(it times out at 2000ms); `wait --response` looking from the attach instead of
+(it times out at 2000ms); rethrowing every CDP refusal of the page-side call
+fails "...also when Chrome refuses the old call" (422); `wait --response`
+looking from the attach instead of
 the previous step fails "as a first step waits for a new one" (answered at 1ms
 with an old response). Keep them that way. An assertion that passes under the bug it names is worse than none.
 
@@ -479,7 +484,12 @@ drops the WS and says hello again with what that mode leaves behind;
 counts the commands that arrived since its last call. `Test.dialog {type,
 message}` opens a JS dialog: like Chrome, the tab's own session then answers only
 its own measured browser-side list (not the daemon's table), and the rest wait
-until `Page.handleJavaScriptDialog`, `Page.navigate` or `Page.reload` closes it. The
+until `Page.handleJavaScriptDialog`, `Page.navigate` or `Page.reload` closes it.
+A page-side wait (`WAIT_FN`, answered by identity on the button model) resolves
+when `Test.page` / `Test.insertTwin` / `Test.cover` makes it hold; a navigation
+leaves it unanswered, and `Test.navigate {fromPage: true}` refuses it "Execution
+context was destroyed." before the commit event (Chrome does both). The fetch
+button's requests answer `responseReceived` (200) before `loadingFinished`. The
 mock's handlers are typed by `WireHandlers` (`daemon/wire.ts`), it runs the same
 `matchesFilter` as the real extension (or the filter tests assert nothing), and
 it classifies its errors with the same `classifyChromeError`, on the text Chrome
