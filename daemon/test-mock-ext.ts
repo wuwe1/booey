@@ -12,7 +12,6 @@
 //   Test.late     { ms }  reply after a delay the daemon will have given up on
 //   Test.dirty    {method}  emit one event (default Page.loadEventFired)
 //   Test.detachSession      emit Target.detachedFromTarget for the fake OOPIF
-//   Test.sessionEcho        echo back whichever sessionId the command carried
 // Target.setAutoAttach announces one fake OOPIF, like a real browser would;
 // Target.enable is rejected, because the real browser has no such method.
 //   Test.noReply          never reply
@@ -21,7 +20,8 @@
 //   Test.dirtyOnSnapshot  the tab's next main-frame capture emits Page.loadEventFired mid-capture
 //   Test.page {name}      swap the main frame's buttons (PAGES), with no event; buttons
 //                         that leave the page become detached nodes
-//   Test.navigate {name}  a new document (new loaderId, Page.frameNavigated) that
+//   Test.navigate {name, tab?}  (`tab`: navigate that tab, so a test can send it on another
+//                         tab's lane while this one's is busy) a new document (new loaderId, Page.frameNavigated) that
 //                         reuses the old backendNodeIds, as a new renderer does
 //   Test.insertTwin {before}  insert an identical button (new backendNodeId) before
 //                         that one; it and the rest move down
@@ -916,11 +916,6 @@ function runCdp(tab: number, call: CdpCall): any {
     }
     return {};
   }
-  if (m.method === "Test.sessionEcho") {
-    // Answers differently depending on whether a sessionId came along, so a test
-    // can prove the field actually reached the far end.
-    return { sawSessionId: m.sessionId ?? null };
-  }
   if (m.method === "Test.dirty") {
     // Emit one event, subject to the tab's subscription like any other.
     const method = m.params?.method || "Page.loadEventFired";
@@ -938,9 +933,9 @@ function runCdp(tab: number, call: CdpCall): any {
   }
   if (m.method === "Test.navigate") {
     const to = PAGES[m.params?.name] ?? page;
-    if (m.params?.fromPage === true)
-      return navigateFromPage(m.tabId, to).then(() => ({ loaderId }));
-    navigate(m.tabId, to);
+    const tab = (m.params?.tab as ChromeTabId | undefined) ?? m.tabId;
+    if (m.params?.fromPage === true) return navigateFromPage(tab, to).then(() => ({ loaderId }));
+    navigate(tab, to);
     return { loaderId };
   }
   if (m.method === "Test.insertTwin") {

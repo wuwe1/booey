@@ -113,7 +113,7 @@ const WIRE_SCHED: { [K in CmdType]: Sched | ((cmd: CmdBody<K>) => Sched) } = {
   "tabs.activate": BROWSER_SHARED,
 };
 
-/** `order` overrides the table's order (POST /send's `ordered`); the scope never moves. */
+/** `order` overrides the table's order (a daemon-authored read runs shared); the scope never moves. */
 export function classify(cmd: CmdBody, order?: Order): Sched {
   const entry = WIRE_SCHED[cmd.type] as Sched | ((c: CmdBody) => Sched);
   const s = typeof entry === "function" ? entry(cmd) : entry;

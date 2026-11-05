@@ -128,7 +128,7 @@ export interface TabInfo {
   status: WireTab["status"];
 }
 
-/** What /attach and /events/subscribe answer. */
+/** What an attach installed: the selectors, and the domains Chrome refused. */
 export interface Subscription {
   events: string[];
   enabled?: string[];
@@ -142,24 +142,6 @@ export interface SessionInfo {
   type: string;
   url: string;
   openedAt: number;
-}
-
-export interface PageInfo {
-  tabId: number;
-  handle: TabHandle;
-  attached: boolean;
-  events: string[];
-  url: string;
-}
-
-export interface BrowserInfo {
-  id: string;
-  label: string;
-  attached: number[];
-  tabCount: number;
-  inflight: number;
-  subscriptions: Record<string, string[]>;
-  stats: { matchedEvents: number; filteredEvents: number; droppedEvents: number } | null;
 }
 
 export interface SnapshotOpts {
@@ -299,16 +281,6 @@ export class Tab {
   view(): TabInfo {
     const { url, title, status } = this.info;
     return { tabId: this.id, handle: this.handle, url, title, status };
-  }
-
-  page(): PageInfo {
-    return {
-      tabId: this.id,
-      handle: this.handle,
-      attached: this.attachment !== null,
-      events: this.attachment?.selectors ?? [],
-      url: this.info.url,
-    };
   }
 
   // ---- attachment lifecycle ----
@@ -867,12 +839,6 @@ export class Browser {
     this.forget(tab.id, `tab ${tab.id} closed`);
   }
 
-  /** `focus` also raises the window, which takes OS focus from the human. */
-  async activateTab(tab: Tab, focus: boolean): Promise<{ tab: TabInfo }> {
-    const r = await this.call({ type: "tabs.activate", tab: tab.id, focus });
-    return { tab: this.track(r.tab).view() };
-  }
-
   // ---- link ----
 
   /** A new link said hello (or the same link said it again, after a label edit). */
@@ -934,25 +900,6 @@ export class Browser {
       default:
         this.registry.log(`[${this.name}] unknown push type: ${(m as { type: string }).type}`);
     }
-  }
-
-  info(): BrowserInfo {
-    const subscriptions = [...this.tabs.values()].flatMap((t) =>
-      t.attachment ? [[t.id, t.attachment.selectors] as const] : [],
-    );
-    return {
-      id: this.id,
-      label: this.label,
-      attached: subscriptions.map(([id]) => id),
-      tabCount: this.tabs.size,
-      inflight: this.link?.pending.size ?? 0,
-      subscriptions: Object.fromEntries(subscriptions),
-      stats: this.stats && {
-        matchedEvents: this.stats.matched,
-        filteredEvents: this.stats.filtered,
-        droppedEvents: this.stats.shed,
-      },
-    };
   }
 
   dispose(): void {
@@ -1104,10 +1051,6 @@ export class Registry {
     if (typeof n !== "number" || !Number.isInteger(n))
       throw new BooeyError("BAD_REQUEST", "tabId must be a tab id or a handle like t7");
     return this.resolve(selector).tab(n as ChromeTabId);
-  }
-
-  list(): BrowserInfo[] {
-    return this.connected().map((b) => b.info());
   }
 
   close(): void {

@@ -65,16 +65,6 @@ test("a gap is a loss for a reader behind it, even before any new event arrives"
   assert.equal(read(log, null).truncated, true, "a whole read spans the gap");
 });
 
-test("a clear is a loss only for a reader that had not read everything", () => {
-  const log = new EventLog(1, 10);
-  push(log, "A.a", "A.b");
-  const caughtUp = read(log, null).cursor;
-  log.clear();
-  push(log, "A.c");
-  assert.equal(read(log, caughtUp).truncated, false);
-  assert.equal(read(log, "b00t.1.1").truncated, true);
-});
-
 test("a cursor from another attachment, another boot, or ahead of the log reads reset", () => {
   const log = new EventLog(5, 10);
   push(log, "A.a");

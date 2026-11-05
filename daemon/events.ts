@@ -91,12 +91,6 @@ export class EventLog {
     this.pulse.fire();
   }
 
-  /** Drop what is held. Numbering goes on, so a reader behind the clear sees truncated. */
-  clear(): void {
-    this.buf.length = 0;
-    this.start = 0;
-  }
-
   read(boot: string, cursor: ParsedCursor | null, filter?: RegExp): EventPage {
     const same = cursor !== null && cursor.boot === boot && cursor.gen === this.gen;
     const reset = cursor !== null && (!same || cursor.seq > this.head);

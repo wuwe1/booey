@@ -8,14 +8,14 @@
 //
 //   import { createDaemon } from "@wuwe1/booey/daemon";
 //   const d = await createDaemon({ port: 9224 });
-//   // ... talk to 127.0.0.1:9224 over HTTP (e.g. via RelayClient) ...
+//   // ... talk to 127.0.0.1:9224 over HTTP (e.g. booey({ port: 9224 })) ...
 //   await d.close();
 //
-// The HTTP layer is a thin router: resolve the target tab (a handle, or a tab id
-// in the selected browser) through the registry, delegate to it, and turn a
-// thrown BooeyError into its status and body (errors.ts). Every failure is
-// non-2xx; a success is 200. A command that needs the debugger attaches on first
-// use; there is no attach-before-send step.
+// The HTTP surface is four routes: POST /run (every command), GET /events (a
+// tab's event log, long-polled), GET /status, POST /shutdown; plus POST /act
+// until U8 moves the L3 heal into the client. A thrown BooeyError becomes its
+// status and body (errors.ts); every failure is non-2xx. The debugger attaches
+// on first use.
 
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
@@ -28,7 +28,7 @@ import { BooeyError } from "./errors.ts";
 import { parseCursor, readEvents } from "./events.ts";
 import type { Status } from "./run/ast.ts";
 import { runRequest } from "./run/run.ts";
-import { type Browser, Registry, type SnapshotOpts, type Tab } from "./state.ts";
+import { Registry, type Tab } from "./state.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./wire.ts";
 
 export interface DaemonOptions {
@@ -108,55 +108,6 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     res.end(JSON.stringify(body));
   }
 
-  /** The body fields of `POST /snapshot` that shape the text. */
-  function snapshotOpts(body: any): SnapshotOpts {
-    const o: SnapshotOpts = {};
-    if (body.scope !== undefined) {
-      if (typeof body.scope !== "string")
-        throw new BooeyError("BAD_REQUEST", "scope must be a ref string");
-      o.scope = body.scope;
-    }
-    if (body.max !== undefined) {
-      if (!Number.isInteger(body.max) || body.max <= 0)
-        throw new BooeyError("BAD_REQUEST", "max must be a positive integer");
-      o.max = body.max;
-    }
-    if (body.all === true) o.all = true;
-    if (body.interactive === true) o.interactive = true;
-    if (body.new === true) o.new = true;
-    return o;
-  }
-
-  /**
-   * `POST /tabs/<op>`: chrome.tabs operations, keyed by the path's last segment.
-   * Each answers its HTTP result body.
-   */
-  const TAB_OPS = new Map<string, (body: any) => Promise<object>>([
-    [
-      "open",
-      async (body) => {
-        const openUrl = String(body.url || "");
-        if (!openUrl) throw new BooeyError("BAD_REQUEST", "missing url");
-        return { ok: true, result: await registry.resolve(body.browser).openTab(openUrl) };
-      },
-    ],
-    [
-      "close",
-      async (body) => {
-        const tab = await registry.tab(body.browser, body.tabId);
-        await tab.browser.closeTab(tab);
-        return { ok: true };
-      },
-    ],
-    [
-      "activate",
-      async (body) => {
-        const tab = await registry.tab(body.browser, body.tabId);
-        return { ok: true, result: await tab.browser.activateTab(tab, body.focus === true) };
-      },
-    ],
-  ]);
-
   /** One tab's view for L3 (daemon/act.ts): the few Tab operations it uses. */
   function actTab(tab: Tab): ActTab {
     return {
@@ -181,7 +132,11 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         connected: b.connected,
         tabs: b.tabs.size,
         attached: [...b.tabs.values()].filter((t) => t.attachment).map((t) => t.handle),
-        stats: b.info().stats,
+        stats: b.stats && {
+          matchedEvents: b.stats.matched,
+          filteredEvents: b.stats.filtered,
+          droppedEvents: b.stats.shed,
+        },
       })),
     };
   }
@@ -193,9 +148,6 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     const method = (req.method ?? "GET").toUpperCase();
     const path = url.pathname;
 
-    // Endpoints that don't target a specific browser.
-    if (method === "GET" && path === "/browsers")
-      return sendJson(res, 200, { browsers: registry.list() });
     if (method === "GET" && path === "/status") return sendJson(res, 200, status());
     if (method === "POST" && path === "/shutdown") {
       sendJson(res, 200, { ok: true });
@@ -204,19 +156,13 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       setTimeout(() => (opts.onShutdown ?? (() => void close()))(), 50);
       return;
     }
-
-    // GET endpoints take the browser selector and the tab from the query string.
-    const q = url.searchParams;
-    const tabQ = () => registry.tab(q.get("browser"), q.get("tabId"));
-    if (method === "GET" && path === "/tabs") {
-      const b: Browser = registry.resolve(q.get("browser"));
-      // fresh=0 reads the list the ext pushes on every tab change instead of
-      // asking it again: one fewer round trip on the hot find-the-tab path, at the
-      // cost of being up to one debounce interval stale.
-      return sendJson(res, 200, { tabs: await b.listTabs(q.get("fresh") !== "0") });
+    if (method === "POST" && path === "/run") {
+      const r = await runRequest(registry, await readBody(req));
+      return sendJson(res, r.http, r.body);
     }
     if (method === "GET" && path === "/events") {
-      const tab = await registry.tab(q.get("browser"), q.get("tab") ?? q.get("tabId"));
+      const q = url.searchParams;
+      const tab = await registry.tab(q.get("browser"), q.get("tab"));
       const filter = q.get("filter");
       const raw = q.get("cursor");
       const cursor = raw ? parseCursor(raw) : null;
@@ -243,76 +189,13 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       });
       return sendJson(res, 200, page);
     }
-    if (method === "GET" && path === "/sessions") {
-      const tab = await tabQ();
-      return sendJson(res, 200, { tabId: tab.id, sessions: tab.sessionList() });
-    }
-    if (method === "GET" && path === "/page") return sendJson(res, 200, (await tabQ()).page());
-    if (method === "GET" && path === "/events/subscribe") {
-      const tab = await tabQ();
-      return sendJson(res, 200, { tabId: tab.id, events: tab.attachment?.selectors ?? [] });
-    }
-
-    // POST endpoints take the browser selector and the tab from the body.
-    if (method === "POST") {
+    // L3 until U8 moves the heal into clients/ts/heal.ts.
+    if (method === "POST" && path === "/act") {
       const body = await readBody(req);
-      const tabOp = path.startsWith("/tabs/") ? TAB_OPS.get(path.slice("/tabs/".length)) : null;
-      if (tabOp) return sendJson(res, 200, await tabOp(body));
-      if (path === "/run") {
-        const r = await runRequest(registry, body);
-        return sendJson(res, r.http, r.body);
-      }
-      const tabB = () => registry.tab(body.browser, body.tabId);
-      if (path === "/attach") {
-        const result = await (await tabB()).attach(body.events ?? null);
-        return sendJson(res, 200, { ok: true, result });
-      }
-      if (path === "/events/subscribe") {
-        if (!Array.isArray(body.events))
-          throw new BooeyError("BAD_REQUEST", "events must be an array");
-        const result = await (await tabB()).attach(body.events);
-        return sendJson(res, 200, { ok: true, result });
-      }
-      if (path === "/detach") {
-        await (await tabB()).detach();
-        return sendJson(res, 200, { ok: true });
-      }
-      if (path === "/send") {
-        const cdpMethod = String(body.method || "");
-        if (!cdpMethod) throw new BooeyError("BAD_REQUEST", "missing method");
-        // `ordered` overrides the classification in sched.ts: force a read to take
-        // the tab exclusively, or let a caller that knows better overlap something
-        // we default to serializing.
-        const order =
-          typeof body.ordered === "boolean" ? (body.ordered ? "exclusive" : "shared") : undefined;
-        // Per-command timeout. The daemon-wide default is deliberately generous;
-        // a caller that knows its command should be quick shouldn't have to wait
-        // out a 30s budget to find out the page is wedged.
-        const timeoutMs = typeof body.timeoutMs === "number" ? body.timeoutMs : undefined;
-        const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
-        // A page exception from Runtime.evaluate stays a success: Chrome answered,
-        // with exceptionDetails in the result. A CDP error is a 422 CDP_ERROR.
-        const result = await (await tabB()).cdp(cdpMethod, body.params, {
-          ...(order ? { order } : {}),
-          ...(timeoutMs === undefined ? {} : { timeoutMs }),
-          ...(sessionId ? { sessionId } : {}),
-        });
-        return sendJson(res, 200, { ok: true, result });
-      }
-      if (path === "/events/clear") {
-        (await tabB()).attachment?.log.clear();
-        return sendJson(res, 200, { ok: true });
-      }
-      if (path === "/snapshot") {
-        const result = await (await tabB()).snapshot(snapshotOpts(body));
-        return sendJson(res, 200, { ok: true, result });
-      }
-      if (path === "/act") {
-        if (!Array.isArray(body.actions))
-          throw new BooeyError("BAD_REQUEST", "actions must be an array");
-        const tab = actTab(await registry.tab(body.browser, body.tab ?? body.tabId));
-        return sendJson(res, 200, { ok: true, result: { results: await act(tab, body.actions) } });
-      }
+      if (!Array.isArray(body.actions))
+        throw new BooeyError("BAD_REQUEST", "actions must be an array");
+      const tab = actTab(await registry.tab(body.browser, body.tab));
+      return sendJson(res, 200, { ok: true, result: { results: await act(tab, body.actions) } });
     }
 
     throw new BooeyError("NOT_FOUND", `no route ${method} ${path}`);
