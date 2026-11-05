@@ -1,4 +1,4 @@
-// Calibrate the 2.5-level fuzzy relocation (daemon/page-model.ts) on realistic
+// Calibrate the fuzzy level of the heal (clients/ts/heal.ts locate) on realistic
 // "page redesign" mutations, so the thresholds (minScore 0.72 / minMargin 0.12)
 // and weights rest on measured numbers, not a guess (design doc §6.2).
 //
@@ -12,29 +12,18 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
+import { locate } from "../clients/ts/heal.ts";
 import { buildPageModel } from "../daemon/page/capture.ts";
-import { fingerprintOf, fuzzyRelocate, nodeRecords } from "../daemon/page-model.ts";
+import { fingerprintOf } from "../daemon/page/refs.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SWEEP = process.argv.includes("--sweep");
 
 // ---- a synthetic "before" page: unique products + some ambiguous repeats ----
 
-function node(id, tag, role, name, attrs, xp) {
-  return {
-    id,
-    parent: null,
-    tag,
-    role,
-    name,
-    attrs,
-    rect: [0, 0, 20, 20],
-    vis: true,
-    int: role !== "",
-    xp,
-    elementHash: `h-${id}`,
-    parentBranchHash: `p-${id}`,
-  };
+/** A fingerprint with an id for the ground truth, and whether it is an action target. */
+function node(id, tag, role, name, attrs, tagPath) {
+  return { id, tag, role, name, attrs, tagPath, int: role !== "" };
 }
 
 function syntheticPage() {
@@ -48,13 +37,13 @@ function syntheticPage() {
         "link",
         label,
         { href: `/${i}`, class: "nav-item" },
-        `/html[1]/body[1]/nav[1]/a[${i + 1}]`,
+        "/html/body/nav/a",
       ),
     );
   }
   // a product grid — unique product names, but every row's buttons repeat (ambiguous)
   for (let r = 0; r < 8; r++) {
-    const base = `/html[1]/body[1]/main[1]/div[${r + 1}]`;
+    const base = "/html/body/main/div";
     nodes.push(
       node(
         `title-${r}`,
@@ -62,7 +51,7 @@ function syntheticPage() {
         "link",
         `无线蓝牙耳机 Pro ${r + 1} 代`,
         { href: `/p/${r}`, class: "product-title" },
-        `${base}/a[1]`,
+        `${base}/a`,
       ),
     );
     nodes.push(
@@ -72,7 +61,7 @@ function syntheticPage() {
         "button",
         "加入购物车",
         { id: `add-${r}`, type: "button", class: "btn btn-primary" },
-        `${base}/button[1]`,
+        `${base}/button`,
       ),
     );
     nodes.push(
@@ -82,7 +71,7 @@ function syntheticPage() {
         "button",
         "立即购买",
         { id: `buy-${r}`, type: "submit", class: "btn btn-accent" },
-        `${base}/button[2]`,
+        `${base}/button`,
       ),
     );
   }
@@ -94,7 +83,7 @@ function syntheticPage() {
       "textbox",
       "搜索商品",
       { id: "search", type: "search", placeholder: "搜索商品" },
-      "/html[1]/body[1]/header[1]/input[1]",
+      "/html/body/header/input",
     ),
   );
   nodes.push(
@@ -104,7 +93,7 @@ function syntheticPage() {
       "button",
       "搜索",
       { id: "do-search", type: "submit", class: "search-btn" },
-      "/html[1]/body[1]/header[1]/button[1]",
+      "/html/body/header/button",
     ),
   );
   return { nodes };
@@ -120,13 +109,13 @@ function churnClass(cls) {
     .map((c) => `${c.replace(/-/g, "_")}__${HASH()}`)
     .join(" ");
 }
-function wrapXp(xp) {
-  // insert a wrapper <div> just under <body> — the most common redesign shape
-  return xp.replace("/body[1]/", "/body[1]/div[1]/");
+function wrap(tagPath) {
+  // insert a wrapper <div> just under <body>, the most common redesign shape
+  return tagPath.replace("/body/", "/body/div/");
 }
-function bumpIndex(xp) {
-  // a sibling was inserted before it: the last [n] grows
-  return xp.replace(/\[(\d+)\](?!.*\[\d+\])/, (_, n) => `[${Number(n) + 1}]`);
+function rewrap(tagPath) {
+  // the element's own parent became a <section>
+  return tagPath.replace(/\/(\w+)\/(\w+)$/, "/section/$2");
 }
 
 const PROFILES = ["light", "light", "medium", "medium", "heavy", "replaced"]; // ~weights
@@ -140,7 +129,6 @@ function redesign(before) {
     const profile = PROFILES[k++ % PROFILES.length];
     const a = structuredClone(n);
     a.id = `a-${n.id}`;
-    a.elementHash = `h2-${n.id}`;
     if (profile === "replaced") {
       // the element is gone / replaced by something unrelated → correct answer is abstain
       a.tag = "div";
@@ -148,13 +136,13 @@ function redesign(before) {
       a.name = "";
       a.int = false;
       a.attrs = { class: churnClass("placeholder") };
-      a.xp = wrapXp(n.xp);
+      a.tagPath = wrap(n.tagPath);
       after.push(a);
       truth.set(n.id, null);
       continue;
     }
     if (n.attrs.class) a.attrs.class = churnClass(n.attrs.class);
-    if (profile === "medium" || profile === "heavy") a.xp = bumpIndex(wrapXp(n.xp));
+    if (profile === "medium" || profile === "heavy") a.tagPath = rewrap(wrap(n.tagPath));
     if (profile === "heavy") {
       delete a.attrs.id; // id dropped
       if (a.name) a.name = `${a.name} `; // a trailing-space tweak
@@ -179,17 +167,19 @@ function measure(before, afterSnap, opts) {
   let abstainWithTarget = 0; // a valid target existed but fuzzy gave up (→ LLM)
   let abstainCorrect = 0; // no valid target and fuzzy correctly gave up
   let targets = 0; // cases that had a valid target
+  // The daemon offers only nodes that can carry a ref (snap --fp).
+  const candidates = afterNodes.filter((n) => n.int);
   for (const n of before.nodes) {
     if (!n.int) continue; // only action targets
     const want = truth.get(n.id);
     if (want != null) targets++;
-    const m = fuzzyRelocate(fingerprintOf(n), afterNodes, opts);
-    if (!m) {
+    const m = locate(n, candidates, opts);
+    if ("reason" in m) {
       if (want == null) abstainCorrect++;
       else abstainWithTarget++;
       continue;
     }
-    if (m.node.id === want) correct++;
+    if (candidates[m.index].id === want) correct++;
     else wrong++;
   }
   const relocated = correct + wrong;
@@ -214,10 +204,13 @@ function realSnapshots() {
     .filter((f) => f.endsWith(".json.gz"))
     .map((f) => {
       const rec = JSON.parse(gunzipSync(readFileSync(resolve(dir, f))).toString());
-      return {
-        name: f,
-        nodes: nodeRecords(buildPageModel({ main: rec.main, oopifs: [], metrics })),
-      };
+      const model = buildPageModel({ main: rec.main, oopifs: [], metrics });
+      const nodes = model.nodes.flatMap((n, i) =>
+        n.tag === "#text"
+          ? []
+          : [{ id: String(i), ...fingerprintOf(model, i), int: n.interactive || !!n.landmark }],
+      );
+      return { name: f, nodes };
     })
     .filter((s) => s.nodes.length > 0 && s.nodes.length <= 500);
 }

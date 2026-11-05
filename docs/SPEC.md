@@ -302,7 +302,7 @@ without an `id`.
 // pushes (no corresponding request)
 { type: "hello", version: 8, browser, label, tabs, attached }
 { type: "event", tab, method, params, session? }   // session ⇒ from an OOPIF/worker
-{ type: "tabs", tabs: [{ tab, url, title, status }] }  // the full list, debounced; on url/title/status change
+{ type: "tabs", tabs: [{ tab, url, title, status, active }] }  // the full list, debounced; on url/title/status/active change
 { type: "detached", tab, reason }
 { type: "pong", stats: { matched, filtered, shed } }
 ```
@@ -358,8 +358,7 @@ Three mechanisms keep the MV3 service worker up. The last is the weakest:
 
 ## Caller ↔ daemon (HTTP)
 
-The whole surface is four routes, and one more until the L3 heal moves into the
-client (U8):
+The whole surface is four routes:
 
 ```
 POST /run      {browser?, tab?, script? | steps?, timeoutMs?, maxOut?}
@@ -370,9 +369,6 @@ GET  /status   → { version, protocol, port, boot,
                    browsers:[{id, label, connected, tabs, attached:[handle], stats}] }
 POST /shutdown → { ok: true }
 WS   /ext      extensions only (see daemon ↔ ext)
-
-POST /act      {browser?, tab, actions:[{ref?, method, args?, elementHash?, fingerprint?}]}
-                 → { ok: true, result:{ results:[ActionResult] } }        (until U8)
 ```
 
 Every other capability is a `/run` command: tab operations are `tabs`, `tab`,
@@ -384,7 +380,7 @@ step; a screenshot is `shot`. Any other path is 404 `NOT_FOUND`.
 (the tab may be moments old); a tab still unknown, or an unknown handle, is 404
 `UNKNOWN_TAB`. No route answers a zero-filled body for a tab that does not exist.
 
-**Attach on first use.** `/run`, `/act` and `/events` attach an unattached tab
+**Attach on first use.** `/run` and `/events` attach an unattached tab
 first (one round trip, the base subscription). A command that Chrome answers with
 "Debugger is not attached" never reached the page (the debugger went away and no
 `detached` push said so yet), so the daemon re-attaches and sends it once more: a
@@ -417,8 +413,8 @@ attachment.
 ```
 POST /run {browser?, tab?, script? | steps?, timeoutMs?, maxOut?}
   → RunResult { ok, steps: [StepOutcome], tab: TabSummary | null, text }
-StepOutcome = {i, line, cmd, ok: true, ms, result} | {i, line, cmd, ok: false, ms, error}
-            | {i, line, cmd, skipped: true}
+StepOutcome = {i, line, cmd, step, ok: true, ms, result} | {i, line, cmd, step, ok: false, ms, error}
+            | {i, line, cmd, step, skipped: true}
 ```
 
 The agent's main path: a short script, one command per line, run in order
@@ -678,8 +674,8 @@ not move them (measured on Chromium). A child document's bounds are shifted by i
 host's content box into the main document's space. A node is in the viewport when
 its box meets the `Page.getLayoutMetrics` layout viewport.
 
-The `snap [ref] [--all] [--max N] [-i] [--new]` step captures, renders, and
-records the refs it shows. Its result:
+The `snap [ref] [--all] [--max N] [-i] [--new] [--fp]` step captures, renders, and
+records the refs it shows (`--fp`: see Heal). Its result:
 
 ```jsonc
 {
@@ -775,30 +771,16 @@ The table is per tab and outlives attachments (see Reconnect): after a detach an
 a re-attach, a ref of a document that is still loaded works again. It keeps the
 newest 20000 refs.
 
-## Actions (L3)
+## Input
 
-> **L3 is the optional top layer.** To read data, use L1 (`send` / `evalFn`) and
-> L2 (`snapshot`); L3 adds nothing there. L3 pays off for one pattern only: **the
-> same action task, run repeatedly, that must survive a site redesign.** Its value
-> is the heal and the cache migration below, not the action vocabulary
-> (an agent can click through L1 `Input.dispatchMouseEvent`). A read-only or
-> one-shot consumer never needs to call `/act`.
-
-`POST /act` runs a batch of actions. An action names its element in one of two ways:
-
-- `{ref, method, args?}`: a ref a snapshot of the page as it is now showed (see
-  Refs). This is how an agent acts on what it just read.
-- `{method, args?, elementHash, fingerprint?}`: a cached action being replayed. A
-  ref lives only as long as its document, so a cache stores the element's identity
-  instead, from an earlier result's `target`.
-
-`press` may name neither; it then goes to whatever has focus. The method vocabulary
-is closed: `click / fill / type / press / scrollTo / selectOption / hover /
-doubleClick`. A batch that names any other method, or an element method with no
-element, is a 400 `BAD_REQUEST`, and the daemon runs none of its actions.
+An action step (`click`, `hover`, `fill`, `type`, `press`, `select`, `check`,
+`uncheck`, `scroll`) names its element by a ref a snapshot of the page as it is
+now showed (see Refs); `press`, `type` without a ref, and `scroll up|down` go to
+whatever has focus or to the page.
 
 **Input is node-addressed** (`daemon/page/input.ts`). A pointer action
-(`click`, `doubleClick`, `hover`) calls `DOM.scrollIntoViewIfNeeded` and
+(`click`, `click --double`, `hover`, and the click of `check` / `uncheck`) calls
+`DOM.scrollIntoViewIfNeeded` and
 `DOM.getContentQuads` with the element's backendNodeId on its own session, takes
 the centre of the first quad with area, adds the host iframe's content-box origin
 for an out-of-process frame, and hit-tests that point with `DOM.getNodeForLocation`.
@@ -817,76 +799,82 @@ no longer connected, is `STALE_REF`; one that is connected but not rendered is
 `NOT_INTERACTABLE`.
 
 - `fill` scrolls the element into view, focuses it (`DOM.focus`), selects what it
-  holds, and types `args[0]` with `Input.insertText` (an empty string deletes).
-- `type` focuses the element when one is named and inserts `args[0]`.
-- `press` sends full key events for `args[0]`: a named key (`Enter`, `Escape`,
+  holds, and types the text with `Input.insertText` (an empty string deletes).
+- `type` focuses the element when one is named and inserts the text.
+- `press` sends full key events: a named key (`Enter`, `Escape`,
   `Tab`, `Backspace`, `Delete`, `Space`, the arrows, `Home`, `End`, `PageUp`,
   `PageDown`, `F1`–`F12`) or one character, after `+`-joined modifiers (`Control`,
   `Shift`, `Alt`, `Meta`): `Control+A`, `Shift+Tab`. A chord with `Control`, `Alt`
   or `Meta` carries no text. An unknown key is a 400.
-- `selectOption` picks the option whose value is `args[0]`, else whose label is,
-  and fires `input` and `change`. No such option is `NOT_INTERACTABLE`.
-- `scrollTo` scrolls the element into view.
+- `select` picks the option whose value matches, else whose label does, and
+  fires `input` and `change`. No such option is `NOT_INTERACTABLE`.
+- `scroll <ref>` scrolls the element into view.
 
 `attach` turns on `Emulation.setFocusEmulationEnabled`, so a background tab takes
 input as a focused one does.
 
-**The heal (cached actions).** For an action with `elementHash`, the daemon takes a
-fresh capture of the whole page (design doc §6.2):
-
-```
-1.  exactly one element has the elementHash          → act on it        zero LLM
-2.  else fuzzy-match the fingerprint (similarity)    → act on it        ★ zero LLM
-3.  else                                             → needsInference   one LLM (caller re-infers)
-```
-
-The element found becomes a ref like any a snapshot showed, and the action goes
-through the same node-addressed input. Identical twins share a hash, so level 1
-accepts only a unique match. Level 2 scores every visible or interactive node
-against the fingerprint `{tag, role, name, attrs, tagPath, parentBranchHash}`
-(Sørensen–Dice on name, attrs, and tag path, weighted toward the name and the
-stable attrs) and uses the top match only when it clears `0.72` **and** leads the
-runner-up by `0.12`. To click the wrong element is not reversible, so an unclear
-match defers to the LLM instead of a guess.
-
-The heal's identity fields come from the element's `NodeRecord`:
+**What an action reports.** `target` (when it named an element) is the element's
+ref and fingerprint, read from what the snapshot showed:
 
 ```jsonc
 {
+  "ref": "e52",
   "tag": "button", "role": "button", "name": "加入购物车",
-  "attrs": { "id": "add-cart", "type": "submit" },  // whitelist
-  "tagPath": "/html/body/div/button",  // tags from the root, through shadow roots and child documents
-  "elementHash": "9f3a…",      // sha256(tagPath|sortedAttrs|name) first 16 hex
-  "parentBranchHash": "7c2b…"  // sha256(tagPath) first 16 hex
+  "attrs": { "id": "add-cart", "type": "submit" },  // the identity whitelist
+  "tagPath": "/html/body/div/button"  // tags from the root, through shadow roots and child documents
 }
 ```
 
-`elementHash` is the stable identity (design doc §5.3c), cut to the first 16 hex
-characters of a sha256. The `class` attribute is first filtered through the 20
-dynamic-state substrings (`hover`/`focus`/`loading`/…), so page-state churn does
-not change it. Both hashes follow browser-use's `compute_stable_hash` /
-`parent_branch_hash`.
+Each step outcome also carries `step`, the step as parsed, so a caller can replay
+it.
 
-**Results.** The daemon runs the actions in order and stops at the first that does
-not succeed. `result.results` holds one entry per requested action, in request
-order: `{ok, method, target?, healed?, healMethod?, score?, relocated?,
-needsInference?, skipped?, error?}`. `target` (on every action that named an
-element) is `{ref, elementHash, fingerprint}`: what the action landed on, and the
-identity a caller stores to replay it. `healed: true` with `healMethod: "fuzzy"`
-and `score` marks a level-2 heal; `relocated` then carries the element's new
-identity `{elementHash, fingerprint}`, which the caller writes back so the identity
-migrates with the site. `needsInference` marks level 3. Every action after one
-that did not succeed gets `{ok: false, skipped: true, error}`.
+## Heal (L3, in the client)
 
-An action that fails with an error code (`UNKNOWN_REF`, `STALE_REF`,
-`NOT_INTERACTABLE`, `CDP_ERROR`, `TAB_DETACHED`, …) ends the request with that
-code's status.
-The error body also carries `results` for the actions that ran before it. So a
-navigating click followed by an action on a ref from the old page answers 409
-`STALE_REF` with the click's result in `results`.
+> **L3 is the optional top layer.** To read data, use `/run` (`get`, `eval`,
+> `snap`, `net`); L3 adds nothing there. It pays off for one pattern only: **the
+> same action task, run repeatedly, that must survive a site redesign.** A
+> read-only or one-shot consumer never needs it.
 
-The LLM side (`observe`/`extract`) is the caller's: the daemon supplies the
-snapshot and the heal; it does not call an LLM.
+The heal is client code (`clients/ts/heal.ts`, imported as `@wuwe1/booey/heal`)
+on top of `/run`. The daemon supplies the fingerprints and acts on refs; it
+never hashes, scores, or caches a fingerprint, and it calls no LLM.
+
+`snap --fp` (`fp: true`) adds `refs: [{ref, tag, role, name, attrs, tagPath}]`
+to the result: every node in the scope that can carry a ref (interactive, or a
+landmark), out-of-process frames included, whatever the text budget kept, and
+each is shown, so it resolves like a ref in the text. The whole set matters: a
+twin the budget left out would make a match look unique.
+
+`record(run)` turns a run's successful action steps into cache entries
+`{step, fp}`: the step without its ref, and the fingerprint of its `target` (null
+for a step that named no element). A cache never holds refs; a ref dies with its
+document.
+
+`replay(tab, cached)` runs the entries in order. For each element it reads the
+page's fingerprints with one `snap --interactive --fp`, taken again after any
+step whose receipt does not say "settled, no navigation, DOM unchanged" (that
+step may have brought the next element in), and finds the element:
+
+```
+1.  exactly one element has the same elementHash   → act on its ref       zero LLM
+2.  else one clear fuzzy winner                    → act on it, migrated  zero LLM
+3.  else                                           → needsInference       the caller re-infers
+```
+
+`elementHash` is sha256 of the tag path, the sorted attributes (the `class`
+filtered through 20 dynamic-state substrings such as `hover` / `focus` /
+`loading`) and the name, first 16 hex characters: browser-use's
+`compute_stable_hash`. Identical twins share it, so level 1 takes only a unique
+match and two or more stop at level 3. Level 2 scores every candidate
+(Sørensen–Dice on name, attrs and tag path, weighted toward the name and a
+stable `id`) and acts only when the best clears `0.72` **and** leads the next by
+`0.12` (`npm run calibrate` measures both). To click the wrong element is not
+reversible, so an unclear match never acts.
+
+The result is `{ok, needsInference, migrated, actions, results, stopped?}`.
+`actions` is the cache with each acted element's fingerprint as found now; when
+`migrated`, the caller writes it back, so the next replay hits exactly. A step
+that fails stops the replay with `ok: false` and its run last in `results`.
 
 ## Idempotency
 
@@ -937,10 +925,10 @@ cannot disagree.
 | `NOT_FOUND` | 404 | unknown path; a snapshot `scope` not on the page | |
 | `UNKNOWN_BROWSER` | 404 | selector matched no browser | |
 | `UNKNOWN_TAB` | 404 | no tab with that id or handle, or it closed | |
-| `UNKNOWN_REF` | 404 | `/act` ref malformed, or no snapshot of the tab showed it | |
+| `UNKNOWN_REF` | 404 | a ref no snapshot of the tab showed | |
 | `TAB_DETACHED` | 409 | debugger taken away (DevTools opened, tab closed) | ✓ |
-| `STALE_REF` | 409 | `/act` ref whose document navigated, or whose node is gone | |
-| `NOT_INTERACTABLE` | 409 | `/act` element has no box, is covered, or has no such option | ✓ |
+| `STALE_REF` | 409 | a ref whose document navigated, or whose node is gone | |
+| `NOT_INTERACTABLE` | 409 | an action's element has no box, is covered, or has no such option | ✓ |
 | `TAB_BUSY` | 409 | another run held the tab past `BOOEY_LEASE_WAIT_MS` | ✓ |
 | `DEBUGGER_BUSY` | 409 | Chrome refused the attach and the session is not ours | |
 | `NO_DIALOG` | 409 | `/run` `dialog` with no JS dialog open | |
@@ -994,7 +982,7 @@ await tab.do({ cmd: "click", ref: "e52" });   // throws BooeyError on failure
 - `BooeyTab`: `handle`, `info` (the latest `TabSummary` a result gave for it),
   `run`, `do<S>(step)` (resolves with `ResultOf<S>`, the step's typed result;
   throws `BooeyError` with the step's `code`, `retriable`, `status` and the
-  `run`), `snap({ref?, max?, all?, interactive?, new?})`, `eval(fn, ...args)` or
+  `run`), `snap({ref?, max?, all?, interactive?, new?, fp?})`, `eval(fn, ...args)` or
   `eval(expression)` (the function ships as source with JSON args; a page
   exception throws `PAGE_ERROR`), `capture(urlRe, during, {idleCapMs?})` (runs
   `during`, waits for network idle, and returns every finished response matching
@@ -1002,14 +990,11 @@ await tab.do({ cmd: "click", ref: "e52" });   // throws BooeyError on failure
   cursor?})`: an async iterator over long-polled `GET /events` that yields
   `{gap: "truncated"}` or `{gap: "reset"}` before the events after a loss, so a
   loss never looks like silence.
-- L3 until U8: `act(tab, drafts)` posts to `/act`; `new BooeyAgent(tab, {llm,
-  cache})` runs the self-maintaining loop (snapshot → infer → act → heal →
-  migrate cache) with your LLM and cache injected. `do(instruction)` keys the
-  cache on `cacheKey(normalizeUrl(url), instruction)`; the cache holds element
-  identities, never refs. A hit replays with no LLM, and a `relocated` result
-  migrates the cache in place; a miss (or `needsInference`) takes a `snap`, calls
-  `llm.infer({instruction, text, url, snapshot})`, acts, and writes back each
-  action's `target`.
+- `activate({focus?})` selects the tab in its window.
+- L3 is a separate entry, `@wuwe1/booey/heal` (`clients/ts/heal.ts`): `record(run)`,
+  `replay(tab, cached, {minScore?, minMargin?})`, `elementHash(fp)`, and the scorer
+  (`scoreFingerprint`, `locate`). See Heal. The LLM and the cache are the
+  caller's; the module holds neither.
 
 ### Embedding the daemon
 
@@ -1035,6 +1020,7 @@ port. `daemon/server.ts` is the thin standalone entry built on this.
 booey/
 ├── docs/SPEC.md          # this file
 ├── clients/ts/index.ts   # supported typed client (published as the package root)
+├── clients/ts/heal.ts    # L3 heal: replay / record, elementHash, fuzzy scorer (@wuwe1/booey/heal)
 ├── daemon/
 │   ├── wire.ts           # the daemon ↔ ext wire union, PROTOCOL_VERSION, filter + error classifier
 │   ├── errors.ts         # ERRORS (code → status, retriable) + BooeyError
@@ -1045,13 +1031,10 @@ booey/
 │   ├── events.ts         # EventLog: ring + generation cursors (reset / truncated) + long-poll readEvents; Pulse; NetTracker
 │   ├── page/capture.ts   # captureSnapshot per renderer (+ OOPIF fan-out) → PageModel: roles, names
 │   ├── page/render.ts    # PageModel → agent text: refs, viewport first, budget, scope, new
-│   ├── page/refs.ts      # RefTable: refs pinned to the shown document; UNKNOWN_REF / STALE_REF
+│   ├── page/refs.ts      # RefTable: refs pinned to the shown document; UNKNOWN_REF / STALE_REF; Fingerprint
 │   ├── page/input.ts     # node-addressed input: quads, OOPIF offset, hit test, keys
 │   ├── page/settle.ts    # PageWatch (load, navigations, requests, dialog) + settleAfter / waitIdle
 │   ├── page/wait.ts      # wait conditions: page-side WAIT_FN (text, element shown), `until` on events, response match
-│   ├── page-model.ts     # PageModel → NodeRecord (tagPath, elementHash) for the heal; fuzzy relocate
-│   ├── actions.ts        # the closed action vocabulary + action/result types
-│   ├── act.ts            # /act: resolve ref or heal a cached identity, then page/input.ts
 │   ├── run/              # /run: ast.ts (Step), commands.ts (COMMAND_SPECS), parse.ts, exec.ts (EXEC), run.ts
 │   ├── create.ts         # createDaemon(): embeddable daemon (router + WS + heartbeat)
 │   ├── server.ts         # standalone entry: port/signals/exit over createDaemon

@@ -112,9 +112,9 @@ ok("tarball ships the SPEC", listed.includes("package/docs/SPEC.md"));
 ok("tarball ships NO .ts sources", !listed.some((f) => f.endsWith(".ts") && !f.endsWith(".d.ts")));
 
 // 3b. the published types never reach `ws`: a strict consumer without @types/ws
-//     would fail to compile (it did, once). Walk index.d.ts's import closure.
+//     would fail to compile (it did, once). Walk the client entries' import closure.
 const seen = new Set();
-const pending = [resolve(installed, "dist/clients/ts/index.d.ts")];
+const pending = ["index", "heal"].map((f) => resolve(installed, `dist/clients/ts/${f}.d.ts`));
 const wsIn = [];
 while (pending.length) {
   const f = pending.pop();
@@ -127,7 +127,7 @@ while (pending.length) {
   }
 }
 ok(
-  `the client's .d.ts closure (${seen.size} files) never imports ws`,
+  `the client's .d.ts closure, heal included (${seen.size} files), never imports ws`,
   seen.size > 1 && wsIn.length === 0,
   wsIn.join(", "),
 );
@@ -149,6 +149,24 @@ ok(
   "import from node_modules works",
   imported.status === 0 && imported.stdout.includes("import-ok"),
   imported.stderr.trim().split("\n")[0],
+);
+const healImport = spawnSync(
+  process.execPath,
+  [
+    "--input-type=module",
+    "-e",
+    `import { record, replay, elementHash } from "${PKG_NAME}/heal";
+     if (typeof replay !== "function" || typeof record !== "function") throw new Error("no heal");
+     const h = elementHash({ tag: "a", role: "link", name: "x", attrs: {}, tagPath: "/html/body/a" });
+     if (!/^[0-9a-f]{16}$/.test(h)) throw new Error("bad hash " + h);
+     console.log("heal-ok");`,
+  ],
+  { cwd: consumer, encoding: "utf8" },
+);
+ok(
+  "the heal subpath imports from node_modules",
+  healImport.status === 0 && healImport.stdout.includes("heal-ok"),
+  healImport.stderr.trim().split("\n")[0],
 );
 
 // 5. the CLI, run from inside node_modules, finds the daemon and the extension

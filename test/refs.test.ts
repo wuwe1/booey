@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildPageModel } from "../daemon/page/capture.ts";
 import { parseChord } from "../daemon/page/input.ts";
-import { type RefIdentity, RefTable } from "../daemon/page/refs.ts";
+import { RefTable } from "../daemon/page/refs.ts";
 import { captureSnapshotOf } from "../daemon/test-mock-snapshot.ts";
 
 const VIEWPORT = { w: 1280, h: 720, scrollX: 0, scrollY: 0, contentH: 720 };
@@ -39,23 +39,11 @@ function model() {
   return buildPageModel({ main: raw, oopifs: [], metrics: VIEWPORT });
 }
 
-const ID: RefIdentity = {
-  elementHash: "0123456789abcdef",
-  fingerprint: {
-    tag: "button",
-    role: "button",
-    name: "Go",
-    attrs: {},
-    tagPath: "",
-    parentBranchHash: "",
-  },
-};
-
 function shown(table: RefTable, loaders: Record<string, string>) {
   const m = model();
   const pins = table.pins(new Map(table.frames), loaders);
   const buttons = m.nodes.flatMap((n, i) => (n.tag === "button" ? [i] : []));
-  table.remember(m, pins, buttons, new Map(buttons.map((i) => [i, ID])));
+  table.remember(m, pins, buttons);
   return m;
 }
 
@@ -69,13 +57,19 @@ const codeOf = (fn: () => unknown): string => {
 };
 const noSession = () => null;
 
-test("a shown ref resolves to its backendNodeId", () => {
+test("a shown ref resolves to its backendNodeId, with the fingerprint it was shown with", () => {
   const t = new RefTable();
   shown(t, { MAIN: "L1" });
   const r = t.resolve("e5", noSession);
   assert.equal(r.node, 5);
   assert.equal(r.session, null);
-  assert.equal(r.id.elementHash, ID.elementHash);
+  assert.deepEqual(r.fp, {
+    tag: "button",
+    role: "button",
+    name: "Go",
+    attrs: {},
+    tagPath: "/html/body/button",
+  });
 });
 
 test("a ref no snapshot showed, or a malformed one, is UNKNOWN_REF", () => {
@@ -122,14 +116,7 @@ test("refs are pinned to the document before the capture, not after", () => {
   const m = model();
   const pins = t.pins(new Map(t.frames), { MAIN: "L1" });
   t.frameNavigated("MAIN", "L2");
-  t.remember(m, pins, [m.nodes.findIndex((n) => n.tag === "button")], new Map());
-  assert.equal(
-    codeOf(() => t.resolve("e4", noSession)),
-    "UNKNOWN_REF",
-    "no identity, no entry",
-  );
-  const i = m.nodes.findIndex((n) => n.tag === "button");
-  t.remember(m, pins, [i], new Map([[i, ID]]));
+  t.remember(m, pins, [m.nodes.findIndex((n) => n.tag === "button")]);
   assert.equal(
     codeOf(() => t.resolve("e4", noSession)),
     "STALE_REF",
@@ -144,7 +131,7 @@ test("an out-of-process ref needs its frame's live session", () => {
   const m = model();
   for (const node of m.nodes) Object.assign(node, { frame: n, frameId: "TGT" });
   const i = m.nodes.findIndex((x) => x.tag === "button");
-  t.remember(m, new Map([["TGT", "LF"]]), [i], new Map([[i, ID]]));
+  t.remember(m, new Map([["TGT", "LF"]]), [i]);
   assert.equal(t.resolve("f1e4", () => "SESS").session, "SESS");
   assert.equal(
     codeOf(() => t.resolve("f1e4", noSession)),

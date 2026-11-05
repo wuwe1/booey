@@ -46,10 +46,16 @@ import {
   loadersOf,
   type PageModel,
 } from "./page/capture.ts";
-import { parseRef, type RefIdentity, RefTable } from "./page/refs.ts";
-import { findLines, render } from "./page/render.ts";
+import {
+  type Fingerprint,
+  fingerprintOf,
+  parseRef,
+  type Ref,
+  RefTable,
+  refOf,
+} from "./page/refs.ts";
+import { findLines, type Rendered, render } from "./page/render.ts";
 import { dialogOpenError, PAGE_EXPR, PageWatch } from "./page/settle.ts";
-import { fingerprintOf, nodeRecords, type Snapshot } from "./page-model.ts";
 import type { TabHandle } from "./run/ast.ts";
 import {
   ANSWERS_DURING_DIALOG,
@@ -153,6 +159,23 @@ export interface SnapshotOpts {
   interactive?: boolean;
   /** Only nodes absent from the previous snapshot of their document. */
   new?: boolean;
+  /**
+   * Also show every node that can carry a ref in the scope (interactive, or a
+   * landmark), whatever the text budget kept, each with its fingerprint. A heal
+   * needs the whole set: a twin the budget left out would make a match look unique.
+   */
+  fp?: boolean;
+}
+
+/** What a `snap` answers. */
+export interface Snapshot {
+  url: string;
+  title: string;
+  viewport: PageModel["viewport"];
+  text: string;
+  cut: Rendered["cut"];
+  /** With `fp`. */
+  refs?: Array<{ ref: Ref } & Fingerprint>;
 }
 
 /** What `find` answers. */
@@ -163,7 +186,7 @@ export interface Found {
 }
 
 /** A capture, and the documents its refs are pinned to (see RefTable.pins). */
-export interface Captured {
+interface Captured {
   model: PageModel;
   pins: Map<string, string>;
 }
@@ -214,6 +237,13 @@ function budget(timeoutMs: number | undefined): number {
   return timeoutMs != null && Number.isFinite(timeoutMs) && timeoutMs > 0
     ? timeoutMs
     : CMD_TIMEOUT_MS;
+}
+
+/** Whether node `i` is `scope` or inside it. */
+function within(model: PageModel, i: number, scope: number | undefined): boolean {
+  if (scope === undefined) return true;
+  for (let k = i; k >= 0; k = model.nodes[k]!.parent) if (k === scope) return true;
+  return false;
 }
 
 /** The model index a scope ref names; 404 when that element is not on the page. */
@@ -637,15 +667,22 @@ export class Tab {
       all: opts.all === true,
       interactive: opts.interactive === true,
     });
-    this.remember(model, pins, r.shown);
+    const listed = opts.fp
+      ? model.nodes.flatMap((n, i) =>
+          (n.interactive || n.landmark) && within(model, i, scope) ? [i] : [],
+        )
+      : [];
+    this.refs.remember(model, pins, [...r.shown, ...listed]);
     this.refs.markSeen(model, pins);
     return {
       url: model.url,
       title: model.title,
       viewport: model.viewport,
-      frames: model.frames.map((f) => ({ ordinal: f.ordinal, url: f.url })),
       text: r.text,
       cut: r.cut,
+      ...(opts.fp
+        ? { refs: listed.map((i) => ({ ref: refOf(model.nodes[i]!), ...fingerprintOf(model, i) })) }
+        : {}),
     };
   }
 
@@ -653,15 +690,8 @@ export class Tab {
   async find(text: string, role: string | undefined, max: number | undefined): Promise<Found> {
     const { model, pins } = await this.capture();
     const r = findLines(model, text, role, max);
-    this.remember(model, pins, r.shown);
+    this.refs.remember(model, pins, r.shown);
     return { text: r.text, refs: r.shown.length, cut: r.cut };
-  }
-
-  private remember(model: PageModel, pins: Map<string, string>, shown: number[]): void {
-    const ids = new Map<number, RefIdentity>();
-    for (const rec of nodeRecords(model, new Set(shown)))
-      ids.set(rec.index, { elementHash: rec.elementHash, fingerprint: fingerprintOf(rec) });
-    this.refs.remember(model, pins, shown, ids);
   }
 
   private log(msg: string): void {

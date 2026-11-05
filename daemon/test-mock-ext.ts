@@ -169,6 +169,22 @@ const PAGES: Record<string, MockEl[]> = {
     },
     ADD_CART,
   ],
+  // The site was rebuilt: a new node with a churned class, and a promo beside it.
+  // Nothing hashes the same as before, but the button is still recognisably itself.
+  redesign: [
+    {
+      backend: 6,
+      attrs: { id: "promo", type: "button", class: "btn primary" },
+      name: "限时优惠",
+      rect: [120, 420, 96, 36],
+    },
+    {
+      backend: 14,
+      attrs: { id: "add-cart", type: "submit", class: "Button_root__x7f2 primary" },
+      name: "加入购物车",
+      rect: [120, 480, 96, 36],
+    },
+  ],
   // Nothing tells these apart, so they share an elementHash.
   twins: [twin(7, 300), twin(8, 340)],
   // Below the fold: acting on it needs a scroll, and a hit test in document coordinates.

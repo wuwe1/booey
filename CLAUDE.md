@@ -33,7 +33,7 @@ npm run gen / npm run gen:check                   # write / verify extension/wir
 npm run typecheck                                 # tsc --noEmit — strict; plus background.js against wire.ts
 npm run lint / npm run format                     # biome (lint / format)
 npm run build                                     # dist/ — publish-time only, never needed to develop
-npm run calibrate                                 # measure the 2.5-level fuzzy relocate (thresholds/weights)
+npm run calibrate                                 # measure heal.ts's fuzzy level (thresholds/weights)
 node test/record-capture.mjs                      # re-record test/fixtures/capture from real Chromium
 npm run bench -- --mode mock|real [--root dir]...  # cost per scenario (HTTP/WS counts, wall ms); see test/bench.mjs
 
@@ -58,8 +58,10 @@ you must build to test something, that is a defect in what you test.
 
 ```
 clients/ts/         the supported typed client — ships with the protocol, not vendored per
-                    consumer: booey() → run/tab/open/tabs/status, BooeyTab, auto-start,
-                    and the L3 act()/BooeyAgent over /act until U8. Node runs the .ts directly.
+                    consumer. Node runs the .ts directly.
+  index.ts         booey() → run/tab/open/tabs/status, BooeyTab, auto-start
+  heal.ts          L3 (`@wuwe1/booey/heal`): replay(tab, cached) / record(run), elementHash,
+                   the fuzzy scorer; on top of /run, never inside the daemon
 daemon/
   wire.ts          the daemon ↔ ext wire union (DaemonCmd, ExtMsg, WireResults, ExtErr),
                    PROTOCOL_VERSION, DEFAULT_PORT, matchesFilter, classifyChromeError
@@ -76,9 +78,6 @@ daemon/
   page/render.ts   PageModel → agent text: eNNN/f1eNNN refs, viewport first, budget, scope, new
   page/refs.ts     RefTable: refs pinned to the frame document that showed them (fail closed)
   page/input.ts    node-addressed input: quads + OOPIF offset + hit test, fill, KEY_TABLE
-  page-model.ts    PageModel → NodeRecord (tagPath, elementHash) for the heal; fuzzy relocate
-  actions.ts       the closed action vocabulary + action/result types
-  act.ts           /act over one tab's capabilities (ActTab): ref or heal → page/input.ts
   run/ast.ts       the /run vocabulary: Step union, StepResults (EXEC is typed by it), RunResult,
                    TabHandle, Status; no import reaches `ws`, so the client's .d.ts never does
   run/commands.ts  COMMAND_SPECS: one grammar entry per command (parse, JSON check, help)
@@ -104,8 +103,9 @@ scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail 
 tsconfig.extension.json  type-checks background.js (classic SW scripts) against wire.ts
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
-test/*.test.ts        unit tests (capture, page-model, refs, fuzzy, agent, create-daemon, wire-gen,
-                      events, reconcile, run-parse, port)
+test/*.test.ts        unit tests (capture, refs, heal, create-daemon, wire-gen, events, reconcile,
+                      run-parse, port)
+test/calibrate-fuzzy.mjs  precision/recall of heal.ts's fuzzy level on mutated pages (npm run calibrate)
 test/record-capture.mjs  records real Chromium capture output → test/fixtures/capture/*.json.gz
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
 test/bench.mjs        old-vs-new cost benchmark over any checkout; scenarios S1–S8 (fixtures in
@@ -126,10 +126,9 @@ dist/               build output, gitignored, publish only
   `tab.attachment = null` (`Tab.end`, the one way it ends). Do not add per-tab
   maps on the browser or a second cleanup path. The HTTP surface is four routes:
   `POST /run` (every command), `GET /events` (`tab=`), `GET /status`, `POST
-  /shutdown`, plus `POST /act` until U8 moves the heal into the client. Do not
-  add a route for a capability: add a /run command. A thrown `BooeyError`
+  /shutdown`. Do not add a route for a capability: add a /run command. A thrown `BooeyError`
   becomes its status and body.
-- **Attach on first use.** `Tab.cdp`, `snapshot`, `/act`, `/run`, and `/events` call
+- **Attach on first use.** `Tab.cdp`, `snapshot`, `/run`, and `/events` call
   `ensureAttached` (one shared attach, the base subscription). A `not_attached`
   answer means the command never reached the page, so `Tab.cdp` re-attaches and
   retries once. Never retry after a command reached the page.
@@ -241,11 +240,15 @@ dist/               build output, gitignored, publish only
   arithmetic sees it. Never drop either flag: lost events and silence must not
   look the same. `/events?wait=` parks on the log's own `Pulse` (it outlives a
   `PageWatch`, which a gap replaces); never turn it into a poll loop.
-- **L3 is the optional top layer, not the main path.** To read data, use `/run`
-  (`get`, `eval`, `snap`, `net`). L3 (`/act`, `BooeyAgent`) is worth it only
-  for a repeated action that must survive a redesign. Its value is the heal and
-  the cache migration, not the action vocabulary. Do not route reads
-  through `/act`. A read-only or one-shot consumer never calls it.
+- **L3 is the optional top layer, not the main path, and it lives in the
+  client.** To read data, use `/run` (`get`, `eval`, `snap`, `net`). L3
+  (`clients/ts/heal.ts`) is worth it only for a repeated action that must
+  survive a redesign: `record(run)` turns a run's actions into fingerprints,
+  `replay(tab, cached)` finds each element again (unique elementHash, else one
+  clear fuzzy winner, else `needsInference`) and acts by ref through `/run`. The
+  daemon only reports fingerprints (`snap --fp`, an action's `target`); it never
+  scores, hashes, or caches one. Keep it that way. A read-only or one-shot
+  consumer never imports heal.
 - **The extension serializes nothing.** It answers each command as it arrives and
   quotes the id back. The daemon makes all ordering decisions.
 - **A snapshot is raw CDP from the daemon, not an extension command.** The daemon
@@ -256,7 +259,7 @@ dist/               build output, gitignored, publish only
   checked against Chrome's AX names on recorded fixtures (`test/capture.test.ts`).
   OOPIFs splice under the host `DOM.getFrameOwner` names, never by URL. The
   `/snapshot` response carries text and refs only. Nothing is cached.
-- **A ref is a backendNodeId pinned to a document, and fails closed.** `/act`
+- **A ref is a backendNodeId pinned to a document, and fails closed.** An action
   resolves a ref only through the tab's `RefTable` (`page/refs.ts`): never shown
   → 404 `UNKNOWN_REF`; its frame's loaderId changed → 409 `STALE_REF`, with no
   round trip. Pins are the frame table as it stood before the capture was sent
@@ -271,9 +274,9 @@ dist/               build output, gitignored, publish only
   ref of a document still loaded works after a re-attach or a reconnect. The
   frame table is unobserved while detached or disconnected, so it is forgotten
   then and re-read (`Page.getFrameTree`) on every attach and every keep; an entry
-  an event wrote is never overwritten by an answer. Each action's
+  an event wrote is never overwritten by an answer. Each step's
   `DOM.resolveNode` objects go in their own object group, released after it
-  (`act.ts`).
+  (`withGroup` in `run/exec.ts`).
 - **Every failure is non-2xx, and goes through `ERRORS`** (`daemon/errors.ts`).
   Throw a `BooeyError(code, message)`; its status and `retriable` come from the
   table, so they cannot disagree. Chrome refusing a command is 422 `CDP_ERROR`
@@ -350,14 +353,16 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=233` (protocol) and `PASS=72`
+`npm test` runs two suites in order. Expect `PASS=246` (protocol) and `PASS=67`
 (client), both with `FAIL=0` and exit 0.
-`npm run test:pack` is separate (`PASS=19`) because it builds a tarball — see
-Distribution. It also checks that the client's published `.d.ts` closure never
-imports `ws`, and that `booey run` from node_modules on a free port starts the
+`npm run test:pack` is separate (`PASS=20`) because it builds a tarball — see
+Distribution. It also checks that the client's published `.d.ts` closure (heal
+included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (75, among
-them the event-log cursors and the long-poll `readEvents`, `planReconcile`, and the /run grammar: every
+pure-function unit tests (77, among
+them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
+twins and a failed step that stop, an element a previous step brought in), the
+event-log cursors and the long-poll `readEvents`, `planReconcile`, and the /run grammar: every
 `COMMAND_SPECS` example round-trips script → steps → script and through JSON,
 parse errors carry line and column, and `wait` / `net` take one shape each; the
 generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
@@ -365,7 +370,7 @@ capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=60`). It runs /run against the bench shop page served locally: open,
+(`PASS=67`). It runs /run against the bench shop page served locally: open,
 snap, a click whose receipt says `dom changed`, `get text`, a click that waits
 for its five requests, `goto` and a link click that report `navigated →`, eval
 throwing 422 `PAGE_ERROR` while raw `cdp Runtime.evaluate` keeps
@@ -378,7 +383,8 @@ destroyed" about half the time, and never answers it after `Page.navigate`),
 `wait <ref>` for an element made visible again, `wait --response` after a
 click with its JSON body, `net --bodies` (this document's five bodies; an
 earlier document's say "no body"), `net body`, and the v4 client's `do()` of a
-`wait --text` (resolves, and throws 504 `WAIT_TIMEOUT`).
+`wait --text` (resolves, and throws 504 `WAIT_TIMEOUT`); on bench S8's fixture,
+`cdp --frame` evaluating in the cross-site frame and seeing the frame-ref click.
 (Playwright, the harness's own CDP client, dismisses every dialog nobody listens
 for, so the test adds an empty listener.) It stops the extension's service worker
 (`ServiceWorker.stopWorker`) and asserts that the new worker finds its debugger
@@ -387,9 +393,13 @@ reset), and a ref, and events flow again; that an attach Chrome answers "already
 attached" for our own session succeeds; and that a ref works after a detach and
 an auto re-attach. Chrome's refusal of a CDP method is 422 `CDP_ERROR` with its reason
 parsed out of Chrome's JSON error text, a ref still clicks
-its button after an identical twin goes in above it, twins defer to inference, a
+its button after an identical twin goes in above it, heal.ts on a real page
+(identical twins: `replay` stops with `needsInference` and clicks neither; a
+cached click after a redesign under new wrappers with churned classes and a
+look-alike promo heals, says `migrated`, and the live region shows its effect), a
 button below the fold, fill, a covered element (`NOT_INTERACTABLE`), a ref across a navigation (`STALE_REF`),
-a click in a background tab, and live-region text. Under Playwright a background
+a click in a background tab, `activate` making it the window's one active tab in
+Chrome and in `tabs`, and live-region text. Under Playwright a background
 tab reads `visibilityState` "visible" even without booey's focus emulation
 (Playwright emulates focus on every page), so the e2e checks the tab is not
 active through `chrome.tabs` and cannot prove the emulation is needed.
@@ -403,7 +413,7 @@ that fails that way is reported as `known-fail` with its evidence and does not
 fail the process. Any other failure exits 1, and so does a pass where a known
 failure was expected. Then drop that entry. No scenario has a known failure now:
 S7 (click the original after an identical twin is inserted) and S8 (click inside
-a cross-site iframe) pass since `/act` takes refs. The v3 adapter speaks both v3
+a cross-site iframe) pass since actions take refs. The v3 adapter speaks both v3
 `/act` shapes (by index while snapshots were cached, by ref since), so `--root`
 can still compare those checkouts on S1–S6. A checkout whose client no longer
 exports `collectNetRecords` has the daemon's waits: its S3 capture is one `/run`
@@ -424,7 +434,11 @@ event subscription and filtering, the `/events` cursor (`reset` across a
 re-attach or another boot, `truncated` on overwrite), the `/events?wait=`
 long-poll (three reads each answer within 20ms of the event, an unmatched
 filter answers empty when the wait runs out), the tab operations (open,
-close, 404 `UNKNOWN_TAB`), that every v7 route is 404 `NOT_FOUND`, reconnect (WS drop with the worker alive
+activate and `*active` in `tabs`, close, 404 `UNKNOWN_TAB`), that every v7 route
+and `/act` is 404 `NOT_FOUND`, an action's `target` fingerprint and the parsed
+`step` on its outcome, `snap --fp` listing every ref (an OOPIF's too) past a cut
+text, and those refs resolving, `cdp --frame` in the fake OOPIF's session (404
+for a frame never seen or detached), reconnect (WS drop with the worker alive
 keeps the attachment, refs, and cursor with `truncated`; a navigation during the
 drop makes the ref `STALE_REF`; a worker restart with the session kept re-pushes
 the filter; one with the session lost or not found ends the attachment, and the
@@ -456,7 +470,9 @@ status, `retriable` and run), `eval` (function with args, expression,
 `PAGE_ERROR`), `snap` (cut, scope 404, `new`, a cross-site frame), `capture`
 (only responses that started after the call), `events()` (a `truncated` gap
 first over an overflowed ring, parks until the next event, a `reset` gap for
-another boot's cursor), L3 `act` and `BooeyAgent`, `AMBIGUOUS_BROWSER`, and the
+another boot's cursor), `activate()`, L3 heal (`record`; an exact `replay`; a
+replay after the mock's `redesign` page heals, says `migrated`, and the migrated
+cache then hits exactly; twins stop with `needsInference`), `AMBIGUOUS_BROWSER`, and the
 daemon process: `UNREACHABLE` with `autoStart: false`, auto-start on a free port
 (the daemon's own pid file, `NO_BROWSER` with the fix after
 `BOOEY_FIRST_BROWSER_MS`, then the browser that joins), reuse by a second client
@@ -523,7 +539,8 @@ delay, but it does not change what it answers. So a test can time a real method
 with its real ordered/unordered class. `Test.noReply` never answers.
 `Test.detach` pushes `detached` and never answers. `tabs.close` answers first,
 then pushes `detached` (50ms) and the tab list (150ms, the extension's debounce),
-the worst order Chrome allows. Like Chrome, a command to a tab without our
+the worst order Chrome allows. `tabs.activate` makes that tab the only active
+one and pushes the list 150ms later. Like Chrome, a command to a tab without our
 session answers "Debugger is not attached", and one to an unknown tab "No tab
 with given id N."; the mock keeps Chrome's sessions (`held`) apart from the
 worker's memory (`attached`, the filters). `Test.loseDebugger` drops the session
@@ -559,7 +576,8 @@ navigating button 20ms after its click, or `Page.navigate`, pushes Chrome's
 sequence: `frameStartedLoading`, `frameNavigated`, then DOMContentLoaded, load
 and `frameStoppedLoading`), `PAGES.settle` has a button that does nothing, one
 that starts two requests (80ms each), and one that changes the DOM (the
-`PAGE_EXPR` counter the mock answers), `Test.cover` lays `div#cookie-banner`
+`PAGE_EXPR` counter the mock answers), `PAGES.redesign` rebuilds the add-cart
+button as a new node with a churned class beside a promo (heal's fuzzy level), `Test.cover` lays `div#cookie-banner`
 over the add-cart button, and `Test.clicks` reports what a click hit and what
 text was inserted. The `DOM.*` methods answer by backendNodeId in Chrome's shapes
 and with Chrome's errors (quads in viewport coordinates, a hit test in document
@@ -603,9 +621,11 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   left unbuilt, in Chinese. They cover the same features on purpose. When they
   disagree, SPEC wins and the design doc gets a dated revision note; do not
   silently rewrite it, because the superseded reasoning is the useful part.
-- **LLM 推理与动作缓存是调用方的**（设计文档 §6.3 / §11）。daemon 提供快照、`/act`
-  按 ref 执行 + 按身份愈合，不内置 LLM、不内置 `key → Action[]` 缓存 KV——调用方自己存、
-  命中就重放、`needsInference` 时重新推理并写回。别把这两层拖回 daemon。
+- **LLM 推理与动作缓存是调用方的**（设计文档 §6.3 / §11）。daemon 提供快照、按 ref
+  执行和指纹（`snap --fp`、动作的 `target`）；愈合在客户端的 `clients/ts/heal.ts`
+  （`replay` / `record`），不内置 LLM、不内置 `key → CachedAction[]` 缓存 KV——调用方
+  自己存、命中就重放、`needsInference` 时用自己的 LLM 重新推理、`record` 后写回。别把
+  这几层拖回 daemon。
 - Match the style of the code around you (small functions, early returns, the
   same comment density).
 
@@ -622,7 +642,7 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
 - **A ref works only after a snapshot showed it, in that document.** A ref from
   before a navigation is `STALE_REF`. Across a detach/attach or a reconnect it
   works again while its document is still loaded. Re-snapshot; never store refs
-  in a cache (store `target`'s elementHash + fingerprint).
+  in a cache (store the fingerprint: heal.ts `record`).
 - **`Page.frameNavigated` is in every subscription** (`BASE_EVENTS`): the ref
   table depends on it. An OOPIF's navigations arrive only on its own session, so
   the daemon sends that session `Page.enable` when it attaches.

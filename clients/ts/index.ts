@@ -20,10 +20,9 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ActionDraft, ActionMethod, ActionResult } from "../../daemon/actions.ts";
 import { ERRORS, type ErrorBody, type ErrorCode } from "../../daemon/errors.ts";
 import type { CdpEvent, EventPage, NetRecord } from "../../daemon/events.ts";
-import type { ElementFingerprint } from "../../daemon/page-model.ts";
+import type { Fingerprint } from "../../daemon/page/refs.ts";
 import type {
   ActReceipt,
   ResponseBody,
@@ -39,13 +38,10 @@ import type {
 import { DEFAULT_PORT } from "../../daemon/wire.ts";
 
 export type {
-  ActionDraft,
-  ActionMethod,
-  ActionResult,
   ActReceipt,
   CdpEvent,
-  ElementFingerprint,
   EventPage,
+  Fingerprint,
   NetRecord,
   ResponseBody,
   ResultOf,
@@ -290,6 +286,8 @@ export interface BooeyTab {
     all?: boolean;
     interactive?: boolean;
     new?: boolean;
+    /** Also every ref in scope with its fingerprint (`refs`), whatever the budget kept. */
+    fp?: boolean;
   }): Promise<StepResults["snap"]>;
   /**
    * Run a function (shipped as source, so it must be self-contained: pass
@@ -472,239 +470,5 @@ class Tab implements BooeyTab {
     } finally {
       stop.abort();
     }
-  }
-}
-
-// ---- L3: cached actions with heal (moves to clients/ts/heal.ts with U8) ----
-
-/**
- * POST /act on a tab: actions by ref (`{ref: "e52", method: "click"}`), or
- * cached ones by identity (`elementHash` + `fingerprint`), which the daemon
- * heals against a fresh capture. A ref must have been shown by a snapshot of
- * the page as it is now. Throws BooeyError (with `results`: what ran before).
- */
-export async function act(tab: BooeyTab, drafts: ActionDraft[]): Promise<ActionResult[]> {
-  if (!(tab instanceof Tab)) throw new TypeError("act() takes a tab from this client");
-  const { status, json } = await tab.client.http.send<
-    { ok: true; result: { results: ActionResult[] } } & Partial<ErrorBody>
-  >("POST", "/act", { tab: tab.handle, actions: drafts });
-  if (status === 200) return json.result.results;
-  const e = new BooeyError(json as ErrorBody, status) as BooeyError & { results?: unknown[] };
-  if (Array.isArray(json.results)) e.results = json.results;
-  throw e;
-}
-
-/** 你注入的脑子：看页面文本，决定要执行的动作。 */
-export interface AgentLLM {
-  infer(ctx: {
-    instruction: string;
-    /** 给 LLM 读的快照文本（`e52 button "Add to cart"`；动作用其中的 ref 指名元素）。 */
-    text: string;
-    url: string;
-    snapshot: StepResults["snap"];
-  }): Promise<ActionDraft[]> | ActionDraft[];
-}
-
-/**
- * 一个可缓存、可重放的动作：存元素身份（elementHash + 指纹），从不存 ref——ref 只在
- * 给出它的那个文档里有效。重放时直接当 ActionDraft 发。
- */
-export interface CachedAction {
-  method: ActionMethod;
-  args: string[];
-  elementHash: string;
-  fingerprint: ElementFingerprint;
-  description?: string;
-}
-
-/** 你注入的存储：命中就重放，不命中/失配就重新推理再写回。可同步可异步。 */
-export interface ActionCache {
-  get(key: string): Promise<CachedAction[] | null> | CachedAction[] | null;
-  set(key: string, actions: CachedAction[]): Promise<void> | void;
-}
-
-export interface AgentOptions {
-  llm: AgentLLM;
-  cache?: ActionCache;
-  /** 覆盖默认 key 推导（默认 `cacheKey(归一化URL, instruction)`）。 */
-  keyFor?: (ctx: { url: string; instruction: string }) => string;
-}
-
-/** 一批动作结果的汇总——省得调用方自己遍历看那几个标志。 */
-export interface ActSummary {
-  allOk: boolean;
-  ran: number;
-  healed: { fuzzy: number };
-  needsInference: boolean;
-}
-
-export interface AgentOutcome {
-  ok: boolean;
-  results: ActionResult[];
-  /** 本次执行的动作（可缓存形态，指纹齐全、已应用迁移）。 */
-  actions: CachedAction[];
-  /** 命中缓存并重放（零 LLM）。 */
-  fromCache: boolean;
-  /** 走了快照 + LLM 推理。 */
-  reinferred: boolean;
-  summary: ActSummary;
-}
-
-/** URL 里这些 query 参数易变（会话/时间戳/签名），不进缓存 key。 */
-const VOLATILE_QUERY = new Set([
-  "token",
-  "session",
-  "sessionid",
-  "sid",
-  "ts",
-  "timestamp",
-  "_",
-  "sig",
-  "signature",
-  "nonce",
-  "t",
-]);
-
-/** 归一化 URL：去 hash、去易变 query、排序剩余 query——让 key 跨会话稳定。 */
-export function normalizeUrl(raw: string): string {
-  try {
-    const u = new URL(raw);
-    const keep = [...u.searchParams.entries()]
-      .filter(([k]) => !VOLATILE_QUERY.has(k.toLowerCase()))
-      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-    const qs = keep.map(([k, v]) => `${k}=${v}`).join("&");
-    return u.origin + u.pathname + (qs ? `?${qs}` : "");
-  } catch {
-    return raw;
-  }
-}
-
-/** 缓存 key = 归一化URL + instruction。不含结构指纹——改版靠愈合扛。 */
-export function cacheKey(url: string, instruction: string): string {
-  return `${normalizeUrl(url)}\n${instruction.trim()}`;
-}
-
-/** 把一批结果压成一个好用的汇总。 */
-export function summarizeActions(results: ActionResult[]): ActSummary {
-  let fuzzy = 0;
-  let needsInference = false;
-  let allOk = true;
-  let ran = 0;
-  for (const r of results) {
-    if (!r.skipped) ran++;
-    if (r.healMethod === "fuzzy") fuzzy++;
-    if (r.needsInference) needsInference = true;
-    if (!r.ok) allOk = false;
-  }
-  return { allOk, ran, healed: { fuzzy }, needsInference };
-}
-
-const EMPTY_FINGERPRINT: ElementFingerprint = {
-  tag: "",
-  role: "",
-  name: "",
-  attrs: {},
-  tagPath: "",
-  parentBranchHash: "",
-};
-
-function cachedToDraft(a: CachedAction): ActionDraft {
-  return {
-    method: a.method,
-    args: a.args,
-    elementHash: a.elementHash,
-    fingerprint: a.fingerprint,
-    ...(a.description ? { description: a.description } : {}),
-  };
-}
-
-/** 把 LLM 的草稿 + 结果（`target` 是动作落到的元素），解析成可缓存的完整动作。 */
-function buildCached(drafts: ActionDraft[], results: ActionResult[]): CachedAction[] {
-  return drafts.map((d, i) => {
-    const t = results[i]?.target;
-    return {
-      method: d.method,
-      args: d.args ?? [],
-      elementHash: t?.elementHash ?? d.elementHash ?? "",
-      fingerprint: t?.fingerprint ?? d.fingerprint ?? EMPTY_FINGERPRINT,
-      ...(d.description ? { description: d.description } : {}),
-    };
-  });
-}
-
-/** 应用 relocated 到缓存动作；没有任何迁移则返回 null（不必写回）。 */
-function applyRelocations(cached: CachedAction[], results: ActionResult[]): CachedAction[] | null {
-  let changed = false;
-  const out = cached.map((a, i) => {
-    const r = results[i];
-    if (r?.relocated) {
-      changed = true;
-      return {
-        ...a,
-        elementHash: r.relocated.elementHash,
-        fingerprint: r.relocated.fingerprint,
-      };
-    }
-    return a;
-  });
-  return changed ? out : null;
-}
-
-/**
- * The self-maintaining action loop on one tab, with your LLM and your cache
- * injected; neither ever enters the daemon.
- *
- *   const agent = new BooeyAgent(tab, { llm, cache });
- *   await agent.do("把第一个商品加入购物车");
- */
-export class BooeyAgent {
-  private readonly tab: BooeyTab;
-  private readonly opts: AgentOptions;
-
-  constructor(tab: BooeyTab, opts: AgentOptions) {
-    this.tab = tab;
-    this.opts = opts;
-  }
-
-  /**
-   * 执行一句自然语言任务，自带长寿链:
-   *   命中缓存 → 重放（按身份找回元素，零 LLM）→ relocated 则迁移缓存
-   *   未命中/需重推 → 快照 → llm.infer → 执行 → 写回缓存
-   */
-  async do(instruction: string): Promise<AgentOutcome> {
-    const { llm, cache } = this.opts;
-    const url = (await this.tab.do({ cmd: "get", what: "url" })).value ?? "";
-    const key = (this.opts.keyFor ?? (({ url: u, instruction: i }) => cacheKey(u, i)))({
-      url,
-      instruction,
-    });
-
-    if (cache) {
-      const cached = await cache.get(key);
-      if (cached && cached.length > 0) {
-        const results = await act(this.tab, cached.map(cachedToDraft));
-        const summary = summarizeActions(results);
-        if (!summary.needsInference) {
-          const migrated = applyRelocations(cached, results);
-          if (migrated) await cache.set(key, migrated);
-          return {
-            ok: summary.allOk,
-            results,
-            actions: migrated ?? cached,
-            fromCache: true,
-            reinferred: false,
-            summary,
-          };
-        }
-      }
-    }
-
-    const snapshot = await this.tab.snap();
-    const drafts = await llm.infer({ instruction, text: snapshot.text, url, snapshot });
-    const results = await act(this.tab, drafts);
-    const summary = summarizeActions(results);
-    const actions = buildCached(drafts, results);
-    if (cache && summary.allOk) await cache.set(key, actions);
-    return { ok: summary.allOk, results, actions, fromCache: false, reinferred: true, summary };
   }
 }

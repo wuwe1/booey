@@ -195,12 +195,12 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     settle: true,
   },
   snap: {
-    usage: "snap [ref] [--all] [--max N] [--new] [-i]",
+    usage: "snap [ref] [--all] [--max N] [--new] [-i] [--fp]",
     summary:
-      "page text with refs; scoped to ref's subtree; --new only nodes new since the last snap",
-    examples: ["snap", "snap e88 --all --max 20000 --new --interactive"],
+      "page text with refs; scoped to ref's subtree; --new only nodes new since the last snap; --fp also every ref in scope with its fingerprint (JSON result, for heal)",
+    examples: ["snap", "snap e88 --all --max 20000 --new --interactive", "snap --interactive --fp"],
     args: [{ name: "ref", ...REF, optional: true }],
-    flags: { all: "bool", max: "int", new: "bool", interactive: "bool" },
+    flags: { all: "bool", max: "int", new: "bool", interactive: "bool", fp: "bool" },
     alias: { "-i": "interactive" },
   },
   find: {

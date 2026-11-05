@@ -154,7 +154,7 @@ export async function runRequest(
   let prevStart: number | null = null;
   try {
     for (const [i, step] of steps.entries()) {
-      const at = { i, line: lines[i]!, cmd: step.cmd };
+      const at = { i, line: lines[i]!, cmd: step.cmd, step };
       if (failed) {
         outcomes.push({ ...at, skipped: true });
         continue;

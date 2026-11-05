@@ -11,7 +11,8 @@ import http from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { act, booey } from "../clients/ts/index.ts";
+import { elementHash, record, replay } from "../clients/ts/heal.ts";
+import { booey } from "../clients/ts/index.ts";
 import { createDaemon } from "../daemon/create.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -206,31 +207,55 @@ try {
   await unclick();
 
   const buy = refOf(snap.text, "button", "Buy");
-  const buyTargets = (
-    await act(
-      l3,
-      buy.map((ref) => ({ ref, method: "hover" })),
-    )
-  ).map((r) => r.target);
+  const buyCache = record(await l3.run(buy.map((ref) => ({ cmd: "hover", ref }))));
   ok(
     "identical twins share an elementHash in a real page",
-    buy.length === 2 && buyTargets[0].elementHash === buyTargets[1].elementHash,
-    JSON.stringify(buyTargets),
+    buy.length === 2 && elementHash(buyCache[0].fp) === elementHash(buyCache[1].fp),
+    JSON.stringify(buyCache),
   );
-  const twinAct = await act(l3, [
-    {
-      method: "click",
-      elementHash: buyTargets[0].elementHash,
-      fingerprint: buyTargets[0].fingerprint,
-    },
-  ]);
-  console.log("  a cached identity among twins:", JSON.stringify(twinAct[0]));
-  ok("a cached identity among twins defers to inference", twinAct[0].needsInference === true);
+  const tie = await replay(l3, [{ step: { cmd: "click" }, fp: buyCache[0].fp }]);
+  ok(
+    "a cached click among twins: replay stops with needsInference",
+    tie.needsInference === true && tie.results.length === 0,
+    JSON.stringify(tie.stopped),
+  );
   ok(
     "...and clicks neither twin",
     !(await clicked()).includes("Buy"),
     JSON.stringify(await clicked()),
   );
+
+  // A cached click survives a redesign: the button moves under new wrappers, its
+  // classes churn, and a look-alike promo appears beside it.
+  const bump =
+    "this.dataset.clicked=1;document.getElementById('cart-count').textContent='Cart (2)'";
+  await l3.eval(
+    (html) => document.body.insertAdjacentHTML("afterbegin", html),
+    `<div id=shop><div class=card><button id=add class="btn primary" onclick="${bump}">Add to cart</button></div></div>`,
+  );
+  const [addRef] = refOf((await l3.snap()).text, "button", "Add to cart");
+  const addCache = record(await l3.run([{ cmd: "click", ref: addRef }]));
+  await unclick();
+  await l3.eval((html) => {
+    document.getElementById("cart-count").textContent = "Cart (1)";
+    document.getElementById("shop").outerHTML = html;
+  }, `<section id=shop><div class="Card_x9"><div><button id=add class="Button_root__a1 primary" onclick="${bump}">Add to cart</button></div></div>` +
+    `<button id=promo class="btn primary" onclick="this.dataset.clicked=1">Deal of the day</button></section>`);
+  const healedReal = await replay(l3, addCache);
+  ok(
+    "after a redesign replay heals by the fuzzy level, clicks the button, and says migrated",
+    healedReal.ok &&
+      healedReal.migrated &&
+      JSON.stringify(await clicked()) === '["Add to cart"]' &&
+      healedReal.actions[0].fp.tagPath !== addCache[0].fp.tagPath,
+    `${JSON.stringify(healedReal.stopped)} ${JSON.stringify(await clicked())} ${JSON.stringify(healedReal.actions)}`,
+  );
+  ok(
+    "...and the live region's new text shows in the next snapshot",
+    (await l3.snap()).text.includes('"Cart (2)"'),
+  );
+  await unclick();
+  await l3.eval(() => document.getElementById("shop").remove());
 
   const [refQ] = refOf(snap.text, "textbox", "");
   await l3.do({ cmd: "fill", ref: refQ, text: "new text" });
@@ -679,24 +704,30 @@ try {
     // bench S8's fixture: the frame comes from localhost inside a 127.0.0.1 page,
     // another site, so Chrome runs it in its own renderer.
     const oopif = await b.open(`${site}/oopif.html`);
-    const framed = await until(async () => {
-      const t = (await oopif.snap()).text;
-      return /f1e\d+ button "Send feedback"/.test(t) ? t : null;
+    let lastSnap = "";
+    // The ordinal is whatever the snapshot says: a frame target Chrome replaced
+    // on the way in keeps the number it had.
+    const sendRef = await until(async () => {
+      lastSnap = (await oopif.snap()).text;
+      return refIn(lastSnap, /(f\d+e\d+) button "Send feedback"/) ?? null;
     });
-    ok("the cross-site frame's button gets an f1 ref", !!framed, framed ?? "");
-    const inFrame = (expression) =>
-      oopif.do({ cmd: "cdp", frame: 1, method: "Runtime.evaluate", params: { expression } });
-    const where = await inFrame("location.href");
+    ok("the cross-site frame's button gets a frame ref", !!sendRef, lastSnap);
+    const frame = sendRef ? Number(/^f(\d+)/.exec(sendRef)[1]) : 1;
+    const where = await oopif.do({
+      cmd: "cdp",
+      frame,
+      method: "Runtime.evaluate",
+      params: { expression: "location.href" },
+    });
     ok(
-      "cdp --frame f1 evaluates in the out-of-process frame",
+      "cdp --frame evaluates in the out-of-process frame",
       where.result?.result?.value ===
         `http://localhost:${fixtures.address().port}/oopif-frame.html`,
       JSON.stringify(where),
     );
-    const sendRef = refIn(framed ?? "", /(f1e\d+) button "Send feedback"/);
     await oopif.do({ cmd: "click", ref: sendRef });
     const counted = await oopif.run(
-      'cdp --frame f1 Runtime.evaluate {"expression":"window.clicks"}',
+      `cdp --frame f${frame} Runtime.evaluate {"expression":"window.clicks"}`,
     );
     ok(
       "...where a frame-ref click landed (script form)",

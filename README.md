@@ -34,10 +34,10 @@ Every action waits for the page to settle. The debugger attaches on first use.
 `booey run --help` lists every command (`tabs`, `open`, `snap`, `find`, `get`,
 `click`, `fill`, `wait`, `net`, `eval`, `shot`, `cdp`, ...).
 
-L3 *(optional)*: cached actions that heal by element identity (`/act`, moving
-into the client). It pays off only for the "same action task, run repeatedly,
-must survive a redesign" pattern. A read-only or one-shot consumer never touches
-it.
+L3 *(optional)*: cached actions that heal by element identity
+(`@wuwe1/booey/heal`, client code on top of `/run`). It pays off only for the
+"same action task, run repeatedly, must survive a redesign" pattern. A read-only
+or one-shot consumer never touches it.
 
 Booey is **not** an agent: no LLM, no agent loop, no action cache. Those belong to
 the caller ([design doc](docs/booey-design.md) §6.3 / §11).
@@ -142,6 +142,7 @@ npx booey tabs
 npx booey eval document.title -t t1           # one line = booey run 'eval document.title'
 npx booey run -t t3 'snap'                     # another browser, in parallel
 npx booey open https://example.com/ -b shopee-A   # a background tab; prints its handle
+npx booey activate t4                          # select it in its window (--focus raises the window)
 npx booey close t4
 ```
 
@@ -179,9 +180,23 @@ for await (const ev of tab.events({ filter: /^Runtime\.console/ })) {
 the step's typed result and throws a `BooeyError` with `.code`, `.retriable` and
 `.status` when it fails. Branch on `.code`, never on the message text.
 
-For repeated L3 actions, `new BooeyAgent(tab, { llm, cache })` runs the
-self-maintaining loop (snapshot → infer → act → heal → migrate cache). You inject
-the LLM and the cache; neither enters the daemon.
+For a repeated action that must survive a redesign, cache it by fingerprint and
+replay it with the heal. The LLM and the cache are yours; neither enters the
+daemon.
+
+```ts
+import { record, replay } from "@wuwe1/booey/heal";
+
+const cached = await myCache.get(key);
+const r = cached ? await replay(tab, cached) : null;        // finds each element again, zero LLM
+if (!r || r.needsInference) {                               // a miss, or gone, or a tie: never a guess
+  const steps = await myLlm.plan((await tab.snap()).text, instruction); // Step[] on refs
+  const done = await tab.run(steps);
+  if (done.ok) await myCache.set(key, record(done));        // fingerprints, never refs
+} else if (r.migrated) {
+  await myCache.set(key, r.actions);                        // the site moved; next time hits exactly
+}
+```
 
 To talk to the daemon over plain HTTP is equally supported: the whole surface is
 `POST /run`, `GET /events`, `GET /status`, `POST /shutdown` (see the SPEC).
@@ -190,7 +205,8 @@ Package entry points:
 
 | specifier | what |
 |---|---|
-| `@wuwe1/booey` | the typed client (`booey`, `BooeyError`, the `Step` / `StepResults` / `RunResult` types, L3 `BooeyAgent`) |
+| `@wuwe1/booey` | the typed client (`booey`, `BooeyError`, the `Step` / `StepResults` / `RunResult` types) |
+| `@wuwe1/booey/heal` | L3: `replay`, `record`, `elementHash`, the fuzzy scorer |
 | `@wuwe1/booey/daemon` | `createDaemon` — the embeddable daemon (see SPEC's "Embedding the daemon") |
 | `@wuwe1/booey/mock-ext` | the protocol test double, to test a consumer without a real browser |
 | `@wuwe1/booey/extension/*` | the unpacked extension's files |

@@ -20,7 +20,7 @@
 // while scrollIntoViewIfNeeded refuses it.
 //
 // The remote objects DOM.resolveNode makes here go in the group the caller's
-// `cdp` puts them in (act.ts gives each action one and releases it after).
+// `cdp` puts them in (run/exec.ts withGroup gives each step one and releases it after).
 
 import { BooeyError, isCdpRefusal } from "../errors.ts";
 import type { CdpCall } from "./capture.ts";

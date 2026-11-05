@@ -165,9 +165,7 @@ async function dialogOpens(w: PageWatch, stop: { done: boolean }): Promise<void>
 // ---- actions ----
 
 function describe(el: ResolvedRef | null): ActReceipt["target"] | undefined {
-  if (!el) return undefined;
-  const fp = el.id.fingerprint;
-  return { ref: el.ref, tag: fp.tag, role: fp.role, name: fp.name };
+  return el ? { ref: el.ref, ...el.fp } : undefined;
 }
 
 function outcome(r: ActReceipt): string {
@@ -653,10 +651,17 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
       ...(s.all ? { all: true } : {}),
       ...(s.interactive ? { interactive: true } : {}),
       ...(s.new ? { new: true } : {}),
+      ...(s.fp ? { fp: true } : {}),
     });
     const v = snap.viewport;
     return {
-      result: { text: snap.text, cut: snap.cut, url: snap.url, title: snap.title },
+      result: {
+        text: snap.text,
+        cut: snap.cut,
+        url: snap.url,
+        title: snap.title,
+        ...(snap.refs ? { refs: snap.refs } : {}),
+      },
       note: `${v.w}x${v.h} y=${Math.round(v.scrollY)}/${Math.round(v.contentH)}`,
       body: snap.text,
     };

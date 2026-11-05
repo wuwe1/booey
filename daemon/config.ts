@@ -37,7 +37,7 @@ export const MAX_INFLIGHT_PER_TAB = 8; // cap on concurrent unordered commands p
  * a full restart with room to spare.
  */
 export const BROWSER_GRACE_MS = envNum("BOOEY_BROWSER_GRACE_MS", 120_000);
-/** How long /act waits for an element to get a box and come uncovered before NOT_INTERACTABLE. */
+/** How long a pointer action waits for its element to get a box and come uncovered before NOT_INTERACTABLE. */
 export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
 /** A /run within this long of the daemon's start waits for the first browser to connect... */
 export const FIRST_BROWSER_WINDOW_MS = 30_000;

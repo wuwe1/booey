@@ -12,23 +12,21 @@
 //   await d.close();
 //
 // The HTTP surface is four routes: POST /run (every command), GET /events (a
-// tab's event log, long-polled), GET /status, POST /shutdown; plus POST /act
-// until U8 moves the L3 heal into the client. A thrown BooeyError becomes its
-// status and body (errors.ts); every failure is non-2xx. The debugger attaches
-// on first use.
+// tab's event log, long-polled), GET /status, POST /shutdown. A thrown
+// BooeyError becomes its status and body (errors.ts); every failure is non-2xx.
+// The debugger attaches on first use.
 
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
-import { type ActTab, act } from "./act.ts";
-import { ACTIONABLE_MS, EVENTS_WAIT_MAX_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
+import { EVENTS_WAIT_MAX_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
 import { BooeyError } from "./errors.ts";
 import { parseCursor, readEvents } from "./events.ts";
 import type { Status } from "./run/ast.ts";
 import { runRequest } from "./run/run.ts";
-import { Registry, type Tab } from "./state.ts";
+import { Registry } from "./state.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./wire.ts";
 
 export interface DaemonOptions {
@@ -108,18 +106,6 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     res.end(JSON.stringify(body));
   }
 
-  /** One tab's view for L3 (daemon/act.ts): the few Tab operations it uses. */
-  function actTab(tab: Tab): ActTab {
-    return {
-      ready: () => tab.ready(),
-      cdp: tab.cdpCall(),
-      refs: tab.refs,
-      sessionOf: (targetId) => tab.sessionOf(targetId),
-      capture: () => tab.capture(),
-      actionableMs: ACTIONABLE_MS,
-    };
-  }
-
   function status(): Status {
     return {
       version: PACKAGE_VERSION,
@@ -189,15 +175,6 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       });
       return sendJson(res, 200, page);
     }
-    // L3 until U8 moves the heal into clients/ts/heal.ts.
-    if (method === "POST" && path === "/act") {
-      const body = await readBody(req);
-      if (!Array.isArray(body.actions))
-        throw new BooeyError("BAD_REQUEST", "actions must be an array");
-      const tab = actTab(await registry.tab(body.browser, body.tab));
-      return sendJson(res, 200, { ok: true, result: { results: await act(tab, body.actions) } });
-    }
-
     throw new BooeyError("NOT_FOUND", `no route ${method} ${path}`);
   }
 

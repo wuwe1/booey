@@ -41,16 +41,12 @@ export interface ErrorBody {
   error: string;
   code: ErrorCode;
   retriable: boolean;
-  /** /act: the actions that ran before the one that failed. */
-  results?: unknown[];
   /** BAD_SCRIPT: every problem found, with where. */
   errors?: { line: number; col: number; message: string }[];
 }
 
 export class BooeyError extends Error {
   readonly code: ErrorCode;
-  /** /act sets it to what ran before the failure; it rides the error body. */
-  results?: unknown[];
   /** BAD_SCRIPT sets it; it rides the error body. */
   errors?: ErrorBody["errors"];
   constructor(code: ErrorCode, message: string) {
@@ -69,7 +65,6 @@ export class BooeyError extends Error {
       error: this.message,
       code: this.code,
       retriable: this.retriable,
-      ...(this.results ? { results: this.results } : {}),
       ...(this.errors ? { errors: this.errors } : {}),
     };
   }

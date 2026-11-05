@@ -10,7 +10,6 @@
 // itself (page/input.ts).
 
 import { BooeyError } from "../errors.ts";
-import type { ElementFingerprint } from "../page-model.ts";
 import type { PageModel, PageNode } from "./capture.ts";
 
 export type Ref = `e${number}` | `f${number}e${number}`;
@@ -29,10 +28,32 @@ export function parseRef(raw: unknown): { frame: number; node: number } | null {
   return m ? { frame: Number(m[1] ?? 0), node: Number(m[2]) } : null;
 }
 
-/** What a heal needs to know about the element a ref named. */
-export interface RefIdentity {
-  elementHash: string;
-  fingerprint: ElementFingerprint;
+/**
+ * An element's portable description: it outlives the ref. A caller that caches
+ * actions stores it, and clients/ts/heal.ts scores it to find the element on a
+ * later page. The daemon only reports it; it never compares two.
+ */
+export interface Fingerprint {
+  tag: string;
+  role: string;
+  name: string;
+  /** The identity whitelist (capture.ts STATIC_ATTRIBUTES). */
+  attrs: Record<string, string>;
+  /** Tags from the root down to the element (`/html/body/div/button`), through child documents. */
+  tagPath: string;
+}
+
+export function fingerprintOf(model: PageModel, i: number): Fingerprint {
+  const n = model.nodes[i]!;
+  const path: string[] = [];
+  for (let k = i; k >= 0; k = model.nodes[k]!.parent) path.push(model.nodes[k]!.tag);
+  return {
+    tag: n.tag,
+    role: n.role,
+    name: n.name,
+    attrs: n.attrs,
+    tagPath: `/${path.reverse().join("/")}`,
+  };
 }
 
 interface RefEntry {
@@ -41,7 +62,7 @@ interface RefEntry {
   /** CDP frameId of the node's document. */
   frameId: string;
   loaderId: string;
-  id: RefIdentity;
+  fp: Fingerprint;
 }
 
 export interface ResolvedRef {
@@ -51,7 +72,7 @@ export interface ResolvedRef {
   session: string | null;
   /** The out-of-process frame's id (its targetId); null in the tab's renderer. */
   oopif: string | null;
-  id: RefIdentity;
+  fp: Fingerprint;
 }
 
 /**
@@ -130,20 +151,15 @@ export class RefTable {
   }
 
   /** Record what a snapshot showed, pinned per document (see pins()). */
-  remember(
-    model: PageModel,
-    pins: ReadonlyMap<string, string>,
-    shown: readonly number[],
-    ids: ReadonlyMap<number, RefIdentity>,
-  ): void {
+  remember(model: PageModel, pins: ReadonlyMap<string, string>, shown: readonly number[]): void {
     for (const i of shown) {
       const n = model.nodes[i]!;
       const loaderId = pins.get(n.frameId);
-      const id = ids.get(i);
-      if (loaderId === undefined || !id) continue;
+      if (loaderId === undefined) continue;
       const ref = refOf(n);
+      const fp = fingerprintOf(model, i);
       this.byRef.delete(ref);
-      this.byRef.set(ref, { frame: n.frame, node: n.node, frameId: n.frameId, loaderId, id });
+      this.byRef.set(ref, { frame: n.frame, node: n.node, frameId: n.frameId, loaderId, fp });
     }
     for (const ref of this.byRef.keys()) {
       if (this.byRef.size <= MAX_REFS) break;
@@ -195,10 +211,10 @@ export class RefTable {
       );
     if (this.frames.get(entry.frameId) !== entry.loaderId) throw stale();
     if (entry.frame === 0)
-      return { ref, node: entry.node, session: null, oopif: null, id: entry.id };
+      return { ref, node: entry.node, session: null, oopif: null, fp: entry.fp };
     const targetId = this.frameTarget(entry.frame);
     const session = targetId ? sessionOf(targetId) : null;
     if (!targetId || !session) throw stale();
-    return { ref, node: entry.node, session, oopif: targetId, id: entry.id };
+    return { ref, node: entry.node, session, oopif: targetId, fp: entry.fp };
   }
 }

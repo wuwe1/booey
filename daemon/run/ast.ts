@@ -4,7 +4,7 @@
 
 import type { ErrorBody } from "../errors.ts";
 import type { NetRecord } from "../events.ts";
-import type { Ref } from "../page/refs.ts";
+import type { Fingerprint, Ref } from "../page/refs.ts";
 import type { SettleReceipt } from "../page/settle.ts";
 
 /**
@@ -38,7 +38,15 @@ export type Step =
   | ({ cmd: "back" } & SettleFlags)
   | ({ cmd: "forward" } & SettleFlags)
   | ({ cmd: "reload" } & SettleFlags)
-  | { cmd: "snap"; ref?: Ref; all?: boolean; max?: number; new?: boolean; interactive?: boolean }
+  | {
+      cmd: "snap";
+      ref?: Ref;
+      all?: boolean;
+      max?: number;
+      new?: boolean;
+      interactive?: boolean;
+      fp?: boolean;
+    }
   | { cmd: "find"; text: string; role?: string; max?: number }
   | {
       cmd: "get";
@@ -94,7 +102,8 @@ export interface TabSummary {
 
 /** What an action reports. */
 export interface ActReceipt {
-  target?: { ref: string; tag: string; role: string; name: string };
+  /** The element it acted on, with the fingerprint a cache stores (clients/ts/heal.ts record()). */
+  target?: { ref: Ref } & Fingerprint;
   /** null with --no-settle. */
   settle: SettleReceipt | null;
   /** Whether the document changed without a navigation; null when unknown or it navigated. */
@@ -126,7 +135,14 @@ export interface StepResults {
   back: ActReceipt;
   forward: ActReceipt;
   reload: ActReceipt;
-  snap: { text: string; cut: Cut; url: string; title: string };
+  /** `refs` with `--fp`: every node in scope that can carry a ref, whatever the budget kept. */
+  snap: {
+    text: string;
+    cut: Cut;
+    url: string;
+    title: string;
+    refs?: Array<{ ref: Ref } & Fingerprint>;
+  };
   find: { text: string; refs: number; cut: Cut };
   get: { value: string | null; cut: boolean };
   click: ActReceipt;
@@ -160,10 +176,11 @@ export type ResultOf<S extends Step> = S extends { cmd: "net"; body: string }
     ? Exclude<StepResults["net"], NetBodyResult>
     : StepResults[S["cmd"]];
 
+/** `step` is the step as parsed, so a caller can replay it (clients/ts/heal.ts record()). */
 export type StepOutcome =
-  | { i: number; line: number; cmd: StepCmd; ok: true; ms: number; result: unknown }
-  | { i: number; line: number; cmd: StepCmd; ok: false; ms: number; error: ErrorBody }
-  | { i: number; line: number; cmd: StepCmd; skipped: true };
+  | { i: number; line: number; cmd: StepCmd; step: Step; ok: true; ms: number; result: unknown }
+  | { i: number; line: number; cmd: StepCmd; step: Step; ok: false; ms: number; error: ErrorBody }
+  | { i: number; line: number; cmd: StepCmd; step: Step; skipped: true };
 
 export interface RunResult {
   ok: boolean;

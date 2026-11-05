@@ -128,8 +128,9 @@ try {
   chkc("has shopee-A", JSON.stringify(browsers), "shopee-A");
   chkc("has shopee-B", JSON.stringify(browsers), "shopee-B");
 
-  // only these routes are served (and /act until U8 moves the heal into the client)
+  // only these routes are served
   for (const [m, path] of [
+    ["POST", "/act"],
     ["GET", "/browsers"],
     ["GET", "/tabs"],
     ["POST", "/tabs/open"],
@@ -558,7 +559,48 @@ try {
   const actAfterClear = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk("a click by a ref the snap showed runs", actAfterClear.status, 200);
   chk("...and clicks that element", JSON.stringify(await clicksA()), '["add-cart"]');
-  chk("...and names it in target", actAfterClear.body.steps[0].result.target.ref, "e4");
+  chk(
+    "...and names it in target, with the fingerprint a cache stores",
+    JSON.stringify(actAfterClear.body.steps[0].result.target),
+    JSON.stringify({
+      ref: "e4",
+      tag: "button",
+      role: "button",
+      name: "加入购物车",
+      attrs: { id: "add-cart", type: "submit", class: "btn primary" },
+      tagPath: "/html/body/button",
+    }),
+  );
+  chk(
+    "a step outcome carries the step as parsed",
+    JSON.stringify(actAfterClear.body.steps[0].step),
+    JSON.stringify({ cmd: "click", ref: "e4", settle: false }),
+  );
+  await sendA(1001, "Test.navigate", {});
+  await wait(100);
+  const fpSnap = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    steps: [{ cmd: "snap", max: 10, fp: true }],
+  });
+  const fpResult = fpSnap.body.steps?.[0]?.result;
+  chk(
+    "snap --fp lists every ref with its fingerprint, out-of-process frames included, past a budget that cut the text",
+    `${fpResult?.cut !== null} ${JSON.stringify(fpResult?.refs?.map((r) => [r.ref, r.name, r.tagPath]))}`,
+    'true [["e4","加入购物车","/html/body/button"],["f1e4","iframe 里的输入","/html/body/iframe/html/body/input"]]',
+  );
+  const viaList = await act(1001, [{ cmd: "click", ref: "e4" }]);
+  chk(
+    "...and those refs resolve though the text showed none of them",
+    `${fpResult?.text?.includes("e4")} ${viaList.status} ${JSON.stringify(await clicksA())}`,
+    'false 200 ["add-cart"]',
+  );
+  chk(
+    "...and a plain snap carries no refs list",
+    (await jpost("/run", { browser: "shopee-A", tab: 1001, script: "snap" })).body.steps[0].result
+      .refs,
+    undefined,
+  );
 
   // ---- refs fail closed (page/refs.ts, page/input.ts) ----
   await sendA(1001, "Test.page", { name: "twins" });

@@ -10,7 +10,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { act, BooeyAgent, BooeyError, booey, daemonFiles } from "../clients/ts/index.ts";
+import { elementHash, record, replay } from "../clients/ts/heal.ts";
+import { BooeyError, booey, daemonFiles } from "../clients/ts/index.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.argv[2] || 9233);
@@ -288,91 +289,52 @@ try {
   const closed = await rejection("a closed tab", opened.do({ cmd: "get", what: "title" }));
   chk("...is UNKNOWN_TAB", closed.code, "UNKNOWN_TAB");
 
-  // ---- L3 (POST /act until U8): heal by identity, the agent loop ----
+  // ---- L3: clients/ts/heal.ts over /run (record, replay, migrate, needsInference) ----
+  const clicks = async () =>
+    JSON.stringify((await shop.do({ cmd: "cdp", method: "Test.clicks" })).result.clicks);
+  const testPage = (name) => shop.do({ cmd: "cdp", method: "Test.page", params: { name } });
   await shop.snap();
-  const [clicked] = await act(shop, [{ ref: "e4", method: "click" }]);
-  chk("act by ref clicks and names its target", `${clicked.ok} ${clicked.target?.ref}`, "true e4");
-  const btn = clicked.target;
-  await shop.do({ cmd: "cdp", method: "Test.clicks" });
-  const [cached] = await act(shop, [{ method: "click", elementHash: btn.elementHash }]);
+  await clicks();
+  const cached = record(await shop.run([{ cmd: "click", ref: "e4" }]));
   chk(
-    "a cached elementHash with one match acts without healing",
-    cached.ok === true && cached.healed === undefined,
+    "record keeps the step without its ref, with its element's fingerprint",
+    JSON.stringify(cached.map((a) => [a.step, a.fp?.name, a.fp?.attrs.id])),
+    '[[{"cmd":"click"},"加入购物车","add-cart"]]',
+  );
+  await clicks();
+  const hit = await replay(shop, cached);
+  chk(
+    "replay on the same page hits by elementHash: no migration",
+    `${hit.ok} ${hit.migrated} ${await clicks()}`,
+    'true false ["add-cart"]',
+  );
+  await testPage("redesign");
+  const healed = await replay(shop, cached);
+  const healedTarget = healed.results[0]?.steps[0]?.result?.target;
+  chk(
+    "after a redesign (new node, churned class, a promo beside it) replay heals and says migrated",
+    `${healed.ok} ${healed.needsInference} ${healed.migrated} ${healedTarget?.ref} ${await clicks()}`,
+    'true false true e14 ["add-cart"]',
+  );
+  chk(
+    "...and hands back the cache with the identity as found now",
+    elementHash(healed.actions[0].fp) !== elementHash(cached[0].fp) &&
+      healed.actions[0].fp.attrs.class === "Button_root__x7f2 primary",
     true,
   );
-  chk(
-    "...on that element",
-    JSON.stringify((await shop.do({ cmd: "cdp", method: "Test.clicks" })).result.clicks),
-    '["add-cart"]',
-  );
-  const [fuzzy] = await act(shop, [
-    { method: "click", elementHash: "0000000000000000", fingerprint: btn.fingerprint },
-  ]);
-  chk(
-    "a lost elementHash heals by the fuzzy fingerprint",
-    `${fuzzy.ok} ${fuzzy.healMethod}`,
-    "true fuzzy",
-  );
-  chk(
-    "...with the relocated identity for the cache",
-    typeof fuzzy.relocated?.elementHash,
-    "string",
-  );
-  const [lost] = await act(shop, [{ method: "click", elementHash: "0000000000000000" }]);
-  chk("a missing element asks for inference", `${lost.ok} ${lost.needsInference}`, "false true");
-  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "twins" } });
+  const exact = await replay(shop, healed.actions);
+  chk("...which the next replay hits exactly", `${exact.ok} ${exact.migrated}`, "true false");
+  await testPage("twins");
   await shop.snap();
-  await shop.do({ cmd: "cdp", method: "Test.clicks" });
-  const twins = (
-    await act(shop, [
-      { ref: "e7", method: "hover" },
-      { ref: "e8", method: "hover" },
-    ])
-  ).map((r) => r.target);
-  chk("twins share an elementHash", twins[0].elementHash, twins[1].elementHash);
-  const [twinAct] = await act(shop, [
-    { method: "click", elementHash: twins[0].elementHash, fingerprint: twins[0].fingerprint },
-  ]);
-  chk("a cached identity among twins defers to inference", twinAct.needsInference, true);
+  await clicks();
+  const twinCache = record(await shop.run([{ cmd: "hover", ref: "e7" }]));
+  const tie = await replay(shop, [{ ...twinCache[0], step: { cmd: "click" } }]);
   chk(
-    "...and clicks neither",
-    JSON.stringify((await shop.do({ cmd: "cdp", method: "Test.clicks" })).result.clicks),
-    "[]",
+    "identical twins: replay stops with needsInference and clicks neither",
+    `${tie.ok} ${tie.needsInference} ${tie.stopped?.reason} ${tie.results.length} ${await clicks()}`,
+    "false true 2 elements share its identity 0 []",
   );
-  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "base" } });
-  const unseen = await rejection(
-    "act on a ref no snapshot showed",
-    act(shop, [{ ref: "e999", method: "click" }]),
-  );
-  chk(
-    "...404 UNKNOWN_REF, nothing run before it",
-    `${unseen.status} ${unseen.code} ${JSON.stringify(unseen.results)}`,
-    "404 UNKNOWN_REF []",
-  );
-
-  let inferCalls = 0;
-  const store = new Map();
-  const agent = new BooeyAgent(shop, {
-    llm: {
-      infer: () => {
-        inferCalls++;
-        return [{ ref: "e4", method: "click" }];
-      },
-    },
-    cache: { get: (k) => store.get(k) ?? null, set: (k, v) => void store.set(k, v) },
-  });
-  const a1 = await agent.do("点那个按钮");
-  chk(
-    "agent first run: snapshot + llm + act, cache written",
-    `${a1.reinferred} ${a1.ok} ${inferCalls} ${store.size}`,
-    "true true 1 1",
-  );
-  const a2 = await agent.do("点那个按钮");
-  chk(
-    "agent second run: replayed from cache, llm not called",
-    `${a2.fromCache} ${a2.ok} ${inferCalls}`,
-    "true true 1",
-  );
+  await testPage("base");
 
   // ---- two browsers: a browser-less open is ambiguous ----
   spawnNode(["daemon/test-mock-ext.ts", String(PORT), "browser-B", "shopee-B"]);
