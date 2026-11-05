@@ -1010,9 +1010,10 @@ const title = await relay.evalFn(tab.tabId, () => document.title);
 `clients/ts` adds thin helpers over L1, L2 and `/run`. None of them polls: each
 waiting helper is one daemon wait.
 
-- `relay.openTab(url, {timeoutMs?})` — open a background tab, then `/run`
-  `wait --url` until its first document commits (this attaches the tab), so the
-  returned `TabInfo` carries the real URL. A timeout returns the blank tab.
+- `relay.openTab(url, {timeoutMs?})` — open a background tab and return its
+  `TabInfo` with the real URL: from the tab list when Chrome already reports it
+  (the usual case), else after `/run` `wait --url` sees its first document
+  commit (that attaches the tab). A timeout returns the blank tab.
 - `relay.withTab(target, fn, {events?, openUrl?})` — attach the tab, run `fn`,
   and detach. It detaches only a tab it attached (or opened) itself; it leaves a
   pre-attached tab as found. `target` is a URL regex, a tabId, or a `TabInfo`.

@@ -24,9 +24,8 @@
 // version's snapshot hands a caller to act on; scenarios only pass it back.
 // v3 spans two snapshot shapes (indexedText + selectorMap, then text + refs),
 // two /act shapes (by index, then by ref), then /run (a click that settles in
-// the daemon), then the daemon's waits (`wait --response`, `net --bodies`, an
-// openTab that waits for the commit event); the adapter reads whichever the
-// checkout answers and speaks whichever it takes.
+// the daemon), then the daemon's waits (`wait --idle`, `net --bodies`); the
+// adapter reads whichever the checkout answers and speaks whichever it takes.
 // `rec.time(phase, fn)` records a phase; each op names its own phases.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -51,8 +50,8 @@ function v3({ lib, base, browser, rec, cli }) {
   // Since /run: a click settles in the daemon, settled() is `wait --idle` there,
   // and Network is always recorded (no `net` subscription to ask for).
   const hasRun = "run" in lib.RelayClient.prototype;
-  // Since the daemon's waits: the client's own event fold is gone, a capture is
-  // one /run, and openTab leaves the tab attached (it waited on the commit).
+  // Since the daemon's waits: the client's own event fold is gone, and a
+  // capture is one /run.
   const daemonWaits = !("collectNetRecords" in lib);
   const tabOf = (info) => ({ tabId: info.tabId, attached: false });
   // v3 has attach-before-send: the first op on a tab pays for it, as a caller would.
@@ -100,10 +99,7 @@ function v3({ lib, base, browser, rec, cli }) {
   return {
     browsers: () => relay.browsers(),
     tabs: async () => (await relay.tabs()).map((t) => ({ tab: tabOf(t), url: t.url })),
-    open: async (url) => ({
-      ...tabOf(await rec.time("openTab", () => relay.openTab(url))),
-      attached: daemonWaits,
-    }),
+    open: async (url) => tabOf(await rec.time("openTab", () => relay.openTab(url))),
     findTab: async (re) => tabOf(await rec.time("findTab", () => relay.findTab(re))),
     async eval(tab, fn) {
       await ready(tab);

@@ -382,8 +382,7 @@ a cross-site iframe) pass since `/act` takes refs. The v3 adapter speaks both v3
 `/act` shapes (by index while snapshots were cached, by ref since), so `--root`
 can still compare those checkouts on S1–S6. A checkout whose client no longer
 exports `collectNetRecords` has the daemon's waits: its S3 capture is one `/run`
-(the trigger, `wait --idle`, `net --bodies`), and its `openTab` leaves the tab
-attached.
+(the trigger, `wait --idle`, `net --bodies`).
 
 `test/integration.mjs` spawns the real daemon and two mock-ext processes. It
 asserts multi-browser addressing (by id, by label, and by tab handle with no

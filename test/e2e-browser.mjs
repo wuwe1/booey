@@ -291,7 +291,7 @@ try {
   const other = await relay.openTab(
     `data:text/html,${encodeURIComponent("<title>booey-own</title>")}`,
   );
-  await relay.detach(other.tabId); // openTab attached it to wait for the commit
+  await relay.detach(other.tabId); // openTab attaches when it had to wait for the commit
   const direct = await extWorker().evaluate(
     (id) =>
       new Promise((r) =>

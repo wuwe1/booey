@@ -366,9 +366,13 @@ export class RelayClient {
     const tab = r.result?.tab;
     if (!tab) throw new RelayError(`tabs/open returned no tab for ${url}`, "INTERNAL", false);
 
-    // chrome.tabs.create answers before the navigation commits, so the URL is
-    // usually still blank here. The daemon waits for the commit event (this
-    // attaches the tab); a timeout leaves the blank tab, as it was.
+    // chrome.tabs.create answers before Chrome knows the tab's URL. The tab list
+    // usually has it a moment later; when it does not, the daemon waits for the
+    // commit event (which attaches the tab), and a timeout leaves the blank tab.
+    const seen = (await this.tabs()).find((t) => t.tabId === tab.tabId);
+    if (!seen)
+      throw new RelayError(`tab ${tab.tabId} vanished right after opening ${url}`, "NOT_FOUND");
+    if (seen.url && seen.url !== "about:blank") return seen;
     const run = await this.run(
       [{ cmd: "wait", cond: { url: "^(?!about:blank$)." }, timeout: opts.timeoutMs ?? 15_000 }],
       { tab: tab.handle },
