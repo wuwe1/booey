@@ -125,6 +125,12 @@ ok(
 const bin = resolve(installed, "dist", "cli", "booey.js");
 const extPath = run(process.execPath, [bin, "ext", "path"], { cwd: consumer });
 ok("`ext path` resolves inside the package", extPath === resolve(installed, "extension"), extPath);
+const runHelp = run(process.execPath, [bin, "run", "--help"], { cwd: consumer });
+ok(
+  "`run --help` prints the command table from the package",
+  runHelp.includes("dialog accept [text]"),
+  runHelp.slice(0, 200),
+);
 
 // 6. end to end from the installed copy: daemon + mock ext + client
 function spawnInstalled(rel, args) {
@@ -158,6 +164,17 @@ if (up && connected) {
     const r = await relay.eval(tabs[0].tabId, "1+1");
     ok("packaged client evaluates through the packaged daemon", r !== undefined);
   }
+
+  const ran = spawnSync(
+    process.execPath,
+    [bin, "run", "--port", String(PORT), "-b", "packaged-A", "tabs"],
+    { cwd: consumer, encoding: "utf8" },
+  );
+  ok(
+    "`booey run` drives the packaged daemon",
+    ran.status === 0 && ran.stdout.startsWith("✓ tabs"),
+    ran.stdout + ran.stderr,
+  );
 
   const doctor = spawnSync(process.execPath, [bin, "doctor", "--port", String(PORT)], {
     cwd: consumer,

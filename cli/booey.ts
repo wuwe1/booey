@@ -9,7 +9,6 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, unlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { helpText } from "../daemon/run/parse.ts";
 import { DEFAULT_PORT } from "../daemon/wire.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -24,6 +23,10 @@ function firstExisting(...paths: string[]): string {
 const DAEMON_SCRIPT = firstExisting(
   resolve(__dirname, "..", "daemon", "server.ts"),
   resolve(__dirname, "..", "daemon", "server.js"),
+);
+const PARSE_MODULE = firstExisting(
+  resolve(__dirname, "..", "daemon", "run", "parse.ts"),
+  resolve(__dirname, "..", "daemon", "run", "parse.js"),
 );
 // The extension is shipped verbatim (never compiled), so it sits at the package
 // root — one level up from cli/, two from dist/cli/.
@@ -295,6 +298,8 @@ const cmds: Record<string, () => Promise<void>> = {
     for (let i = 0; i < argv.length; i++) {
       const a = argv[i]!;
       if (a === "-h" || a === "--help") {
+        // Loaded only here: every CLI process would otherwise pay for the grammar's imports.
+        const { helpText } = await import(PARSE_MODULE);
         console.log(`booey run [-t t7] [-b shopA] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
 
 One command per line; # comments; "double quotes" group. Commands:

@@ -7,6 +7,7 @@
 //   BOOEY_CHROME=<binary> BOOEY_PLAYWRIGHT=<playwright-core entry> to override
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import http from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -311,7 +312,7 @@ try {
   // A service worker restart: Chrome keeps the extension's debugger sessions
   // (measured), the new worker finds them by probing and reports them in hello,
   // and the daemon keeps the attachment, its cursor, and its refs.
-  await relay.attach(l3.tabId, { events: ["nav"] });
+  await relay.attach(l3.tabId);
   const [refK2] = refOf((await relay.snapshot(l3.tabId)).text, "button", "Keep");
   const beforeStop = await relay.readEvents(l3.tabId);
   const browserState = [...daemon.registry.browsers.values()][0];
@@ -390,6 +391,164 @@ try {
     JSON.stringify(await clicked(bg.tabId)),
   );
   await relay.closeTab(bg.tabId);
+
+  // /run on real Chromium: open the bench shop page, snap, click a ref, settle, read.
+  const fixtures = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://x");
+    if (url.pathname === "/shop.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(readFileSync(join(ROOT, "test/fixtures/bench/shop.html")));
+    } else if (url.pathname === "/api/reviews") {
+      const n = Number(url.searchParams.get("page"));
+      setTimeout(() => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ page: n, reviews: [{ author: `b${n}`, text: `review ${n}` }] }));
+      }, 40);
+    } else if (url.pathname === "/poll.html") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        `<title>poll</title><script>setInterval(() => fetch("/api/reviews?page=9"), 60)</script>`,
+      );
+    } else if (url.pathname === "/nav.html") {
+      res.writeHead(200, { "content-type": "text/html" });
+      res.end(
+        `<title>nav</title><a id=go href="/shop.html">To the shop</a>` +
+          `<button id=al onclick="alert('hi there');this.textContent='alerted'">Alert</button>`,
+      );
+    } else {
+      res.writeHead(204);
+      res.end();
+    }
+  });
+  await new Promise((r) => fixtures.listen(0, "127.0.0.1", r));
+  const site = `http://127.0.0.1:${fixtures.address().port}`;
+  const runReq = async (body) => {
+    const r = await fetch(`http://127.0.0.1:${port}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    return { status: r.status, body: await r.json() };
+  };
+  const refIn = (text, re) => text.match(re)?.[1];
+  try {
+    const opened = await runReq({ script: `open ${site}/shop.html\nsnap` });
+    ok(
+      "run: open + snap on the shop page",
+      opened.status === 200,
+      opened.body.text ?? opened.body.error,
+    );
+    const shopTab = opened.body.tab?.tab;
+    ok(
+      "run: open names the new tab's handle in the trailer",
+      /^t\d+$/.test(shopTab ?? ""),
+      opened.body.text,
+    );
+    const snapText = opened.body.steps?.[1]?.result?.text ?? "";
+    const addRef = refIn(snapText, /(e\d+) button "Add to cart"/);
+    const reviewsRef = refIn(snapText, /(e\d+) button "Load reviews"/);
+    const clicked = await runReq({
+      tab: shopTab,
+      script: `click ${addRef}\nget text ${addRef}\nclick ${reviewsRef}`,
+    });
+    const lines = clicked.body.text?.split("\n") ?? [];
+    ok("run: click a ref, settle, read its text", clicked.status === 200, clicked.body.text);
+    ok(
+      "run: the click's receipt says the DOM changed",
+      /^✓ click e\d+ {2}button "Add to cart" {2}dom changed {2}settled \d+ms$/.test(lines[0] ?? ""),
+      lines[0],
+    );
+    ok("run: get text reads what the click wrote", lines[1]?.endsWith('"Added"'), lines[1]);
+    ok(
+      "run: a click that fetches waits for its five requests",
+      /^✓ click e\d+ {2}button "Load reviews" {2}\+5 req, dom changed {2}settled \d+ms$/.test(
+        lines[2] ?? "",
+      ),
+      lines[2],
+    );
+    ok(
+      "run: ...and settled after they finished (>= 40ms server delay + 100ms quiet)",
+      (clicked.body.steps?.[2]?.result?.settle?.ms ?? 0) >= 140,
+      JSON.stringify(clicked.body.steps?.[2]?.result?.settle),
+    );
+
+    const nav = await runReq({ tab: shopTab, script: `goto ${site}/nav.html\nsnap` });
+    ok(
+      "run: goto reports where it navigated",
+      nav.body.text?.includes(`navigated → ${site}/nav.html`),
+      nav.body.text,
+    );
+    const goRef = refIn(nav.body.steps?.[1]?.result?.text ?? "", /(e\d+) link "To the shop"/);
+    const followed = await runReq({ tab: shopTab, script: `click ${goRef}\nget title` });
+    ok(
+      "run: a click that navigates reports navigated → the new URL",
+      followed.body.text?.split("\n")[0]?.includes(`navigated → ${site}/shop.html`),
+      followed.body.text,
+    );
+    ok(
+      "run: the trailer shows the new page",
+      followed.body.text?.includes(`-- ${shopTab} `) &&
+        followed.body.text?.includes(`${site}/shop.html`),
+      followed.body.text,
+    );
+
+    const thrown = await runReq({ tab: shopTab, script: 'eval throw new Error("boom")' });
+    ok(
+      "run: eval that throws is 422 PAGE_ERROR with the exception text",
+      thrown.status === 422 &&
+        thrown.body.code === "PAGE_ERROR" &&
+        thrown.body.error.startsWith("Error: boom"),
+      `${thrown.status} ${thrown.body.code} ${thrown.body.error}`,
+    );
+    const rawEval = await runReq({
+      tab: shopTab,
+      script: 'cdp Runtime.evaluate {"expression":"throw 1"}',
+    });
+    ok(
+      "run: raw cdp Runtime.evaluate keeps exceptionDetails in a success",
+      rawEval.status === 200 && !!rawEval.body.steps?.[0]?.result?.result?.exceptionDetails,
+      JSON.stringify(rawEval.body).slice(0, 200),
+    );
+
+    // Playwright, the harness's own CDP client, dismisses every dialog nobody
+    // listens for; a listener that does nothing leaves it to booey.
+    ctx.on("dialog", () => {});
+    const dlg = await runReq({ tab: shopTab, script: `goto ${site}/nav.html\nsnap` });
+    const alRef = refIn(dlg.body.steps?.[1]?.result?.text ?? "", /(e\d+) button "Alert"/);
+    const t0 = Date.now();
+    const alerted = await runReq({
+      tab: shopTab,
+      script: `click ${alRef}\ndialog accept\nget text ${alRef}`,
+    });
+    const al = alerted.body.text?.split("\n") ?? [];
+    ok(
+      "run: a click that opens an alert returns at once with the dialog in its receipt",
+      al[0]?.includes('dialog open: alert "hi there"') && Date.now() - t0 < 3000,
+      alerted.body.text,
+    );
+    ok(
+      "run: dialog accept answers it, and the page runs on",
+      alerted.status === 200 && al[2]?.endsWith('"alerted"'),
+      alerted.body.text,
+    );
+    const t1 = Date.now();
+    const idle = await runReq({ tab: shopTab, script: "wait --idle" });
+    ok(
+      "run: wait --idle on a page quiet since before it looked answers at once",
+      idle.status === 200 && Date.now() - t1 < 60,
+      `${idle.body.text} ${Date.now() - t1}ms`,
+    );
+    const poll = await runReq({ script: `open ${site}/poll.html\nwait --idle --timeout 700` });
+    ok(
+      "run: a page that keeps fetching is never idle (504 TIMEOUT)",
+      poll.status === 504 && poll.body.code === "TIMEOUT",
+      `${poll.status} ${poll.body.text}`,
+    );
+    await runReq({ tab: poll.body.tab?.tab, script: "close" });
+    await runReq({ tab: shopTab, script: "close" });
+  } finally {
+    fixtures.close();
+  }
 } finally {
   await ctx?.close().catch(() => {});
   await daemon.close();

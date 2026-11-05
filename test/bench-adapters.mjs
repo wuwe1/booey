@@ -22,9 +22,10 @@
 //
 // Snap = { text, nodes, refs(role, name) -> ref[] }. A ref is whatever this
 // version's snapshot hands a caller to act on; scenarios only pass it back.
-// v3 spans two snapshot shapes (indexedText + selectorMap, then text + refs) and
-// two /act shapes (by index, then by ref); the adapter reads whichever the
-// checkout answers and speaks whichever its /act takes.
+// v3 spans two snapshot shapes (indexedText + selectorMap, then text + refs),
+// two /act shapes (by index, then by ref), and then /run (a click that settles
+// in the daemon); the adapter reads whichever the checkout answers and speaks
+// whichever it takes.
 // `rec.time(phase, fn)` records a phase; each op names its own phases.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,6 +47,9 @@ function v3({ lib, base, browser, rec, cli }) {
   const relay = new lib.RelayClient({ base, browser });
   // /act took {index} (the number in a main-frame ref) while snapshots were cached.
   const byIndex = "snapshotRead" in lib.RelayClient.prototype;
+  // Since /run: a click settles in the daemon, settled() is `wait --idle` there,
+  // and Network is always recorded (no `net` subscription to ask for).
+  const hasRun = "run" in lib.RelayClient.prototype;
   const tabOf = (info) => ({ tabId: info.tabId, attached: false });
   // v3 has attach-before-send: the first op on a tab pays for it, as a caller would.
   const ready = async (tab, opts) => {
@@ -103,7 +107,7 @@ function v3({ lib, base, browser, rec, cli }) {
       await rec.time("settled", () => relay.settled(tab.tabId));
     },
     async capture(tab, re, trigger) {
-      await ready(tab, { events: ["net"] });
+      await ready(tab, hasRun ? {} : { events: ["net"] });
       await rec.time("click", () => relay.evalFn(tab.tabId, trigger));
       return await rec.time("capture", () => relay.captureResponses(tab.tabId, re));
     },
@@ -122,6 +126,11 @@ function v3({ lib, base, browser, rec, cli }) {
     },
     async click(tab, ref) {
       await ready(tab);
+      if (hasRun) {
+        const r = await rec.time("act", () => relay.run(`click ${ref}`, { tab: tab.tabId }));
+        if (!r.ok) throw new Error(`act failed: ${r.text}`);
+        return r.steps[0];
+      }
       const action = { ...draft(ref), method: "click" };
       const acted = await rec.time("act", () => relay.act(tab.tabId, [action]));
       if (!acted[0]?.ok) throw new Error(`act failed: ${JSON.stringify(acted)}`);

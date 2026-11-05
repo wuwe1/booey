@@ -21,7 +21,14 @@ import { NetTracker, Pulse } from "../events.ts";
  * document never armed. `where` is the trailer's URL and title.
  */
 export const PAGE_EXPR = {
-  readyState: "document.readyState",
+  /**
+   * The load state, and how long ago (page time) the page's last request ended:
+   * the later of every resource's responseEnd and the document's load. null
+   * when the resource timing buffer is full (250 by default), since later
+   * requests are then missing from it.
+   */
+  loadState:
+    '[document.readyState,(()=>{const r=performance.getEntriesByType("resource");if(r.length>=250)return null;let e=0;for(const x of r)e=Math.max(e,x.responseEnd||x.startTime);const n=performance.getEntriesByType("navigation")[0];if(n)e=Math.max(e,n.loadEventEnd||n.responseEnd);return performance.now()-e})()]',
   arm: '(()=>{const k=Symbol.for("booey.mutations");let p=globalThis[k];if(!p){p={n:0};new MutationObserver((r)=>{p.n+=r.length}).observe(document,{subtree:true,childList:true,attributes:true,characterData:true});Object.defineProperty(globalThis,k,{value:p})}return p.n})()',
   read: 'globalThis[Symbol.for("booey.mutations")]?.n??-1',
   where: "[location.href,document.title]",
@@ -68,8 +75,14 @@ export interface SettleOpts {
 export class PageWatch {
   readonly pulse = new Pulse();
   readonly net = new NetTracker();
-  /** When observation began: no request from before it can be known. */
+  /** When observation began: no request from before it can be known from events. */
   readonly since = Date.now();
+  /**
+   * The earliest moment the page can be known quiet from: `since`, or earlier
+   * when the page's own resource timing says its last request ended before
+   * the attach (seed).
+   */
+  quietFrom = this.since;
   mainFrame: string | null = null;
   loading = false;
   /** Main-frame navigations: started, committed, within the document. */
@@ -80,21 +93,26 @@ export class PageWatch {
   dialog: Dialog | null = null;
 
   /**
-   * What the attach setup read: the frame tree's root and document.readyState.
+   * What the attach setup read: the frame tree's root and PAGE_EXPR.loadState.
    * A freshly opened tab still shows its initial about:blank, whose readyState
    * is "complete", until the URL it was opened with commits: that blank document
-   * counts as loading while Chrome reports the tab loading.
+   * counts as loading while Chrome reports the tab loading. A loaded page whose
+   * last request ended before the attach was already quiet then, so `wait
+   * --idle` need not wait out a quiet window that began before it looked.
    */
   seed(
     root: { id?: string; url?: string } | undefined,
-    readyState: unknown,
+    loadState: unknown,
     tabLoading: boolean,
   ): void {
     if (root?.id) this.mainFrame = root.id;
     if (root?.url && !this.url) this.url = root.url;
+    if (!Array.isArray(loadState) || typeof loadState[0] !== "string") return;
     const initial = !root?.url || root.url === "about:blank";
-    if (typeof readyState === "string")
-      this.loading = readyState !== "complete" || (tabLoading && initial);
+    this.loading = loadState[0] !== "complete" || (tabLoading && initial);
+    const ago = loadState[1];
+    if (!this.loading && typeof ago === "number" && ago >= 0)
+      this.quietFrom = Math.min(this.since, Date.now() - ago);
   }
 
   fold(method: string, p: any, sessionId?: string): void {
@@ -222,15 +240,16 @@ export function settleAfter(
 
 /**
  * `wait --idle`: no load in progress and no request in flight for quietMs. The
- * window may have begun before the call (the tab is watched from attach on), the
- * way Playwright's networkidle answers at once when already reached.
+ * window may have begun before the call (the tab is watched from attach on, and
+ * its resource timing covers the time before), the way Playwright's networkidle
+ * answers at once when already reached.
  */
 export function waitIdle(
   w: PageWatch,
   o: { quietMs: number; capMs: number },
   signal?: AbortSignal,
 ): Promise<SettleReceipt> {
-  return settle(w, w.mark(), { quietFrom: w.since, countFrom: 0, graceMs: 0, ...o }, signal);
+  return settle(w, w.mark(), { quietFrom: w.quietFrom, countFrom: 0, graceMs: 0, ...o }, signal);
 }
 
 /** Until the main frame's load ended (or capMs). Whether it did. */

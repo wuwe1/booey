@@ -72,7 +72,11 @@ const q = (s: string) => JSON.stringify(s);
 const sleep = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve) => {
     const t = setTimeout(resolve, ms);
-    signal.addEventListener("abort", () => (clearTimeout(t), resolve()), { once: true });
+    const stop = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    signal.addEventListener("abort", stop, { once: true });
   });
 
 function use(ctx: Ctx): Tab {
@@ -185,7 +189,9 @@ async function act(
   const el = s.ref ? tab.refs.resolve(s.ref, (t) => tab.sessionOf(t)) : null;
   const w = att.watch;
   const settles = s.settle !== false;
-  const before = settles ? await evalRead(tab, ctx.lease, PAGE_EXPR.arm).catch(() => null) : null;
+  // An open dialog blocks the page: an evaluate would get no answer until it closes.
+  const before =
+    settles && !w.dialog ? await evalRead(tab, ctx.lease, PAGE_EXPR.arm).catch(() => null) : null;
   const mark: Mark = w.mark();
   const stop = { done: false };
   const dispatch = withGroup(cdpOf(tab, ctx.lease), (cdp) => perform(cdp, el));
@@ -211,11 +217,6 @@ async function act(
   const r: ActReceipt = { ...(el ? { target: describe(el) } : {}), settle, dom };
   const what = r.target ? `${r.target.role || r.target.tag} ${q(r.target.name)}  ` : "";
   return { result: r, note: `${what}${outcome(r)}` };
-}
-
-/** A navigation step: dispatch, then settle like any action. */
-async function navigate(ctx: Ctx, s: SettleFlags, go: (cdp: CdpCall) => Promise<void>) {
-  return act(ctx, s, (cdp) => go(cdp));
 }
 
 async function history(cdp: CdpCall, delta: -1 | 1): Promise<void> {
@@ -357,13 +358,13 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
     return { result: { closed: tab.handle }, note: tab.handle };
   },
   goto: (ctx, s) =>
-    navigate(ctx, s, async (cdp) => {
+    act(ctx, s, async (cdp) => {
       const r = await cdp("Page.navigate", { url: s.url });
       if (r?.errorText) throw new BooeyError("NAV_FAILED", `${s.url}: ${r.errorText}`);
     }),
-  back: (ctx, s) => navigate(ctx, s, (cdp) => history(cdp, -1)),
-  forward: (ctx, s) => navigate(ctx, s, (cdp) => history(cdp, 1)),
-  reload: (ctx, s) => navigate(ctx, s, async (cdp) => void (await cdp("Page.reload", {}))),
+  back: (ctx, s) => act(ctx, s, (cdp) => history(cdp, -1)),
+  forward: (ctx, s) => act(ctx, s, (cdp) => history(cdp, 1)),
+  reload: (ctx, s) => act(ctx, s, async (cdp) => void (await cdp("Page.reload", {}))),
   async snap(ctx, s) {
     const snap = await use(ctx).snapshot({
       ...(s.ref ? { scope: s.ref } : {}),

@@ -4,7 +4,7 @@
 // status and still carries the whole RunResult.
 
 import { RUN_MAX_OUT, RUN_TIMEOUT_MS } from "../config.ts";
-import { BooeyError, type ErrorBody } from "../errors.ts";
+import { BooeyError, ERRORS, type ErrorBody } from "../errors.ts";
 import { PAGE_EXPR } from "../page/settle.ts";
 import { type Lease, releaseLease } from "../sched.ts";
 import type { Registry, Tab } from "../state.ts";
@@ -62,7 +62,7 @@ const indent = (text: string) =>
 
 /** The trailer's tab: url and title read from the page when it is attached and not blocked. */
 async function trailerTab(tab: Tab | null, lease: Lease): Promise<TabSummary | null> {
-  if (!tab || !tab.browser.tabs.has(tab.id)) return null;
+  if (!tab?.browser.tabs.has(tab.id)) return null;
   const s = summary(tab);
   const att = tab.attachment;
   if (!att || att.watch.dialog || !tab.browser.connected) return s;
@@ -183,5 +183,5 @@ export async function runRequest(
     text: transcript(steps, outcomes, done, tab, req.maxOut ?? RUN_MAX_OUT),
   };
   if (!failed) return { http: 200, body: result };
-  return { http: new BooeyError(failed.code, "").http, body: { ...failed, ...result } };
+  return { http: ERRORS[failed.code].http, body: { ...failed, ...result } };
 }

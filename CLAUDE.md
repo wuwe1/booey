@@ -39,6 +39,7 @@ npm run bench -- --mode mock|real [--root dir]...  # cost per scenario (HTTP/WS 
 
 node daemon/server.ts [port]                     # run the daemon (default 9224)
 node daemon/test-mock-ext.ts <port> <id> <label> # a fake browser (protocol test double)
+node cli/booey.ts run [-t t7] [-b label] '<script>'   # the agent path: one command per line; `run --help`
 node cli/booey.ts <command> [--browser <id|label>] [--port N]   # the CLI; `cli/booey help`
 node cli/booey.ts ext path                   # where to point "Load unpacked"
 node cli/booey.ts ext prepare --port N       # copy of extension/ with booey.json {port}; prints the dir
@@ -62,11 +63,12 @@ daemon/
                    PROTOCOL_VERSION, DEFAULT_PORT, matchesFilter, classifyChromeError
   errors.ts        ERRORS (code → status, retriable) + BooeyError; the only status numbers
   sched.ts         lane scheduling as data: CDP_READS + one entry per wire command
-  config.ts        timeouts, event presets, selector expansion, compileFilter / domainsOf
+  config.ts        timeouts, /run budgets, SETTLE, BASE_EVENTS + extra presets, compileFilter
   state.ts         Registry > Browser > Tab > Attachment: tabs, handles, auto-attach,
                    planReconcile (pure) + reconnect, snapshot, selector (id|label) resolution
   link.ts          Link — one WS: the commands in flight, settle, decode
-  events.ts        EventLog — a ring per attachment, read through boot.gen.seq cursors
+  events.ts        EventLog — a ring per attachment, read through boot.gen.seq cursors;
+                   Pulse (a waiter's wake-up) and NetTracker (requests in flight)
   page/capture.ts  one DOMSnapshot.captureSnapshot per renderer (+ OOPIF fan-out, cap 20)
                    → PageModel: visibility, roles, daemon-side accname, interactivity
   page/render.ts   PageModel → agent text: eNNN/f1eNNN refs, viewport first, budget, scope, new
@@ -75,6 +77,13 @@ daemon/
   page-model.ts    PageModel → NodeRecord (tagPath, elementHash) for the heal; fuzzy relocate
   actions.ts       the closed action vocabulary + action/result types
   act.ts           /act over one tab's capabilities (ActTab): ref or heal → page/input.ts
+  run/ast.ts       the /run vocabulary: Step union, RunResult
+  run/commands.ts  COMMAND_SPECS: one grammar entry per command (parse, JSON check, help)
+  run/parse.ts     script ⇄ Step[], JSON steps → Step[], the static current-tab check
+  run/exec.ts      EXEC: one function per command; act() = mark, dispatch, settle
+  run/run.ts       POST /run: parse, lease, run, transcript (✓ ✗ - lines + trailer)
+  page/settle.ts   PageWatch (load state, navigations, requests, dialog from base
+                   events) + settleAfter / waitIdle / waitLoad; PAGE_EXPR
   create.ts        createDaemon(): the embeddable daemon (router + WS + heartbeat)
   server.ts        standalone entry; port/signals/exit over createDaemon
   test-mock-ext.ts protocol test double; pass id/label to simulate a browser
@@ -90,7 +99,7 @@ tsconfig.extension.json  type-checks background.js (classic SW scripts) against 
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
 test/*.test.ts        unit tests (capture, page-model, refs, fuzzy, agent, create-daemon, wire-gen,
-                      events, reconcile)
+                      events, reconcile, run-parse)
 test/record-capture.mjs  records real Chromium capture output → test/fixtures/capture/*.json.gz
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
 test/bench.mjs        old-vs-new cost benchmark over any checkout; scenarios S1–S8 (fixtures in
@@ -107,19 +116,20 @@ dist/               build output, gitignored, publish only
 - **State has one owner per layer** (`daemon/state.ts`): Registry > Browser >
   Tab > Attachment. A Browser outlives its WS (`Link`, which owns only the wire
   ids in flight); a same-id reconnect swaps `browser.link`. A Tab outlives its
-  attachment and keeps its handle, lane, refs, and revision. Detached is exactly
+  attachment and keeps its handle, lane, and refs. Detached is exactly
   `tab.attachment = null` (`Tab.end`, the one way it ends). Do not add per-tab
   maps on the browser or a second cleanup path. The HTTP layer is a thin router:
   `registry.tab(browser, tabId)` (a handle or a Chrome id), then a Tab method,
   then a thrown `BooeyError` becomes its status and body.
-- **Attach on first use.** `Tab.cdp`, `snapshot`, `/act`, and `/events` call
-  `ensureAttached` (one shared attach, subscription `nav`). A `not_attached`
+- **Attach on first use.** `Tab.cdp`, `snapshot`, `/act`, `/run`, and `/events` call
+  `ensureAttached` (one shared attach, the base subscription). A `not_attached`
   answer means the command never reached the page, so `Tab.cdp` re-attaches and
   retries once. Never retry after a command reached the page.
 - **Reconnect is reconciled, not guessed.** `hello.attached` lists the
   extension's live debugger sessions; `planReconcile` (pure) gives keep / end /
-  adopt. Keep re-installs the filter, re-reads every frame tree, marks a log gap,
-  and moves the revision, in one `attach` round trip. A Browser whose link is down
+  adopt. Keep re-installs the filter, re-reads every frame tree and the load
+  state, marks a log gap, and starts the page watch over, in one `attach` round
+  trip. A Browser whose link is down
   stays addressable for `BROWSER_GRACE_MS`, failing `EXT_DISCONNECTED`.
 - **Tab handles** (`t<n>`) come from one daemon-wide counter: unique across
   browsers, alive as long as the tab and the daemon. A tab vanishes from a full
@@ -140,6 +150,34 @@ dist/               build output, gitignored, publish only
   union, and `CDP_READS` for CDP methods. A CDP command is exclusive by default.
   Add a method to `CDP_READS` only if it is a pure read with no focus, input, or
   navigation effect. Do not add a shared or global command queue.
+- **`/run` is the agent path** (`daemon/run/`). `COMMAND_SPECS` is the one
+  grammar table: a new command is an entry there (the type forces it), a Step
+  variant in `ast.ts`, and an `EXEC` function (the type forces that too). The whole
+  script is parsed and checked (the current tab statically) before anything is
+  sent; a problem is 400 `BAD_SCRIPT` with line and column. The current tab is
+  script-local (`-t`, `open`, `tab`); the daemon holds none between scripts. A
+  failed step stops the run; the response has its status and still carries the
+  whole `RunResult`. Nothing is retried after it reached the page.
+- **A run leases each tab it acts on** (`sched.ts`). Its first exclusive command
+  on a tab takes the lane's lease until the run ends; another caller's exclusive
+  CDP command is stepped over in the queue for up to `BOOEY_LEASE_WAIT_MS`
+  (10s), then fails 409 `TAB_BUSY`. Shared reads from anyone still go, and the
+  run's own reads of the page (`get`, the DOM probe, the trailer) are issued
+  `shared` because the daemon wrote them. `attach` is never held back.
+  `Page.handleJavaScriptDialog` rides the browser lane: while a dialog is open
+  the input that opened it gets no answer, so an answer queued behind it on the
+  tab lane would wait for itself.
+- **Settle is daemon-side and event-driven** (`page/settle.ts`). The attachment's
+  `PageWatch` folds base events into the main frame's load state, navigations,
+  the requests in flight (`NetTracker`, numbered so a settle counts only those
+  that started after its mark), and an open dialog; every event fires its
+  `Pulse`. After an action: up to 150ms for a navigation to start, its load if
+  one did, then 100ms with no request in flight, capped at 5s (`--settle ms`,
+  `--no-settle`). The receipt says what happened (`navigated →`, `+N req`,
+  `dom changed` from a per-document MutationObserver counter, `quiet`). An open
+  dialog ends the dispatch and the settle at once. `wait --idle` counts its quiet
+  window from the page's own resource timing when that says the page was quiet
+  before the attach; nothing polls.
 - **Tab operations use `chrome.tabs`, not the debugger.** `POST /tabs/<op>`
   (open, close, activate) routes through the `TAB_OPS` table in
   `daemon/create.ts`. Add an op there, as a command in `wire.ts`, and as a handler
@@ -161,10 +199,15 @@ dist/               build output, gitignored, publish only
   `chrome.storage.local` on first run. Every browser runs the same extension
   build. Per-profile storage makes the ids distinct on its own. Never put an id in
   the build: the build id is the same in every browser.
-- **The daemon subscribes to events; it does not take a firehose.** `attach`
-  takes an `events` list of selectors or presets (default `nav`). The daemon owns
-  the domains: one wire `attach` carries the compiled filter and a `setup` list
-  (the `X.enable` / `X.disable` diff, focus emulation, auto-attach) that the
+- **The daemon subscribes to events; it does not take a firehose.** Every
+  attachment carries `BASE_EVENTS` (Page lifecycle and dialogs, the four Network
+  request events, Target): settle, refs, dialogs, and request capture read them,
+  so no subscription can leave them blind. A caller can only add extras
+  (`events +console` in /run, the `events` list of `/attach` and
+  `/events/subscribe`); there is no replace-all and no `nav`/`net` preset. The
+  daemon owns the domains: one wire `attach` carries the compiled filter and a
+  `setup` list (the `X.enable` / `X.disable` diff, and on a fresh attachment
+  focus emulation, flat auto-attach, the frame tree, and the load state) that the
   extension runs in parallel, in one round trip. The extension knows no presets
   or domains; it drops an unsubscribed event before it stringifies, sends, or
   stores it. The daemon marks a tab attached before the wire `attach` goes out,
@@ -279,17 +322,26 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=149` (protocol) and `PASS=112`
+`npm test` runs two suites in order. Expect `PASS=186` (protocol) and `PASS=108`
 (client), both with `FAIL=0` and exit 0.
-`npm run test:pack` is separate (`PASS=13`) because it builds a tarball — see
-Distribution. `npm run test:unit` runs the pure-function unit tests (62, among
-them the event-log cursors and `planReconcile`; the
+`npm run test:pack` is separate (`PASS=15`, `booey run` from node_modules included) because it builds a tarball — see
+Distribution. `npm run test:unit` runs the pure-function unit tests (72, among
+them the event-log cursors, `planReconcile`, and the /run grammar: every
+`COMMAND_SPECS` example round-trips script → steps → script and through JSON,
+and parse errors carry line and column; the
 generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=33`). It stops the extension's service worker
+(`PASS=49`). It runs /run against the bench shop page served locally: open,
+snap, a click whose receipt says `dom changed`, `get text`, a click that waits
+for its five requests, `goto` and a link click that report `navigated →`, eval
+throwing 422 `PAGE_ERROR` while raw `cdp Runtime.evaluate` keeps
+`exceptionDetails`, an alert that ends the click at once and `dialog accept`,
+`wait --idle` answering at once on a quiet page and timing out on a polling one.
+(Playwright, the harness's own CDP client, dismisses every dialog nobody listens
+for, so the test adds an empty listener.) It stops the extension's service worker
 (`ServiceWorker.stopWorker`) and asserts that the new worker finds its debugger
 session again, the daemon keeps the attachment, its cursor (truncated, not
 reset), and a ref, and events flow again; that an attach Chrome answers "already
@@ -334,12 +386,20 @@ the filter; one with the session lost or not found ends the attachment, and the
 next use re-attaches with `reset`; a browser whose link is down is 503
 `EXT_DISCONNECTED`), released object groups, refs failing closed (inserted
 twin, never shown, node gone, navigated, covered, a navigating click mid-batch, a
-frame ref), a fresh attach with sessions holding the frame its own setup
-announced, the CLI round-trip, and same-id reconnect.
+frame ref), a fresh attach holding the frame its own auto-attach announced,
+the base subscription (always on; extras added and removed; the old presets
+400), /run (`BAD_SCRIPT` with every line and column and nothing sent, counted by
+`Test.received`; the static current-tab check; JSON steps through the same
+table; `PAGE_ERROR` vs raw `cdp`; a failed step's status, transcript, skipped
+lines and trailer; settle receipts `quiet`, `+2 req`, `dom changed`,
+`navigated →` with the next step `STALE_REF`; the lease; `tab /re/` and
+`AMBIGUOUS_TAB`; open and close; `events +x -x`), the CLI round-trip (`booey run`
+exits 1 on a failed step, 2 on `BAD_SCRIPT`), and same-id reconnect.
 
 The daemon under test uses `BOOEY_CMD_TIMEOUT_MS=500` (give-up path),
-`BOOEY_EVENT_CACHE_CAP=4` (ring truncation) and `BOOEY_ACTIONABLE_MS=200` (the
-covered-element wait), so all three are reachable in the suite.
+`BOOEY_EVENT_CACHE_CAP=4` (ring truncation), `BOOEY_ACTIONABLE_MS=200` (the
+covered-element wait) and `BOOEY_LEASE_WAIT_MS=1000` (`TAB_BUSY`), so all four
+are reachable in the suite.
 The timing assertions have teeth, checked by mutation: an empty `CDP_READS` fails
 "intra-tab reads overlap"; positional response pairing fails "next command gets
 its OWN answer"; a `matchesFilter` that passes everything (the filter the mock
@@ -368,7 +428,11 @@ navigation is 409 STALE_REF"; skipping the hit test fails "a covered element is
 409 NOT_INTERACTABLE"; clicking where the snapshot saw the element (by position)
 fails "an identical twin inserted before the target: the original is clicked";
 resolving refs no snapshot showed fails "a ref no snapshot showed is 404
-UNKNOWN_REF". Keep them that way. An assertion that passes under the bug it names is worse than none.
+UNKNOWN_REF"; no lease (`leasedAway` always false) fails "another run's click
+waits for the holder to end" and `TAB_BUSY`; a lease that holds back reads too
+fails "another run's read overlaps the holder"; skipping the static current-tab
+check fails "BAD_SCRIPT before anything runs" and "still nothing sent"; dropping
+the `exceptionDetails` check in `eval` fails the `PAGE_ERROR` checks. Keep them that way. An assertion that passes under the bug it names is worse than none.
 
 Mock-ext test hooks: a method with a numeric `params.ms` answers after that
 delay, but it does not change what it answers. So a test can time a real method
@@ -381,7 +445,8 @@ with given id N."; the mock keeps Chrome's sessions (`held`) apart from the
 worker's memory (`attached`, the filters). `Test.loseDebugger` drops the session
 with no push; `Test.reconnect {mode: ws|sw|sw-unprobed|debugger, navigate?}`
 drops the WS and says hello again with what that mode leaves behind;
-`Test.objects` counts unreleased `DOM.resolveNode` objects. The
+`Test.objects` counts unreleased `DOM.resolveNode` objects; `Test.received`
+counts the commands that arrived since its last call. The
 mock's handlers are typed by `WireHandlers` (`daemon/wire.ts`), it runs the same
 `matchesFilter` as the real extension (or the filter tests assert nothing), and
 it classifies its errors with the same `classifyChromeError`, on the text Chrome
@@ -395,7 +460,12 @@ advance the `/events` cursor without a reattach. Its main frame is a small butto
 (`PAGES`): `Test.page` swaps it with no event (buttons that leave become detached
 nodes), `Test.navigate` is a new document (new loaderId, `Page.frameNavigated`)
 that reuses the old backendNodeIds as a new renderer would, `Test.insertTwin`
-inserts an identical button with a new id, `Test.cover` lays `div#cookie-banner`
+inserts an identical button with a new id (a navigation, `Test.navigate`, a
+navigating button 20ms after its click, or `Page.navigate`, pushes Chrome's
+sequence: `frameStartedLoading`, `frameNavigated`, then DOMContentLoaded, load
+and `frameStoppedLoading`), `PAGES.settle` has a button that does nothing, one
+that starts two requests (80ms each), and one that changes the DOM (the
+`PAGE_EXPR` counter the mock answers), `Test.cover` lays `div#cookie-banner`
 over the add-cart button, and `Test.clicks` reports what a click hit and what
 text was inserted. The `DOM.*` methods answer by backendNodeId in Chrome's shapes
 and with Chrome's errors (quads in viewport coordinates, a hit test in document
@@ -447,25 +517,25 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
 
 ## Gotchas
 
-- **Commands attach on first use, with `nav`.** A caller that wants `net` events
-  must still subscribe before the traffic (`/attach` or `/events/subscribe`):
-  the auto-attach only enables `Page`. Reading `/events` of an unattached tab
-  attaches it; `/page` and `/sessions` never do.
+- **Commands attach on first use, with the base events.** Requests are recorded
+  from the attach on, so attach (any use does) before the traffic you want to
+  see. Extras (`console`, `dom`, `ws`) are not retroactive either. Reading
+  `/events` of an unattached tab attaches it; `/page` and `/sessions` never do.
 - **A ref works only after a snapshot showed it, in that document.** A ref from
   before a navigation is `STALE_REF`. Across a detach/attach or a reconnect it
   works again while its document is still loaded. Re-snapshot; never store refs
   in a cache (store `target`'s elementHash + fingerprint).
-- **`Page.frameNavigated` is in every subscription** (`REQUIRED_EVENTS`): the ref
+- **`Page.frameNavigated` is in every subscription** (`BASE_EVENTS`): the ref
   table depends on it. An OOPIF's navigations arrive only on its own session, so
   the daemon sends that session `Page.enable` when it attaches.
-- **The page `revision` sees only what is subscribed.** An unsubscribed dirtying
-  event never reaches the daemon, so `nav` alone under-reports document swaps.
-  Never present the revision as more precise than the subscription allows.
-- **Subscriptions are not retroactive.** Subscribe before the traffic you want.
-  `booey net list` fails loudly when Network is not subscribed, rather than
-  return an empty list that reads like "no requests happened".
-- **`Network.disable` drops the response-body buffer.** Fetch the bodies before
-  you narrow a subscription away from Network.
+- **An open JS dialog blocks the page.** Every `Runtime.evaluate` waits until it
+  closes, so the daemon skips its own probes while `PageWatch.dialog` is set,
+  and a run answers it with `dialog accept|dismiss` (browser lane). A second CDP
+  client (DevTools, Playwright) may answer it first; then Chrome says "No dialog
+  is showing".
+- **A detach drops the response-body buffer.** Network is a base event, so a
+  subscription change never disables it, but `detach` does. Fetch the bodies
+  first.
 - **`hello` must carry a non-empty `browser`, the current `version`, and
   `attached`.** If the first two are wrong,
   the daemon closes with `4000` and the extension stops reconnecting for good.

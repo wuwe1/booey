@@ -80,13 +80,14 @@ const FOCUS_EMULATION: WireCall = {
 const FRAME_TREE: WireCall = { method: "Page.getFrameTree" };
 
 /**
- * Read with the frame tree: whether a load is in progress, which settle cannot
- * learn from events that fired before the attach. Sent after Page.enable on the
- * same session, so a load that ends later is reported.
+ * Read with the frame tree: whether a load is in progress and when the page's
+ * last request ended, which settle cannot learn from events that fired before
+ * the attach. Sent after Page.enable on the same session, so a load that ends
+ * later is reported.
  */
-const READY_STATE: WireCall = {
+const LOAD_STATE: WireCall = {
   method: "Runtime.evaluate",
-  params: { expression: PAGE_EXPR.readyState, returnByValue: true },
+  params: { expression: PAGE_EXPR.loadState, returnByValue: true },
 };
 
 /**
@@ -372,7 +373,7 @@ export class Tab {
     const want = domainsOf(selectors);
     const enable = [...want].filter((d) => !have.has(d)).sort();
     const disable = [...have].filter((d) => !want.has(d)).sort();
-    const tail = fresh ? [FOCUS_EMULATION, AUTO_ATTACH, FRAME_TREE, READY_STATE] : [];
+    const tail = fresh ? [FOCUS_EMULATION, AUTO_ATTACH, FRAME_TREE, LOAD_STATE] : [];
     const setup: WireCall[] = [
       ...enable.map((d) => ({ method: `${d}.enable` })),
       ...disable.map((d) => ({ method: `${d}.disable` })),
@@ -394,7 +395,7 @@ export class Tab {
     att.domains = now;
     att.selectors = selectors;
     const at = (call: WireCall) => r.setup[enable.length + disable.length + tail.indexOf(call)];
-    if (fresh) this.seedWatch(att.watch, at(FRAME_TREE), at(READY_STATE));
+    if (fresh) this.seedWatch(att.watch, at(FRAME_TREE), at(LOAD_STATE));
     for (const [i, call] of tail.entries()) {
       const o = r.setup[enable.length + disable.length + i];
       if (!o || o.ok) continue;
@@ -405,7 +406,7 @@ export class Tab {
     return { events: selectors, enabled: [...now].sort(), failed };
   }
 
-  /** What a setup's frame tree and readyState say: the frames refs pin to, and the load state. */
+  /** What a setup's frame tree and load state say: the frames refs pin to, and the page's state. */
   private seedWatch(watch: PageWatch, tree?: Outcome, ready?: Outcome): void {
     const frameTree = tree?.ok ? (tree.result as any)?.frameTree : undefined;
     if (frameTree) this.refs.seed(loadersOf(frameTree, {}));
@@ -451,7 +452,7 @@ export class Tab {
     this.refs.forgetFrames();
     const frames = [...att.sessions.values()].filter((s) => s.type === "iframe");
     const setup = [
-      READY_STATE,
+      LOAD_STATE,
       FRAME_TREE,
       ...frames.map((s) => ({ ...FRAME_TREE, session: s.sessionId })),
     ];

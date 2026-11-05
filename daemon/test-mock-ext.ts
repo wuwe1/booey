@@ -618,7 +618,8 @@ function resultFor(m: any): any {
   switch (m.method) {
     case "Runtime.evaluate": {
       const expr = String(m.params?.expression || "");
-      if (expr === PAGE_EXPR.readyState) return { result: { type: "string", value: "complete" } };
+      if (expr === PAGE_EXPR.loadState)
+        return { result: { type: "object", value: ["complete", 5000] } };
       if (expr === PAGE_EXPR.arm || expr === PAGE_EXPR.read)
         return { result: { type: "number", value: mutations } };
       if (expr === PAGE_EXPR.where) {
