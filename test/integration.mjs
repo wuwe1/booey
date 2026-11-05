@@ -476,6 +476,17 @@ try {
     200,
   );
 
+  await sendA(1001, "Test.page", { name: "far" });
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001, all: true });
+  const below = await act(1001, [{ ref: "e10", method: "click" }]);
+  chk(
+    "a button below the fold is scrolled to, hit-tested where Chrome looks, and clicked",
+    `${below.status} ${JSON.stringify(await clicksA())}`,
+    '200 ["far"]',
+  );
+  await sendA(1001, "Test.page", { name: "base" });
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
+
   await sendA(1001, "Test.cover", { on: true });
   const tCover = now();
   const obscured = await act(1001, [{ ref: "e4", method: "click" }]);

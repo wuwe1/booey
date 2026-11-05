@@ -29,9 +29,10 @@
 //   Test.clicks           what got a mouseReleased, and what text was inserted, since
 //                         the last call
 // The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
-// errors (measured): a detached node still has getContentQuads (no quads) and
-// resolveNode, but scrollIntoViewIfNeeded refuses it; a hit test on the tab's
-// session inside the out-of-process frame finds no node.
+// errors (measured): quads and box models in viewport coordinates, a hit test in
+// document coordinates (viewport + scroll), scrollIntoViewIfNeeded scrolling the
+// main frame; a detached node still has getContentQuads (no quads) and
+// resolveNode, but scrollIntoViewIfNeeded refuses it.
 // Every subscription change re-emits the fake event burst, so a test can advance
 // the /events cursor without reattaching. tabs.* edit FAKE_TABS for real, and
 // tabs.close of an attached tab pushes `detached` after it answers.
@@ -104,6 +105,10 @@ const PAGES: Record<string, MockEl[]> = {
   ],
   // Nothing tells these apart, so they share an elementHash.
   twins: [twin(7, 300), twin(8, 340)],
+  // Below the fold: acting on it needs a scroll, and a hit test in document coordinates.
+  far: [
+    { backend: 10, attrs: { id: "far", type: "button" }, name: "底部", rect: [120, 1500, 96, 36] },
+  ],
   form: [
     {
       backend: 9,
@@ -115,6 +120,10 @@ const PAGES: Record<string, MockEl[]> = {
   ],
 };
 let page: MockEl[] = PAGES.base!;
+/** The main frame's scroll offset (the layout viewport's pageY). */
+let scrollY = 0;
+const VIEW_H = 720;
+const docHeight = () => Math.max(900, ...page.map((el) => el.rect[1] + el.rect[3] + 100));
 let loaderId = "LOADER-1";
 let loaderSeq = 1;
 let nextBackend = 200;
@@ -153,7 +162,7 @@ function mainNode(
   backend: number,
 ): { box: MockBox; tag: string; attrs: Record<string, string> } | "detached" | null {
   if (backend === 2 || backend === 3)
-    return { box: [0, 0, 1280, 900], tag: backend === 2 ? "html" : "body", attrs: {} };
+    return { box: [0, 0, 1280, docHeight()], tag: backend === 2 ? "html" : "body", attrs: {} };
   if (backend === IFRAME_BACKEND)
     return { box: IFRAME_BOX, tag: "iframe", attrs: { src: "https://example.com/" } };
   if (backend === COVER.backend && covered)
@@ -186,9 +195,27 @@ function domMethod(m: any): any {
     if (n === null) throw new Error(NO_NODE);
     return n;
   };
-  const quad = ([x, y, w, h]: MockBox) => [x, y, x + w, y, x + w, y + h, x, y + h];
+  // Viewport coordinates: the main frame's boxes move up by its scroll.
+  const dy = s ? 0 : scrollY;
+  const quad = ([x, y, w, h]: MockBox) => [
+    x,
+    y - dy,
+    x + w,
+    y - dy,
+    x + w,
+    y + h - dy,
+    x,
+    y + h - dy,
+  ];
   switch (m.method) {
-    case "DOM.scrollIntoViewIfNeeded":
+    case "DOM.scrollIntoViewIfNeeded": {
+      const n = live(id);
+      if (n === "detached") throw new Error(DETACHED);
+      const [, y, , h] = n.box;
+      if (!s && (y < scrollY || y + h > scrollY + VIEW_H))
+        scrollY = Math.max(0, Math.min(docHeight() - VIEW_H, Math.round(y + h / 2 - VIEW_H / 2)));
+      return {};
+    }
     case "DOM.focus": {
       if (live(id) === "detached") throw new Error(DETACHED);
       return {};
@@ -252,10 +279,11 @@ function domMethod(m: any): any {
         );
       if (s)
         return { backendNodeId: inside(x, y, FRAME_INPUT) ? 4 : 3, frameId: frameIdOf(m.tabId) };
-      const el = elementAt(x, y);
-      if (!el && inside(x, y, IFRAME_BOX))
+      if (x < 0 || y < 0 || x > 1280 || y > docHeight())
         throw new Error(`{"code":-32000,"message":"No node found at given location"}`);
-      return { backendNodeId: el ? el.backend : 3, frameId: "MAIN" };
+      const el = elementAt(x, y);
+      const host = !el && inside(x, y, IFRAME_BOX);
+      return { backendNodeId: el ? el.backend : host ? IFRAME_BACKEND : 3, frameId: "MAIN" };
     }
     case "Runtime.callFunctionOn": {
       const backendOf = (objectId: string) => Number(String(objectId).split(":")[2]);
@@ -326,12 +354,12 @@ function mainDoc() {
     html: {
       tag: "html",
       backend: 2,
-      box: [0, 0, 1280, 900] as MockBox,
+      box: [0, 0, 1280, docHeight()] as MockBox,
       children: [
         {
           tag: "body",
           backend: 3,
-          box: [0, 0, 1280, 900] as MockBox,
+          box: [0, 0, 1280, docHeight()] as MockBox,
           children: [
             ...buttons,
             {
@@ -564,7 +592,10 @@ function runCdp(m: any): any {
       send({ type: "event", tabId: m.tabId, method: "Page.loadEventFired", params: {} });
     return captureSnapshotOf(mainDoc());
   }
-  if (m.method === "Page.getLayoutMetrics") return layoutMetricsOf(1280, 720, 900);
+  if (m.method === "Page.getLayoutMetrics")
+    return m.sessionId
+      ? layoutMetricsOf(300, 150, 150)
+      : layoutMetricsOf(1280, VIEW_H, docHeight(), scrollY);
   if (m.method === "DOM.getFrameOwner") {
     // The fake OOPIF's host is the main frame's iframe element.
     if (m.params?.frameId === frameIdOf(m.tabId)) return { backendNodeId: IFRAME_BACKEND };
@@ -597,6 +628,7 @@ function runCdp(m: any): any {
     for (const el of page) if (!next.includes(el)) detached.add(el.backend);
     for (const el of next) detached.delete(el.backend);
     page = next;
+    scrollY = 0;
     return {};
   }
   if (m.method === "Test.navigate") {
@@ -625,7 +657,8 @@ function runCdp(m: any): any {
     return seen;
   }
   if (m.method === "Input.dispatchMouseEvent" && m.params?.type === "mouseReleased") {
-    const { x, y } = m.params;
+    const x = m.params.x;
+    const y = m.params.y + scrollY;
     const el = elementAt(x, y);
     if (el) clicks.push(clickKey(el));
     else if (inside(x, y, IFRAME_BOX)) {

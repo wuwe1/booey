@@ -134,7 +134,9 @@ try {
     <div>${'<button class=buy onclick="this.dataset.clicked=1">Buy</button>'.repeat(2)}</div>
     <input id=q value="old">
     <button id=under onclick="this.dataset.clicked=1">Under</button>
-    <span id=cart-count role=status>Cart (1)</span>`;
+    <span id=cart-count role=status>Cart (1)</span>
+    <div style="height:3000px"></div>
+    <button id=deep onclick="this.dataset.clicked=1">Deep</button>`;
   await page.goto(`data:text/html,${encodeURIComponent(html)}`);
   const l3 = await until(async () =>
     (await relay.tabs()).find((t) => String(t.title).includes("booey-l3")),
@@ -178,6 +180,15 @@ try {
     JSON.stringify(await clicked()),
   );
   ok("...with no heal involved", moved[0].healed === undefined, JSON.stringify(moved[0]));
+  await unclick();
+
+  const [refDeep] = refOf((await relay.snapshot(l3.tabId, { all: true })).text, "button", "Deep");
+  await relay.act(l3.tabId, [{ ref: refDeep, method: "click" }]);
+  ok(
+    "a button below the fold is scrolled to and clicked",
+    JSON.stringify(await clicked()) === '["Deep"]',
+    JSON.stringify(await clicked()),
+  );
   await unclick();
 
   const buy = refOf(snap.text, "button", "Buy");

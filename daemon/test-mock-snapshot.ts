@@ -138,9 +138,9 @@ export function captureSnapshotOf(doc: MockDocument): any {
   };
 }
 
-/** Page.getLayoutMetrics for an unscrolled viewport, Chrome's field set. */
-export function layoutMetricsOf(w: number, h: number, contentH: number): any {
-  const viewport = { pageX: 0, pageY: 0, clientWidth: w, clientHeight: h };
+/** Page.getLayoutMetrics, Chrome's field set; `scrollY` is the layout viewport's pageY. */
+export function layoutMetricsOf(w: number, h: number, contentH: number, scrollY = 0): any {
+  const viewport = { pageX: 0, pageY: scrollY, clientWidth: w, clientHeight: h };
   const visual = { offsetX: 0, offsetY: 0, ...viewport, scale: 1, zoom: 1 };
   const content = { x: 0, y: 0, width: w, height: contentH };
   return {

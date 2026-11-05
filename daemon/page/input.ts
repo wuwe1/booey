@@ -3,19 +3,21 @@
 // Pointer input goes to the element's visible centre after a hit test:
 //   1. DOM.scrollIntoViewIfNeeded on the element's own session (an out-of-process
 //      frame's call scrolls the tab around it too)
-//   2. DOM.getContentQuads: the first quad with area; frame-local coordinates
+//   2. DOM.getContentQuads: the first quad with area, in its frame's viewport
 //   3. in an out-of-process frame, add the host iframe's content-box origin
 //   4. DOM.getNodeForLocation at that point must land on the element or a
-//      descendant (shadow-including); otherwise NOT_INTERACTABLE names the cover
+//      descendant (shadow-including); otherwise NOT_INTERACTABLE names the cover.
+//      In an out-of-process frame the tab's session must hit the host iframe and
+//      the frame's own session the element.
 // Steps 1-4 retry while the element has no box or is covered, up to a deadline;
 // dispatch is never retried. Input itself always goes to the tab's session, in
 // top-level viewport coordinates: Chrome routes it into the frame under the point.
 //
-// Measured on real Chromium: a detached node still answers getContentQuads (with
-// no quads) and resolveNode, while scrollIntoViewIfNeeded refuses it. A hit test
-// on the tab's session at a point inside an out-of-process frame finds no node
-// (a CDP error), so that case counts as "landed in a remote frame" and the
-// frame's own session runs the real hit test.
+// Measured on real Chromium: getContentQuads answers in viewport coordinates but
+// getNodeForLocation takes document coordinates (viewport + that frame's scroll
+// offset), so each hit test adds its session's Page.getLayoutMetrics scroll. A
+// detached node still answers getContentQuads (with no quads) and resolveNode,
+// while scrollIntoViewIfNeeded refuses it.
 
 import { httpError } from "../http-error.ts";
 import { type CdpCall, CdpRefused } from "./capture.ts";
@@ -175,11 +177,24 @@ async function holds(cdp: CdpCall, el: ResolvedRef, hit: number): Promise<boolea
   }
 }
 
-async function hitAt(cdp: CdpCall, p: Point, session?: string): Promise<number | null> {
+/** The session's scroll offset: what turns a viewport point into a document one. */
+async function scrollOf(cdp: CdpCall, session?: string): Promise<Point> {
+  const m = await cdp("Page.getLayoutMetrics", {}, session);
+  const v = m?.cssLayoutViewport ?? m?.layoutViewport ?? {};
+  return { x: v.pageX ?? 0, y: v.pageY ?? 0 };
+}
+
+/** The node under a viewport point of the session's frame; null when Chrome finds none. */
+async function hitAt(
+  cdp: CdpCall,
+  p: Point,
+  scroll: Point,
+  session?: string,
+): Promise<number | null> {
   try {
     const r = await cdp(
       "DOM.getNodeForLocation",
-      { x: Math.round(p.x), y: Math.round(p.y) },
+      { x: Math.round(p.x + scroll.x), y: Math.round(p.y + scroll.y) },
       session,
     );
     return typeof r?.backendNodeId === "number" ? r.backendNodeId : null;
@@ -202,13 +217,18 @@ async function frameOrigin(cdp: CdpCall, el: ResolvedRef): Promise<{ owner: numb
 }
 
 async function tryPoint(cdp: CdpCall, el: ResolvedRef): Promise<Point> {
+  const s = el.session ?? undefined;
   await onNode(cdp, el, "DOM.scrollIntoViewIfNeeded");
-  const { quads } = await onNode(cdp, el, "DOM.getContentQuads");
+  const [{ quads }, scroll, frameScroll] = await Promise.all([
+    onNode(cdp, el, "DOM.getContentQuads"),
+    scrollOf(cdp),
+    s ? scrollOf(cdp, s) : null,
+  ]);
   const quad = (quads as number[][] | undefined)?.find((q) => area(q) > 1);
   if (!quad) throw notInteractable(el, "has no box");
   const local = centre(quad);
-  if (!el.oopif) {
-    const hit = await hitAt(cdp, local);
+  if (!el.oopif || !frameScroll) {
+    const hit = await hitAt(cdp, local, scroll);
     if (hit === null || !(await holds(cdp, el, hit)))
       throw notInteractable(
         el,
@@ -218,14 +238,17 @@ async function tryPoint(cdp: CdpCall, el: ResolvedRef): Promise<Point> {
   }
   const origin = await frameOrigin(cdp, el);
   const point = { x: local.x + origin.x, y: local.y + origin.y };
-  const top = await hitAt(cdp, point);
-  if (top !== null && top !== origin.owner)
-    throw notInteractable(el, `is covered by ${await label(cdp, top)}`);
-  const hit = await hitAt(cdp, local, el.session ?? undefined);
+  const top = await hitAt(cdp, point, scroll);
+  if (top !== origin.owner)
+    throw notInteractable(
+      el,
+      `is covered by ${top === null ? "nothing hittable" : await label(cdp, top)}`,
+    );
+  const hit = await hitAt(cdp, local, frameScroll, s);
   if (hit === null || !(await holds(cdp, el, hit)))
     throw notInteractable(
       el,
-      `is covered by ${hit === null ? "nothing hittable" : await label(cdp, hit, el.session ?? undefined)}`,
+      `is covered by ${hit === null ? "nothing hittable" : await label(cdp, hit, s)}`,
     );
   return point;
 }
