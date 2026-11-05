@@ -1,4 +1,4 @@
-# Booey SPEC (protocol v7)
+# Booey SPEC (protocol v8)
 
 This is the contract between the three segments: daemon, extension, and CLI. It
 covers only the contract — the message schema, the HTTP endpoints, the error
@@ -24,14 +24,20 @@ within one tab     mixed      ordered commands serialize,
                               listed reads overlap up to 8
 ```
 
-A command is ordered by default. A command is unordered only when its method is
-in `UNORDERED_CDP_METHODS` (`daemon/config.ts`). An ordered command holds its tab
-alone: it waits until the lane is empty, and no command starts behind it until it
-answers. This covers every command that can conflict in a tab: input dispatch,
-navigation, focus, and dialogs. The unordered list holds pure reads
-(`Accessibility.*`, `DOMSnapshot.captureSnapshot`, `DOM.get*`,
-`Page.captureScreenshot`, and so on). A snapshot sends one capture per renderer at
-once, and to serialize those reads would cost one full relay round-trip each.
+Scheduling is data, in `daemon/sched.ts`. Each wire command has an entry with a
+**scope** (the tab's lane, or the browser's lane) and an **order** (exclusive or
+shared). The table is total over the wire's commands, so a new command without an
+entry does not compile.
+
+A CDP command is exclusive (ordered) by default. It is shared (unordered) only
+when its method is in `CDP_READS`. An exclusive command holds its tab alone: it
+waits until the lane is empty, and no command starts behind it until it answers.
+This covers every command that can conflict in a tab: input dispatch, navigation,
+focus, and dialogs. `CDP_READS` holds pure reads (`Accessibility.*`,
+`DOMSnapshot.captureSnapshot`, `DOM.get*`, `Page.captureScreenshot`, and so on).
+A snapshot sends one capture per renderer at once, and to serialize those reads
+would cost one full relay round-trip each. `attach` and `detach` are exclusive on
+the tab's lane. The `tabs.*` commands are shared on the browser's lane.
 
 `POST /send` accepts `"ordered": true|false` to override the class for one
 command.
@@ -41,15 +47,18 @@ command.
 To attach a tab subscribes it to a set of events. Nothing is retroactive: a
 subscription covers only the traffic after it starts.
 
-A **selector** is `Domain.method` or `Domain.*`. The list drives two things:
+A **selector** is `Domain.method` or `Domain.*`. The list drives two things, and
+the daemon owns both:
 
-| | derived from | controls |
-|---|---|---|
-| **domains to enable** | the `Domain` part of every selector | what Chrome generates at all |
-| **methods to forward** | the whole selector | what crosses the ext → daemon wire |
+| | derived from | controls | sent as |
+|---|---|---|---|
+| **domains to enable** | the `Domain` part of every selector | what Chrome generates at all | `X.enable` / `X.disable` calls in `attach.setup` |
+| **methods to forward** | the whole selector | what crosses the ext → daemon wire | the compiled `attach.filter` |
 
-The extension filters events before it stringifies, sends, or stores them. An
-event that nobody subscribed to costs one `Set.has` lookup and nothing more.
+The extension knows no presets, selectors, or domains. It runs the compiled filter
+(`matchesFilter`, generated from `daemon/wire.ts`) before it stringifies, sends,
+or stores an event. An event that nobody subscribed to costs one filter lookup and
+nothing more.
 
 **Presets** (`EVENT_PRESETS` in `daemon/config.ts`):
 
@@ -73,12 +82,15 @@ the daemon learns the document changed (see Refs).
 **Ownership is per tab, last writer wins.** There is no refcounting. A tab
 already has one owner for focus, navigation, and dialogs, and the daemon is the
 only event subscriber. (The popup is a status panel, not a consumer.) Each
-`events.set` replaces the tab's whole subscription.
+subscription change replaces the tab's whole subscription. On the wire it is
+another `attach` for the attached tab: the new filter, plus a setup that enables
+the domains the new list adds and disables the ones it drops.
 
 **Validation.** A malformed selector or an unknown preset is a 400. Only the
 browser can catch a well-formed selector that names a domain that does not exist
-(`Netwrok.*`). So `Domain.enable` failures come back in `result.failed`. A typo'd
-domain must not become a subscription that silently matches nothing.
+(`Netwrok.*`). So a refused `Domain.enable` in the setup comes back in
+`result.failed`. A typo'd domain must not become a subscription that silently
+matches nothing.
 
 ## Page revision
 
@@ -140,12 +152,18 @@ Two constraints hold throughout: the daemon binds `127.0.0.1` with no auth
 
 ## daemon ↔ ext (WS over JSON)
 
-WS path: `ws://127.0.0.1:<port>/ext`. Every command carries a monotonic `id` (a
-number, per connection), and its response quotes it. The shape of a message tells
-it apart:
+WS path: `ws://127.0.0.1:<port>/ext`. The wire is one TypeScript union,
+`daemon/wire.ts`. The daemon and the mock import it, and the extension's
+`background.js` is type-checked against it (`// @ts-check`, JSDoc types,
+`npm run typecheck`). `extension/wire.gen.js` is generated from it
+(`PROTOCOL_VERSION`, `DEFAULT_PORT`, `matchesFilter`, `classifyChromeError`);
+`npm run gen:check` fails when that file is stale.
 
-- has `id` → a **command** (daemon→ext) or a **response** (ext→daemon)
-- has `type`, no `id` → a **push** (`hello` / `event` / `tabs-changed` / `detached` / `pong` / `ping`)
+Every command carries a monotonic `id` (a number, per connection), and its
+response quotes it. The shape of a message tells it apart:
+
+- has a numeric `id` → a **command** (daemon→ext) or a **response** (ext→daemon)
+- has `type`, no numeric `id` → a **push** (`hello` / `event` / `tabs` / `detached` / `pong` / `ping`)
 
 Ids make more than one command in flight possible. They also make it safe to give
 up on a command: the daemon drops a response that quotes a **retired id**.
@@ -157,31 +175,43 @@ decisions.
 ### Hello (first message after connect, required)
 
 ```js
-{ type: "hello", version: 7, id: "<browserId>", label: "<string>", tabs: [{ tabId, url, title }, ...] }
+{ type: "hello", version: 8, browser: "<browserId>", label: "<string>", tabs: [{ tab, url, title }, ...] }
 ```
 
-Here `id` is the **browserId** (a string). It is not the numeric message id on
-commands.
-
-`version` must equal `7`, and `id` must be a non-empty string. If not, the daemon
-closes with code `4000` (version/id mismatch), and the extension stops
+`version` must equal `8`, and `browser` must be a non-empty string. If not, the
+daemon closes with code `4000` (version/id mismatch), and the extension stops
 reconnecting. `label` may be `""`. A second hello on the same connection is
 allowed (for example, after the user edits the label) and updates the label in
 place.
 
+`type` and `version` keep their v7 names on purpose. A daemon of any version
+reads them and closes a mismatched extension with `4000`. If the handshake fields
+moved, an old daemon would drop the new hello as unknown and the extension would
+wait for nothing.
+
 ### Daemon → Ext
 
 ```js
-{ id, type: "cdp",        tabId, method, params, sessionId? }  // forward any CDP command
-{ id, type: "attach",     tabId, events: [selector] }
-{ id, type: "events.set", tabId, events: [selector] }  // replace the subscription
-{ id, type: "detach",     tabId }
-{ id, type: "tabs.list" }                          // → { tabs: [{tabId, url, title}] }
-{ id, type: "tabs.open",     url }                 // → { tab }
-{ id, type: "tabs.close",    tabId }               // → {}
-{ id, type: "tabs.activate", tabId, focus? }       // → { tab }
-{ type: "ping" }                                   // push: no id, answered by `pong`
+{ id, type: "cdp",    tab, method, params?, session? }   // forward any CDP command
+{ id, type: "attach", tab, filter: { exact: [method], wild: [domain] }, setup: [{ method, params?, session? }] }
+{ id, type: "detach", tab }
+{ id, type: "tabs.list" }                    // → { tabs: [{ tab, url, title }] }
+{ id, type: "tabs.open",     url }           // → { tab }
+{ id, type: "tabs.close",    tab }           // → {}
+{ id, type: "tabs.activate", tab, focus }    // → { tab }
+{ type: "ping" }                             // push: no id, answered by `pong`
 ```
+
+`attach` attaches the debugger if the tab is not attached yet, installs `filter`,
+then runs every `setup` call at once (`Promise.all`) and answers
+`{ setup: [Outcome] }`, one outcome per call, in order. The filter is installed
+before the setup runs, so the events the setup itself causes are filtered too.
+The policy is the daemon's. For a new attachment the setup holds the `X.enable`
+of each subscribed domain (never `Target`, which has no `enable`),
+`Emulation.setFocusEmulationEnabled {enabled:true}`, and, with `sessions`,
+`Target.setAutoAttach {autoAttach, flatten, waitForDebuggerOnStart:false}`. That
+is one round trip. An attached tab skips the attach and still installs the filter
+and runs the setup, so a subscription change is the same command.
 
 The `tabs.*` commands use `chrome.tabs`, not `chrome.debugger`. They need no
 attachment, and they run on the browser's lane, not the tab's lane, even when
@@ -192,37 +222,50 @@ tab.
 - `tabs.close` calls `chrome.tabs.remove`. If the tab is attached, Chrome also
   detaches the debugger, and the extension sends `detached` (`target_closed`).
   Chrome does not order that push against the response.
-- `tabs.activate` calls `chrome.tabs.update(tabId, {active: true})`. This
-  selects the tab in its window. Only `focus: true` also calls
+- `tabs.activate` calls `chrome.tabs.update(tab, {active: true})`. This selects
+  the tab in its window. Only `focus: true` also calls
   `chrome.windows.update(windowId, {focused: true})`, because that takes OS focus
   from the person who uses the browser.
 
-An unknown `tabId` fails with Chrome's own message, `No tab with id: N.`
-
 `params` may be omitted (treated as `{}`). The extension ignores a command
-without an `id`. `attach` and `events.set` answer with
-`{ enabled: [domain], failed: [{domain, message}] }`. The extension diffs the
-wanted domain set against what is enabled now and emits only the difference, so to
-re-push the same state is free and repairs drift after a reconnect.
+without an `id`.
 
 ### Ext → Daemon
 
 ```js
 // command response — `id` is the id of the command it answers
 { id, ok: true,  result: {...} }
-{ id, ok: false, error: { message } }          // chrome.debugger error, no code
+{ id, ok: false, err: { kind, message, cdpCode? } }
 
 // pushes (no corresponding request)
-{ type: "hello", version: 7, id, label, tabs }
-{ type: "event", tabId, method, params, sessionId? }   // sessionId ⇒ from an OOPIF/worker
-{ type: "tabs-changed", tabs: [...] }
-{ type: "detached", tabId, reason }
-{ type: "pong", stats: { matchedEvents, filteredEvents, droppedEvents } }
+{ type: "hello", version: 8, browser, label, tabs }
+{ type: "event", tab, method, params, session? }   // session ⇒ from an OOPIF/worker
+{ type: "tabs", tabs: [{ tab, url, title }] }       // the full list, debounced
+{ type: "detached", tab, reason }
+{ type: "pong", stats: { matched, filtered, shed } }
 ```
 
+**Errors are classified once, in the extension**, next to the chrome API that
+raised them (`classifyChromeError`). The daemon maps the `kind`; it never reads
+Chrome's text.
+
+| `kind` | Chrome said | daemon code |
+|---|---|---|
+| `no_tab` | `No tab with id: N.` | `TAB_NOT_FOUND` 404 |
+| `not_attached` | `Debugger is not attached to the tab …` | `TAB_DETACHED` 409 |
+| `debugger_busy` | attach: `Another debugger is already attached …` (DevTools) | `DEBUGGER_BUSY` 409 |
+| `no_session` | CDP error `-32001` (no session with that id) | `CDP_ERROR` 422 |
+| `cdp` | any other CDP error; `sendCommand` reports it as the JSON `{"code":…,"message":…}` | `CDP_ERROR` 422 |
+| `chrome` | anything else a chrome API threw | `CDP_ERROR` 422 |
+
+For `cdp` and `no_session`, `message` is the CDP error's own message and
+`cdpCode` its code. The daemon prefixes the command, so a caller reads
+`Bogus.enable: 'Bogus.enable' wasn't found`.
+
 `pong` carries the extension's event counters. The ratio of `matched` to
-`filtered` is the whole reason the subscription filter exists. They surface on
-`/status`.
+`filtered` is the whole reason the subscription filter exists. `shed` counts
+events dropped under WS backpressure. They surface on `/status` as
+`matchedEvents` / `filteredEvents` / `droppedEvents`.
 
 ### Heartbeat / liveness
 
@@ -266,7 +309,7 @@ POST /attach        {browser?, tabId, events?, sessions?}
                                                  → { ok: true, result:{events, enabled, failed, sessions?} }
 POST /detach        {browser?, tabId}            → { ok: true }
 POST /send          {browser?, tabId, method, params?, ordered?, timeoutMs?, sessionId?}
-                                                 → { ok: true, result } | { ok: false, error:{message, code} }
+                                                 → { ok: true, result }   (Chrome's refusal: 422 CDP_ERROR)
 
 POST /events/subscribe {browser?, tabId, events} → { ok: true, result:{events, enabled, failed} }
 GET  /events/subscribe?browser=<>&tabId=N        → { tabId, events: [selector] }
@@ -355,7 +398,7 @@ The pool is emptied on attach, detach, and `detached`, because those invalidate
 every sessionId in it.
 
 **`Target` has no `enable` method.** Its events come from `setAutoAttach`, so the
-extension skips it when it reconciles domains, and it appears in neither `enabled`
+daemon never puts `Target.enable` in a setup, and it appears in neither `enabled`
 nor `failed`. (`Target.enable` answers `-32601`. A permanent entry in `failed`
 would teach callers to ignore a field whose whole job is to flag a typo'd domain.)
 
@@ -633,7 +676,8 @@ migrates with the site. `needsInference` marks level 3. Every action after one
 that did not succeed gets `{ok: false, skipped: true, error}`.
 
 An action that fails with an error code (`UNKNOWN_REF`, `STALE_REF`,
-`NOT_INTERACTABLE`, `TAB_DETACHED`, …) ends the request with that code's status.
+`NOT_INTERACTABLE`, `CDP_ERROR`, `TAB_DETACHED`, …) ends the request with that
+code's status.
 The error body also carries `results` for the actions that ran before it. So a
 navigating click followed by an action on a ref from the old page answers 409
 `STALE_REF` with the click's result in `results`.
@@ -643,7 +687,8 @@ snapshot and the heal; it does not call an LLM.
 
 ## Idempotency
 
-- `attach` when already attached → 200 `{ok:true}` (no-op)
+- `attach` when already attached → 200 with the subscription in force (no-op
+  unless the call names `events` or `sessions`)
 - `detach` when not attached → 200 `{ok:true}` (no-op)
 - `daemon start` when already running → the CLI errors `daemon already running`, exit 1
 
@@ -662,7 +707,8 @@ the id, so the answer goes nowhere (chrome.debugger may still deliver it).
 
 ## Errors
 
-Every error response carries three fields:
+**Every failure is non-2xx.** A 2xx always means the call did what it asked. Every
+error response carries three fields:
 
 ```jsonc
 { "error": "tab 1734 not attached", "code": "TAB_NOT_ATTACHED", "retriable": false }
@@ -674,32 +720,37 @@ Every error response carries three fields:
 - **`code`** — the closed set below. Branch on this.
 - **`retriable`** — whether the same call could plausibly work on a retry.
 
+The table is `ERRORS` in `daemon/errors.ts`, the only place a status number
+appears. A `BooeyError` takes its status and `retriable` from its code, so the two
+cannot disagree.
+
 | code | HTTP | when | retriable |
 |---|---|---|---|
-| `NO_BROWSER` | 503 | nothing connected | ✓ |
-| `UNKNOWN_BROWSER` | 404 | selector matched no browser | |
+| `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex, unknown action method | |
 | `AMBIGUOUS_BROWSER` | 400 | selector omitted with >1, or matched several | |
-| `EXT_NOT_READY` | 503 | connected but pre-hello | ✓ |
-| `EXT_DISCONNECTED` | 503 | the browser went away mid-command | ✓ |
+| `NOT_FOUND` | 404 | unknown path; a snapshot `scope` not on the page | |
+| `UNKNOWN_BROWSER` | 404 | selector matched no browser | |
+| `TAB_NOT_FOUND` | 404 | no tab with that id (`/tabs/close`, `/tabs/activate`) | |
+| `UNKNOWN_REF` | 404 | `/act` ref malformed, or no snapshot of the tab showed it | |
 | `TAB_NOT_ATTACHED` | 409 | `/send` or subscribe before `/attach` | |
 | `TAB_DETACHED` | 409 | debugger taken away (DevTools opened, tab closed) | ✓ |
-| `TAB_NOT_FOUND` | 404 | no tab with that id (`/tabs/close`, `/tabs/activate`) | |
-| `TIMEOUT` | 504 | no answer within the command budget | ✓ |
-| `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex, unknown action method | |
-| `NOT_FOUND` | 404 | unknown path; a snapshot `scope` not on the page | |
-| `UNKNOWN_REF` | 404 | `/act` ref malformed, or no snapshot of the tab showed it | |
 | `STALE_REF` | 409 | `/act` ref whose document navigated, or whose node is gone | |
 | `NOT_INTERACTABLE` | 409 | `/act` element has no box, is covered, or has no such option | ✓ |
+| `DEBUGGER_BUSY` | 409 | `/attach` to a tab another debugger (DevTools) holds | |
+| `CDP_ERROR` | 422 | Chrome refused the command | |
 | `INTERNAL` | 500 | | |
-| `DEBUGGER_ERROR` | **200** | chrome.debugger refused the command | |
+| `NO_BROWSER` | 503 | nothing connected | ✓ |
+| `EXT_NOT_READY` | 503 | connected but pre-hello | ✓ |
+| `EXT_DISCONNECTED` | 503 | the browser went away mid-command | ✓ |
+| `TIMEOUT` | 504 | no answer within the command budget | ✓ |
 
-`DEBUGGER_ERROR` is a 200 with `ok:false`, a business branch, not a 5xx. 5xx is
-reserved for infra failure. It appears as `{ ok:false, error:{ message, code } }`.
+`CDP_ERROR` replaces v7's `DEBUGGER_ERROR`, which was a 200 with `ok:false`. That
+made a refusal look like a success to any caller that checked only the status.
 
 A **page-level JavaScript exception is not an error here.** `Runtime.evaluate`
-returns a 200 with `exceptionDetails` in the result. The relay worked; the page
-said no. Clients turn that into their own error type (`PageJsError` in
-`clients/ts`).
+through `/send` returns a 200 with `exceptionDetails` in the result. The relay
+worked; the page said no. Clients turn that into their own error type
+(`PageJsError` in `clients/ts`).
 
 ## Clients
 
@@ -788,8 +839,10 @@ booey/
 ├── docs/SPEC.md          # this file
 ├── clients/ts/index.ts   # supported typed client (published as the package root)
 ├── daemon/
-│   ├── config.ts         # protocol constants + event presets + selector expansion
-│   ├── http-error.ts     # Error + httpCode + machine-readable code / retriable
+│   ├── wire.ts           # the daemon ↔ ext wire union, PROTOCOL_VERSION, filter + error classifier
+│   ├── errors.ts         # ERRORS (code → status, retriable) + BooeyError
+│   ├── sched.ts          # lane scheduling as data: CDP_READS + a table per wire command
+│   ├── config.ts         # timeouts, event presets, selector expansion, filter/domain compile
 │   ├── ring-buffer.ts    # O(1) fixed-cap FIFO (event cache)
 │   ├── ext-conn.ts       # ExtConn: one browser — scheduler + attach + event cache + snapshot + frame table
 │   ├── page/capture.ts   # captureSnapshot per renderer (+ OOPIF fan-out) → PageModel: roles, names
@@ -806,7 +859,8 @@ booey/
 │   └── test-mock-snapshot.ts  # the double's captureSnapshot answers, in Chrome's shape
 ├── extension/            # plain JS, shipped uncompiled
 │   ├── manifest.json
-│   ├── background.js     # identity + daemon WS client + chrome.debugger bridge
+│   ├── background.js     # identity + daemon WS client + chrome.debugger bridge (// @ts-check)
+│   ├── wire.gen.js       # GENERATED from daemon/wire.ts (npm run gen; gen:check guards it)
 │   ├── offscreen-heartbeat.{html,js}  # SW keep-alive Port
 │   ├── popup.html
 │   └── popup.js          # status / identity panel (daemon state, counters, label editor)
