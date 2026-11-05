@@ -66,6 +66,10 @@ chunk. It is the largest single source of event volume, and nothing here consume
 it. `Runtime` is off by default. It exists to deliver console events, and
 `Runtime.evaluate` does not need the domain enabled.
 
+**`Page.frameNavigated` is in every subscription**, whatever the caller asks for
+(`REQUIRED_EVENTS`). A ref is pinned to its frame's document, and this event is how
+the daemon learns the document changed (see Refs).
+
 **Ownership is per tab, last writer wins.** There is no refcounting. A tab
 already has one owner for focus, navigation, and dialogs, and the daemon is the
 only event subscriber. (The popup is a status panel, not a consumer.) Each
@@ -92,8 +96,8 @@ GET /page?browser=<>&tabId=N
 ```
 
 Read it before an action and after it. A change means the page moved under you.
-This separates "the click did nothing" from "the click opened a dialog and every
-index you hold is now wrong". A URL comparison alone does not catch the second
+This separates "the click did nothing" from "the click opened a dialog and the
+page you read is gone". A URL comparison alone does not catch the second
 case.
 
 It is a **counter, not a dirty flag**. A flag needs someone to clear it, and once
@@ -249,10 +253,9 @@ POST /shutdown                                   → { ok: true }
 
 GET  /tabs?browser=<id|label>[&fresh=0]          → { tabs: [{tabId, url, title}] }
 GET  /page?browser=<>&tabId=N                    → { tabId, attached, revision, lastDirty, events, url }
-GET  /snapshot?browser=<>&tabId=N                → { tabId, snapshot, stale }
-POST /snapshot       {browser?, tabId, scope?, max?, all?, interactive?}
+POST /snapshot       {browser?, tabId, scope?, max?, all?, interactive?, new?}
                                                  → { ok: true, result: Snapshot }
-POST /act            {browser?, tabId, actions:[{index?, method, args?, xpath?, elementHash?, fingerprint?}]}
+POST /act            {browser?, tabId, actions:[{ref?, method, args?, elementHash?, fingerprint?}]}
                                                  → { ok: true, result:{ results:[ActionResult] } }
 GET  /sessions?browser=<>&tabId=N                → { tabId, sessions: [{sessionId, targetId, type, url, openedAt}] }
 POST /sessions/enable  {browser?, tabId}         → { ok: true, result:{ sessions } }
@@ -284,7 +287,7 @@ debounce interval stale.
   comes to the foreground, which interrupts the user.
 - `/tabs/close` closes the tab. If the tab is attached, the daemon drops that
   tab's state when the close succeeds: the attachment, the subscription, the
-  event cache, the revision, the sessions, and the snapshot. It does not wait for
+  event cache, the revision, the sessions, and the refs. It does not wait for
   the `detached` push. A command in flight on that tab fails with
   `TAB_DETACHED`. The next `/send` to that tab gets `TAB_NOT_ATTACHED`.
 - `/tabs/activate` selects the tab in its window. It does not raise the window
@@ -392,7 +395,7 @@ that the new count has already passed cannot be told apart.
 The event cache is per `(browserId, tabId)`, a ring buffer (cap 1000; override
 with `BOOEY_EVENT_CACHE_CAP`). It is cleared on `attach`, `detach`, an ext
 `detached` push, and `events/clear`. `events/clear` clears only the event cache.
-The revision, the session pool, and the cached snapshot stay. An event for a tab
+The revision, the session pool, and the refs stay. An event for a tab
 that is not attached (for example, one still on the wire after a detach) is
 dropped. It does not recreate any per-tab state.
 
@@ -426,15 +429,12 @@ host's content box into the main document's space. A node is in the viewport whe
 its box meets the `Page.getLayoutMetrics` layout viewport.
 
 ```
-POST /snapshot {browser?, tabId, scope?, max?, all?, interactive?}
-  → { ok: true, result: Snapshot }          // captures, renders, caches
-GET  /snapshot?browser=<>&tabId=N
-  → { tabId, snapshot: Snapshot, stale }    // reads the cache; no capture
+POST /snapshot {browser?, tabId, scope?, max?, all?, interactive?, new?}
+  → { ok: true, result: Snapshot }          // captures, renders, records the refs it shows
 ```
 
 ```jsonc
 {
-  "revision": 3,
   "url": "https://shop.example/", "title": "Demo Shop",
   "viewport": { "w": 1280, "h": 720, "scrollX": 0, "scrollY": 0, "contentH": 2400 },
   "frames": [{ "ordinal": 0, "url": "https://shop.example/" }, { "ordinal": 1, "url": "https://pay.example/" }],
@@ -462,7 +462,8 @@ f1: iframe "Feedback" (pay.example) out-of-process frame; its refs are f1eNNN
 A ref is `e<backendNodeId>` for the tab's own renderer (in-process frames
 included: one renderer, one id space) and `f<n>e<backendNodeId>` inside the
 out-of-process frame with ordinal `n`. Ordinals are per tab, assigned on first
-sight, and not reused while the attachment lives. A line without a ref is context.
+sight, and not reused while the attachment lives. The same element keeps the same
+ref in every snapshot of its document. A line without a ref is context.
 
 What is interactive: an element with an interactive role (`button`, `link`,
 `textbox`, `searchbox`, `checkbox`, `radio`, `combobox`, `listbox`, `option`,
@@ -491,135 +492,154 @@ order, then the rest of the text. With `all`, document order alone. Whatever is
 left out is counted on a final `… N more lines` line, and in `cut`. Silence never
 means "nothing there". `scope` (a ref) renders only that element's subtree; a
 scope not on the page is a 404. `interactive: true` prints only interactive lines
-and the landmarks and frames around them.
+and the landmarks and frames around them. `new: true` prints only nodes that the
+previous snapshot of the same document did not have (a document seen for the
+first time is all new), with the landmarks and frames around them.
 
 The refs live in `text` only; the response carries no separate list (it would
-repeat a fifth of the bytes). A `Snapshot` is a picture of the page
-at one `revision`. `POST /snapshot` stores it keyed to the revision read before
-the capture starts, so a page that changes during the capture is stored stale.
-`GET /snapshot` returns the cached one and sets `stale` when the revision has
-since advanced. The cache is cleared on attach, detach, and `detached` (the same as
-the event cache).
+repeat a fifth of the bytes). Nothing else is cached: there is no snapshot to read
+back.
 
-The cache also keeps, for each main-renderer ref the text showed, the element as
-a `NodeRecord`, which `/act` resolves an `index` against (the `index` is the
-number in `eNNN`):
+### Refs
 
-```jsonc
-{
-  "id": "0-1847",              // frameOrdinal-backendNodeId
-  "parent": "0-1840",          // parent element's id, null for the root element
-  "tag": "button",
-  "role": "button",            // as above, "" when none
-  "name": "加入购物车",        // as above, "" when none
-  "text": "Cart (1)",          // own direct text; present only when name is "" and text exists
-  "attrs": { "id": "add-cart", "type": "submit" },  // whitelist
-  "rect": [120, 480, 96, 36],  // [x,y,w,h], main-document CSS px; null without layout
-  "vis": true,                 // rendered, as above
-  "int": true,                 // interactive, as above
-  "xp": "/html[1]/body[1]/button[1]",  // sibling-index XPath through the light DOM
-  "elementHash": "9f3a…",      // sha256(tagPath|sortedAttrs|name) first 16 hex
-  "parentBranchHash": "7c2b…"  // sha256(tagPath) first 16 hex
-}
-```
+A ref resolves only through the tab's ref table (`daemon/page/refs.ts`). Each
+snapshot records the refs its text shows, each pinned to the document (frameId,
+loaderId) it was shown in. A ref then fails closed, never onto a neighbour:
 
-`elementHash` is the stable identity (design doc §5.3c). It is
-`sha256(parentBranchPath|attributes|name)` cut to the first 16 hex characters.
-The `class` attribute is first filtered through the 20 dynamic-state substrings
-(`hover`/`focus`/`loading`/…), so page-state churn does not change the identity.
-`parentBranchHash` is the same hash over just the tag path. Both follow
-browser-use's `compute_stable_hash` / `parent_branch_hash`. A node inside a shadow
-tree or a child document gets an `xp` that `document.evaluate` cannot resolve
-(`…/#shadow-root/…`, `…/iframe[1]/html[1]/…`), so an action on it falls to the heal
-and then to `needsInference`. An out-of-process frame's refs have no `index`.
+| the ref | answer |
+|---|---|
+| malformed, or no snapshot of this tab showed it | 404 `UNKNOWN_REF` |
+| its frame now holds another document, or its out-of-process frame is gone | 409 `STALE_REF` |
+| its node was removed or detached from the document | 409 `STALE_REF` |
+| its element has no box, or something else is on top of its centre | 409 `NOT_INTERACTABLE` |
+
+The first two need no round trip. backendNodeIds restart in a new renderer
+process, so after a cross-process navigation `e1847` can name an unrelated node;
+the loaderId pin turns that into `STALE_REF`. The frame table follows
+`Page.frameNavigated` (always subscribed). An out-of-process frame's navigations
+arrive only on its own session, so the daemon sends that session `Page.enable`
+when it attaches. Its `Target.detachedFromTarget` drops the frame. A capture sends
+`Page.getFrameTree` on each session just ahead of its `captureSnapshot`, which
+fills in frames the table has not seen. Refs are pinned to the table as it stood
+before the capture: a navigation that races a capture leaves the refs on the old
+document, so they read `STALE_REF`, never the new renderer's nodes. An inserted
+identical twin is a new node with a new id; the old ref still names the original.
+
+The table is per tab and is cleared on attach, detach, and `detached`, the same
+as the event cache: a ref from before reads `UNKNOWN_REF`. It keeps the newest
+20000 refs.
 
 ## Actions (L3)
 
 > **L3 is the optional top layer.** To read data, use L1 (`send` / `evalFn`) and
 > L2 (`snapshot`); L3 adds nothing there. L3 pays off for one pattern only: **the
 > same action task, run repeatedly, that must survive a site redesign.** Its value
-> is the four-level heal and the cache migration below, not the action vocabulary
+> is the heal and the cache migration below, not the action vocabulary
 > (an agent can click through L1 `Input.dispatchMouseEvent`). A read-only or
 > one-shot consumer never needs to call `/act`.
 
-`POST /act` runs a batch of actions against the refs the tab's cached snapshot
-showed. An action is either `{index, method, args}` (`index` is the number in a
-main-renderer ref `eNNN`; the daemon resolves it to
-`xpath`/`elementHash`/`fingerprint`) or a full
-`{method, xpath, elementHash, args, fingerprint?}`. The method vocabulary is
-closed: `click / fill / type / press / scrollTo / selectOption / hover /
-doubleClick`. A batch that names any other method is a 400 `BAD_REQUEST`, and the
-daemon runs none of its actions.
+`POST /act` runs a batch of actions. An action names its element in one of two ways:
 
-`fingerprint` carries the element's fuzzy-matchable identity:
-`{tag, role, name, attrs, tagPath, parentBranchHash}`. It enables the fuzzy
-relocation level below. The daemon fills it when it resolves by `index`. A caller
-that replays a cached action includes the fingerprint it stored (from the
-snapshot, or from a prior result's `relocated`) to get fuzzy healing. To omit it
-is valid; that action just skips the fuzzy level.
+- `{ref, method, args?}`: a ref a snapshot of the page as it is now showed (see
+  Refs). This is how an agent acts on what it just read.
+- `{method, args?, elementHash, fingerprint?}`: a cached action being replayed. A
+  ref lives only as long as its document, so a cache stores the element's identity
+  instead, from an earlier result's `target`.
 
-Four-level fallback (design doc §6.2). Levels 2 and 2.5 cost no LLM round-trip:
+`press` may name neither; it then goes to whatever has focus. The method vocabulary
+is closed: `click / fill / type / press / scrollTo / selectOption / hover /
+doubleClick`. A batch that names any other method, or an element method with no
+element, is a 400 `BAD_REQUEST`, and the daemon runs none of its actions.
+
+**Input is node-addressed** (`daemon/page/input.ts`). A pointer action
+(`click`, `doubleClick`, `hover`) calls `DOM.scrollIntoViewIfNeeded` and
+`DOM.getContentQuads` with the element's backendNodeId on its own session, takes
+the centre of the first quad with area, adds the host iframe's content-box origin
+for an out-of-process frame, and hit-tests that point with `DOM.getNodeForLocation`.
+Quads are in viewport coordinates but the hit test takes document coordinates, so
+the daemon adds the frame's scroll offset from `Page.getLayoutMetrics` (measured).
+For an out-of-process frame the tab's session must hit the host iframe, and the
+frame's own session hit-tests the frame-local point.
+The hit must be the element or one of its descendants (through shadow roots);
+otherwise the action is a 409 `NOT_INTERACTABLE` whose message names the cover
+(`div#cookie-banner`). While the element has no box or is covered, these steps
+retry for up to `BOOEY_ACTIONABLE_MS` (default 2000); a dispatched input is never
+retried. The mouse events go to the tab's session in top-level viewport
+coordinates, so Chrome routes them into whatever frame is under the point. A
+refused node-addressed call is diagnosed: a node that no longer resolves, or is
+no longer connected, is `STALE_REF`; one that is connected but not rendered is
+`NOT_INTERACTABLE`.
+
+- `fill` scrolls the element into view, focuses it (`DOM.focus`), selects what it
+  holds, and types `args[0]` with `Input.insertText` (an empty string deletes).
+- `type` focuses the element when one is named and inserts `args[0]`.
+- `press` sends full key events for `args[0]`: a named key (`Enter`, `Escape`,
+  `Tab`, `Backspace`, `Delete`, `Space`, the arrows, `Home`, `End`, `PageUp`,
+  `PageDown`, `F1`–`F12`) or one character, after `+`-joined modifiers (`Control`,
+  `Shift`, `Alt`, `Meta`): `Control+A`, `Shift+Tab`. A chord with `Control`, `Alt`
+  or `Meta` carries no text. An unknown key is a 400.
+- `selectOption` picks the option whose value is `args[0]`, else whose label is,
+  and fires `input` and `change`. No such option is `NOT_INTERACTABLE`.
+- `scrollTo` scrolls the element into view.
+
+`attach` turns on `Emulation.setFocusEmulationEnabled`, so a background tab takes
+input as a focused one does.
+
+**The heal (cached actions).** For an action with `elementHash`, the daemon takes a
+fresh capture of the whole page (design doc §6.2):
 
 ```
-1.   xpath locates the element, identity checks out → execute           zero cost
-2.   xpath stale → re-capture, find by elementHash → new xpath           ★ zero LLM
-2.5  elementHash gone → fuzzy-match fingerprint (similarity) → new xpath  ★ zero LLM
-3.   fuzzy below threshold                → needsInference    one LLM (caller re-infers)
+1.  exactly one element has the elementHash          → act on it        zero LLM
+2.  else fuzzy-match the fingerprint (similarity)    → act on it        ★ zero LLM
+3.  else                                             → needsInference   one LLM (caller re-infers)
 ```
 
-Level 1 checks identity in the page, because a sibling-index XPath names a
-neighbour once a same-tag sibling is inserted before the target. It compares the
-identity attributes the action recorded in `fingerprint.attrs` (`id`, `name`,
-`type`, `role`, `data-testid`, `data-test`, `data-cy`, `data-selenium`,
-`aria-label`, `placeholder`, `alt`, `for`), and, for a role whose name comes from
-its content (`button`, `link`, `tab`, `option`, and so on), the element's text
-against the recorded name (case- and whitespace-insensitive, either contains the
-other). State attributes such as `class` or `aria-pressed` are not compared. A
-mismatch counts as "not found", so the heal runs. Without a `fingerprint`, level 1
-checks nothing beyond the XPath. Identical twins (same attributes, same text)
-cannot be told apart here.
-
-Level 2 accepts only a unique `elementHash` match. Identical twins share a hash,
-so with more than one match the daemon goes on to level 2.5, whose margin guard
-sends a tie to level 3.
-
-Level 2.5 scores every visible or interactive node against the fingerprint
+The element found becomes a ref like any a snapshot showed, and the action goes
+through the same node-addressed input. Identical twins share a hash, so level 1
+accepts only a unique match. Level 2 scores every visible or interactive node
+against the fingerprint `{tag, role, name, attrs, tagPath, parentBranchHash}`
 (Sørensen–Dice on name, attrs, and tag path, weighted toward the name and the
-stable attrs). It uses the top match only when the match clears `0.72` **and**
-leads the runner-up by `0.12`. This is stricter than a scraper, because to click
-the wrong element is not reversible; an unclear match defers to the LLM instead of
-a guess.
+stable attrs) and uses the top match only when it clears `0.72` **and** leads the
+runner-up by `0.12`. To click the wrong element is not reversible, so an unclear
+match defers to the LLM instead of a guess.
 
-`result.results` holds exactly one entry per requested action, in request order.
-An entry is
-`{ok, method, target?, healed?, healMethod?, score?, relocated?, needsInference?, skipped?, interrupted?, error?}`.
-`target` (on every action that ran) is the element it acted on,
-`{xpath, elementHash, fingerprint?}`, after any heal: what a caller stores to
-replay the action later.
-`healed` marks a relocation (level 2 or 2.5). `healMethod` is `"exact"` or
-`"fuzzy"`. `score` is the fuzzy confidence. On any heal, `relocated` carries the
-element's new identity `{xpath, elementHash, fingerprint}`. The caller writes it
-back to its cached action, so the identity migrates with the site and the next run
-hits level 1 directly. `needsInference` marks the final level. The daemon runs
-no action after one that needs inference. Each later action gets
-`{ok: false, skipped: true, error}`.
+The heal's identity fields come from the element's `NodeRecord`:
 
-Batch guard (design doc §6.4): after every action the daemon re-checks the page
-`revision`. If it moved (navigation, dialog, async refresh), the daemon runs none
-of the remaining actions. Each of them gets
-`{ok: false, skipped: true, interrupted: true, error}`. The action that moved the
-page keeps its own result.
+```jsonc
+{
+  "tag": "button", "role": "button", "name": "加入购物车",
+  "attrs": { "id": "add-cart", "type": "submit" },  // whitelist
+  "tagPath": "/html/body/div/button",  // tags from the root, through shadow roots and child documents
+  "elementHash": "9f3a…",      // sha256(tagPath|sortedAttrs|name) first 16 hex
+  "parentBranchHash": "7c2b…"  // sha256(tagPath) first 16 hex
+}
+```
 
-An `index` means something only against the snapshot it came from. When any
-action uses `index`, `POST /act` needs the tab's cached snapshot (409
-`NO_SNAPSHOT` otherwise), and that snapshot must be at the page's current
-`revision` (409 `STALE_SNAPSHOT` otherwise: take a new snapshot and re-infer). The
-daemon runs none of the batch in either case. A full action (`xpath` +
-`elementHash`) needs no snapshot. The heal takes its own capture and does not
-replace the cached snapshot, so an index the caller holds keeps its meaning.
+`elementHash` is the stable identity (design doc §5.3c), cut to the first 16 hex
+characters of a sha256. The `class` attribute is first filtered through the 20
+dynamic-state substrings (`hover`/`focus`/`loading`/…), so page-state churn does
+not change it. Both hashes follow browser-use's `compute_stable_hash` /
+`parent_branch_hash`.
+
+**Results.** The daemon runs the actions in order and stops at the first that does
+not succeed. `result.results` holds one entry per requested action, in request
+order: `{ok, method, target?, healed?, healMethod?, score?, relocated?,
+needsInference?, skipped?, error?}`. `target` (on every action that named an
+element) is `{ref, elementHash, fingerprint}`: what the action landed on, and the
+identity a caller stores to replay it. `healed: true` with `healMethod: "fuzzy"`
+and `score` marks a level-2 heal; `relocated` then carries the element's new
+identity `{elementHash, fingerprint}`, which the caller writes back so the identity
+migrates with the site. `needsInference` marks level 3. Every action after one
+that did not succeed gets `{ok: false, skipped: true, error}`.
+
+An action that fails with an error code (`UNKNOWN_REF`, `STALE_REF`,
+`NOT_INTERACTABLE`, `TAB_DETACHED`, …) ends the request with that code's status.
+The error body also carries `results` for the actions that ran before it. So a
+navigating click followed by an action on a ref from the old page answers 409
+`STALE_REF` with the click's result in `results`.
 
 The LLM side (`observe`/`extract`) is the caller's: the daemon supplies the
-snapshot and resolves indices; it does not call an LLM.
+snapshot and the heal; it does not call an LLM.
 
 ## Idempotency
 
@@ -667,9 +687,9 @@ Every error response carries three fields:
 | `TIMEOUT` | 504 | no answer within the command budget | ✓ |
 | `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex, unknown action method | |
 | `NOT_FOUND` | 404 | unknown path; a snapshot `scope` not on the page | |
-| `NO_SNAPSHOT` | 409 | `/act` by `index` with no cached snapshot of the tab | |
-| `STALE_SNAPSHOT` | 409 | `/act` by `index` on a snapshot older than the page's revision | |
-| `CONFLICT` | 409 | `/act` `index` not among the refs the cached snapshot showed | |
+| `UNKNOWN_REF` | 404 | `/act` ref malformed, or no snapshot of the tab showed it | |
+| `STALE_REF` | 409 | `/act` ref whose document navigated, or whose node is gone | |
+| `NOT_INTERACTABLE` | 409 | `/act` element has no box, is covered, or has no such option | ✓ |
 | `INTERNAL` | 500 | | |
 | `DEBUGGER_ERROR` | **200** | chrome.debugger refused the command | |
 
@@ -734,8 +754,9 @@ const r = await agent.do(tab.tabId, "add the first item to the cart");
 ```
 
 `do()` keys the cache on `cacheKey(normalizeUrl(url), instruction)` (it strips
-volatile query params). A cache hit **replays** the stored actions with no
-snapshot and no LLM, and leans on `/act`'s four-level heal; any `relocated` result
+volatile query params). The cache holds element identities, never refs. A cache
+hit **replays** the stored actions with no LLM; `/act`'s heal finds each element
+again in a fresh capture, and any `relocated` result
 migrates the cache in place. A miss (or a replay that returns `needsInference`)
 takes a snapshot, calls `llm.infer({ instruction, text, url, snapshot })`,
 executes, and writes back each action's `target`. `cacheKey`, `normalizeUrl`, and
@@ -770,12 +791,14 @@ booey/
 │   ├── config.ts         # protocol constants + event presets + selector expansion
 │   ├── http-error.ts     # Error + httpCode + machine-readable code / retriable
 │   ├── ring-buffer.ts    # O(1) fixed-cap FIFO (event cache)
-│   ├── ext-conn.ts       # ExtConn: one browser — scheduler + attach + event cache + snapshot
+│   ├── ext-conn.ts       # ExtConn: one browser — scheduler + attach + event cache + snapshot + frame table
 │   ├── page/capture.ts   # captureSnapshot per renderer (+ OOPIF fan-out) → PageModel: roles, names
-│   ├── page/render.ts    # PageModel → agent text: refs, viewport first, budget, scope
-│   ├── page-model.ts     # PageModel → NodeRecord (XPath, elementHash) for /act; fuzzy relocate
-│   ├── actions.ts        # the closed action vocabulary + draft resolution (pure)
-│   ├── act.ts            # /act: four-level heal + batch guard + per-action CDP, over one tab
+│   ├── page/render.ts    # PageModel → agent text: refs, viewport first, budget, scope, new
+│   ├── page/refs.ts      # RefTable: refs pinned to the shown document; UNKNOWN_REF / STALE_REF
+│   ├── page/input.ts     # node-addressed input: quads, OOPIF offset, hit test, keys
+│   ├── page-model.ts     # PageModel → NodeRecord (tagPath, elementHash) for the heal; fuzzy relocate
+│   ├── actions.ts        # the closed action vocabulary + action/result types
+│   ├── act.ts            # /act: resolve ref or heal a cached identity, then page/input.ts
 │   ├── registry.ts       # ExtRegistry: Map<id,ExtConn> + selector resolution
 │   ├── create.ts         # createDaemon(): embeddable daemon (router + WS + heartbeat)
 │   ├── server.ts         # standalone entry: port/signals/exit over createDaemon
@@ -818,12 +841,13 @@ booey reload|back|forward <tabId> [--browser <id|label>]
 booey page <tabId> [--browser <id|label>]
 booey send <tabId> <Method> [<params-json>] [--browser <id|label>]
 
-booey snapshot <tabId> [<ref>] [--all] [--max N] [-i] [--full] [--browser <id|label>]
+booey snapshot <tabId> [<ref>] [--all] [--max N] [-i] [--new] [--full] [--browser <id|label>]
                                               # agent text; <ref> = that subtree, -i = interactive
-                                              # only, --full = the whole Snapshot JSON
+                                              # only, --new = only nodes the last snapshot lacked,
+                                              # --full = the whole Snapshot JSON
 booey sessions <tabId> [--browser <id|label>]
-booey act <tabId> "<ref> <method> [arg]" [--snapshot] [--browser <id|label>]   # e.g. "e52 click"
-booey act <tabId> --json '[{index, method, args?}]' [--snapshot] [--browser <id|label>]
+booey act <tabId> "<ref> <method> [arg]" [--browser <id|label>]   # e.g. "e52 click"
+booey act <tabId> --json '[{ref, method, args?}]' [--browser <id|label>]
 
 booey ext path|zip [<out.zip>]                # locate / package the extension
 booey doctor                                  # daemon + extension + protocol-version check
@@ -838,9 +862,9 @@ attached first, the same as `nav`.
 `requestWillBeSent`, or from `responseReceived` when the ring no longer holds the
 former. (`GET /events?filter=` stays a regex on the event method.)
 
-`booey act` uses the daemon's cached snapshot (run `booey snapshot <tabId>` first,
-or pass `--snapshot` to refresh one now). The single-action form takes everything
-after the method as one argument.
+`booey act` acts on refs a `booey snapshot` of the page as it is now showed. The
+single-action form takes everything after the method as one argument. A failure
+prints the HTTP status and the code.
 
 `--browser` may also come from the env var `BOOEY_BROWSER`. Output is JSON-line by
 default (`--pretty` for human reading).

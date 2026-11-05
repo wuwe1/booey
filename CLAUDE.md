@@ -61,13 +61,16 @@ daemon/
   http-error.ts    Error + httpCode + machine-readable `code` / `retriable`
   ring-buffer.ts   O(1) fixed-capacity FIFO (event cache)
   ext-conn.ts      ExtConn — one browser: serial scheduler + attach + event cache + snapshot
+                   + per-tab RefTable / frame table
   registry.ts      ExtRegistry — Map<id,ExtConn> + selector (id|label) resolution
   page/capture.ts  one DOMSnapshot.captureSnapshot per renderer (+ OOPIF fan-out, cap 20)
                    → PageModel: visibility, roles, daemon-side accname, interactivity
-  page/render.ts   PageModel → agent text: eNNN/f1eNNN refs, viewport first, budget, scope
-  page-model.ts    PageModel → NodeRecord (XPath, elementHash) for /act; fuzzy relocate
-  actions.ts       the closed action vocabulary + resolve/fallback types (pure)
-  act.ts           /act over one tab's capabilities (ActTab): heal + batch guard + CDP
+  page/render.ts   PageModel → agent text: eNNN/f1eNNN refs, viewport first, budget, scope, new
+  page/refs.ts     RefTable: refs pinned to the frame document that showed them (fail closed)
+  page/input.ts    node-addressed input: quads + OOPIF offset + hit test, fill, KEY_TABLE
+  page-model.ts    PageModel → NodeRecord (tagPath, elementHash) for the heal; fuzzy relocate
+  actions.ts       the closed action vocabulary + action/result types
+  act.ts           /act over one tab's capabilities (ActTab): ref or heal → page/input.ts
   create.ts        createDaemon(): the embeddable daemon (router + WS + heartbeat)
   server.ts        standalone entry; port/signals/exit over createDaemon
   test-mock-ext.ts protocol test double; pass id/label to simulate a browser
@@ -79,7 +82,7 @@ cli/booey.ts        Node CLI over the HTTP API
 scripts/check-versions.mjs  the one number that lives in five files
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
-test/*.test.ts        unit tests (capture, page-model, actions, fuzzy, agent, create-daemon)
+test/*.test.ts        unit tests (capture, page-model, refs, fuzzy, agent, create-daemon)
 test/record-capture.mjs  records real Chromium capture output → test/fixtures/capture/*.json.gz
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
 test/bench.mjs        old-vs-new cost benchmark over any checkout; scenarios S1–S8 (fixtures in
@@ -131,8 +134,8 @@ dist/               build output, gitignored, publish only
   not read. Never drop that flag: lost events and silence must not look the same.
 - **L3 is the optional top layer, not the main path.** To read data, use L1
   (`send`/`evalFn`) and L2 (`snapshot`). L3 (`/act`, `agent()`) is worth it only
-  for a repeated action that must survive a redesign. Its value is the four-level
-  heal and the cache migration, not the action vocabulary. Do not route reads
+  for a repeated action that must survive a redesign. Its value is the heal and
+  the cache migration, not the action vocabulary. Do not route reads
   through `/act`. A read-only or one-shot consumer never calls it.
 - **The extension serializes nothing.** It answers each command as it arrives and
   quotes the id back. The daemon makes all ordering decisions.
@@ -143,8 +146,18 @@ dist/               build output, gitignored, publish only
   (`daemon/page/`). No AX tree: roles and names are derived in the daemon and
   checked against Chrome's AX names on recorded fixtures (`test/capture.test.ts`).
   OOPIFs splice under the host `DOM.getFrameOwner` names, never by URL. The
-  `/snapshot` response carries text and refs only; the NodeRecords `/act`
-  resolves an `index` (the number in `eNNN`) against stay in the daemon cache.
+  `/snapshot` response carries text and refs only. Nothing is cached.
+- **A ref is a backendNodeId pinned to a document, and fails closed.** `/act`
+  resolves a ref only through the tab's `RefTable` (`page/refs.ts`): never shown
+  → 404 `UNKNOWN_REF`; its frame's loaderId changed → 409 `STALE_REF`, with no
+  round trip. Pins are the frame table as it stood before the capture was sent
+  (plus `Page.getFrameTree`, sent ahead of each `captureSnapshot` on its session,
+  for unseen frames), so a navigation racing a capture only ever yields
+  `STALE_REF`. Do not pin to values read after the capture. Input is
+  node-addressed (`page/input.ts`): quads, host offset for an OOPIF, then a hit
+  test that must land on the element or a descendant, else 409
+  `NOT_INTERACTABLE`. Never act on a position or a path; that is how an inserted
+  twin drew the click before. Do not add retries after dispatch.
 - **Error responses keep `error` as a plain string.** `code` and `retriable` are
   extra fields next to it. Any caller can print `json.error` and get a readable
   message. If that field became an object, a naive caller would print
@@ -207,15 +220,20 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=94` (protocol) and `PASS=115`
+`npm test` runs two suites in order. Expect `PASS=111` (protocol) and `PASS=111`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=13`) because it builds a tarball — see
-Distribution. `npm run test:unit` runs the pure-function unit tests (52). The
+Distribution. `npm run test:unit` runs the pure-function unit tests (49). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` drives real headless Chromium (`PASS=14`), including the L3
-heal against a shifted XPath, twins, and live-region text.
+`npm run test:e2e` drives real headless Chromium (`PASS=21`): a ref still clicks
+its button after an identical twin goes in above it, twins defer to inference, a
+button below the fold, fill, a covered element (`NOT_INTERACTABLE`), a ref across a navigation (`STALE_REF`),
+a click in a background tab, and live-region text. Under Playwright a background
+tab reads `visibilityState` "visible" even without booey's focus emulation
+(Playwright emulates focus on every page), so the e2e checks the tab is not
+active through `chrome.tabs` and cannot prove the emulation is needed.
 
 `npm run bench` is not part of `check`. Its scenarios call the client only through
 `test/bench-adapters.mjs`. The adapter is picked by the checkout's package major,
@@ -224,27 +242,36 @@ checkout with no adapter fails; it is never skipped. A new client API needs a ne
 adapter, not new scenarios. A scenario can name a `knownFail` per major: a run
 that fails that way is reported as `known-fail` with its evidence and does not
 fail the process. Any other failure exits 1, and so does a pass where a known
-failure was expected. Then drop that entry. On v3, S7 (click the original after
-an identical twin is inserted) and S8 (click inside a cross-site iframe) are
-known failures.
+failure was expected. Then drop that entry. No scenario has a known failure now:
+S7 (click the original after an identical twin is inserted) and S8 (click inside
+a cross-site iframe) pass since `/act` takes refs. The v3 adapter speaks both v3
+`/act` shapes (by index while snapshots were cached, by ref since), so `--root`
+can still compare those checkouts on S1–S6.
 
 `test/integration.mjs` spawns the real daemon and two mock-ext processes. It
 asserts multi-browser addressing (by id and by label), the error codes (400
 ambiguous, 404 unknown, 409 not-attached), event-cache isolation, the three
 concurrency levels, response pairing across a give-up, detach-cancels-inflight,
 event subscription and filtering, the `/events` cursor, the tab operations
-(open, close, activate, 404 `TAB_NOT_FOUND`), the CLI round-trip, and same-id
-reconnect.
+(open, close, activate, 404 `TAB_NOT_FOUND`), refs failing closed (inserted
+twin, never shown, node gone, navigated, covered, a navigating click mid-batch, a
+frame ref), the CLI round-trip, and same-id reconnect.
 
-The daemon under test uses `BOOEY_CMD_TIMEOUT_MS=500` (give-up path) and
-`BOOEY_EVENT_CACHE_CAP=4` (ring truncation), so both are reachable in the suite.
+The daemon under test uses `BOOEY_CMD_TIMEOUT_MS=500` (give-up path),
+`BOOEY_EVENT_CACHE_CAP=4` (ring truncation) and `BOOEY_ACTIONABLE_MS=200` (the
+covered-element wait), so all three are reachable in the suite.
 The timing assertions have teeth, checked by mutation: an empty
 `UNORDERED_CDP_METHODS` fails "intra-tab reads overlap"; positional response
 pairing fails "next command gets its OWN answer"; removing the extension-side
 event filter fails "unsubscribed method never crosses the wire"; putting
 `tabs.*` on the tab lane fails "tabs/close does not queue behind the tab's wedged
 command"; dropping `dropTab` from `closeTab` fails "send right after close is 409
-TAB_NOT_ATTACHED". Keep them that way. An assertion that passes under the bug it names is worse than none.
+TAB_NOT_ATTACHED"; dropping the loaderId check fails "a ref from before a
+navigation is 409 STALE_REF"; skipping the hit test fails "a covered element is
+409 NOT_INTERACTABLE"; clicking where the snapshot saw the element (by position)
+fails "an identical twin inserted before the target: the original is clicked";
+resolving refs no snapshot showed fails "a ref no snapshot showed is 404
+UNKNOWN_REF". Keep them that way. An assertion that passes under the bug it names is worse than none.
 
 Mock-ext test hooks: a method with a numeric `params.ms` answers after that
 delay, but it does not change what it answers. So a test can time a real method
@@ -254,10 +281,17 @@ tab pushes `detached` 50ms after it answers, the worst order Chrome allows. The 
 subscription filter as the real extension (or the filter tests assert nothing). It
 re-emits its event burst on every subscription change, so a test can advance the
 `/events` cursor without a reattach. Its main frame is a small button model
-(`PAGES`): `Test.page` swaps it with no event (an XPath can then name another
-button, or twins appear), `Test.clicks` reports which button a click hit, and
-locate runs the daemon's own `sameElement` on it. `DOMSnapshot.captureSnapshot`
-is built from the same model (`daemon/test-mock-snapshot.ts`, Chrome's column
+(`PAGES`): `Test.page` swaps it with no event (buttons that leave become detached
+nodes), `Test.navigate` is a new document (new loaderId, `Page.frameNavigated`)
+that reuses the old backendNodeIds as a new renderer would, `Test.insertTwin`
+inserts an identical button with a new id, `Test.cover` lays `div#cookie-banner`
+over the add-cart button, and `Test.clicks` reports what a click hit and what
+text was inserted. The `DOM.*` methods answer by backendNodeId in Chrome's shapes
+and with Chrome's errors (quads in viewport coordinates, a hit test in document
+coordinates, `scrollIntoViewIfNeeded` scrolls; a detached node has no quads and
+refuses `scrollIntoViewIfNeeded`); `PAGES.far` sits below the fold;
+`Runtime.callFunctionOn` answers each `PAGE_FN` by identity.
+`DOMSnapshot.captureSnapshot` is built from the same model (`daemon/test-mock-snapshot.ts`, Chrome's column
 shape); with a `sessionId` it answers the fake OOPIF's document, and
 `DOM.getFrameOwner` names the main frame's iframe as its host. `Test.strayEvent`
 and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
@@ -295,7 +329,7 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   disagree, SPEC wins and the design doc gets a dated revision note; do not
   silently rewrite it, because the superseded reasoning is the useful part.
 - **LLM 推理与动作缓存是调用方的**（设计文档 §6.3 / §11）。daemon 提供快照、`/act`
-  重放 + 四级回退，不内置 LLM、不内置 `key → Action[]` 缓存 KV——调用方自己存、
+  按 ref 执行 + 按身份愈合，不内置 LLM、不内置 `key → Action[]` 缓存 KV——调用方自己存、
   命中就重放、`needsInference` 时重新推理并写回。别把这两层拖回 daemon。
 - Match the style of the code around you (small functions, early returns, the
   same comment density).
@@ -305,6 +339,13 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
 - **`/send` needs the tab attached first.** If it is not, you get a 409. Attach
   before you eval. The CLI's `nav`, `reload`, `back`, and `forward` go through
   `/send` too. The `/tabs/*` operations need no attach.
+- **A ref works only after a snapshot showed it, in that document.** A ref from
+  before a navigation is `STALE_REF`, one from before a detach/attach is
+  `UNKNOWN_REF`. Re-snapshot; never store refs in a cache (store `target`'s
+  elementHash + fingerprint).
+- **`Page.frameNavigated` is in every subscription** (`REQUIRED_EVENTS`): the ref
+  table depends on it. An OOPIF's navigations arrive only on its own session, so
+  the daemon sends that session `Page.enable` when it attaches.
 - **The page `revision` sees only what is subscribed.** An unsubscribed dirtying
   event never reaches the daemon, so `nav` alone under-reports document swaps.
   Never present the revision as more precise than the subscription allows.
@@ -321,6 +362,11 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   `setAutoAttach`. `NO_ENABLE_DOMAINS` in the extension skips it, so it lands in
   neither `enabled` nor `failed`. The mock rejects `Target.enable` for the same
   reason; without that, nothing holds the skip in place.
+- **`DOM.getNodeForLocation` takes document coordinates; `DOM.getContentQuads`
+  answers viewport ones.** Add the frame's scroll offset (`Page.getLayoutMetrics`
+  on that session) before a hit test, or every element below the fold reads as
+  covered. In an OOPIF, the tab's session hits the host iframe; the frame's own
+  session finds the element.
 - **Cross-origin is not cross-site.** Site isolation is scheme + eTLD+1, so
   `a.example.com` inside `example.com` stays in one process and never becomes an
   OOPIF. Do not test OOPIF handling against a subdomain iframe. Measured: a frame

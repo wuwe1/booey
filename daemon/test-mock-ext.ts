@@ -93,7 +93,7 @@ const twin = (backend: number, y: number): MockEl => ({
 });
 const PAGES: Record<string, MockEl[]> = {
   base: [ADD_CART],
-  // A promo lands above the target, so the target's old sibling XPath names the promo.
+  // A promo lands above the target and pushes it down.
   shifted: [
     {
       backend: 6,

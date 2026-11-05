@@ -20,7 +20,7 @@ Three layers, each usable on its own:
 |---|---|---|
 | **L1** transport | multiplexed CDP RPC, per-tab concurrency, event subscriptions | `/send` `/events` |
 | **L2** page model | snapshot → agent text with refs on controls, viewport first, inside a budget | `/snapshot` |
-| **L3** actions *(optional)* | eight element actions, replayed with a four-level fallback | `/act` |
+| **L3** actions *(optional)* | eight element actions on refs; cached ones heal by element identity | `/act` |
 
 **To read data, use L1 + L2.** L3 is the optional top layer. It pays off only for
 the "same action task, run repeatedly, must survive a redesign" pattern. Its value

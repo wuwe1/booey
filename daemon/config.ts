@@ -152,9 +152,10 @@ const SELECTOR_RE = /^[A-Za-z][A-Za-z0-9]*\.(\*|[A-Za-z][A-Za-z0-9]*)$/;
 
 /**
  * Resolve preset names and validate selectors. Returns a sorted, de-duplicated
- * list that always holds REQUIRED_EVENTS. Throws on anything unrecognized rather than silently subscribing to
- * nothing — a typo'd selector that quietly matches no events is the worst
- * possible failure here, because it looks exactly like "the page did nothing".
+ * list that always holds REQUIRED_EVENTS. Throws on anything unrecognized rather
+ * than silently subscribing to nothing — a typo'd selector that quietly matches
+ * no events is the worst possible failure here, because it looks exactly like
+ * "the page did nothing".
  * @param input
  * @returns {string[]}
  */
