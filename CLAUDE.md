@@ -67,8 +67,8 @@ daemon/
   state.ts         Registry > Browser > Tab > Attachment: tabs, handles, auto-attach,
                    planReconcile (pure) + reconnect, snapshot, selector (id|label) resolution
   link.ts          Link — one WS: the commands in flight, settle, decode
-  events.ts        EventLog — a ring per attachment, read through boot.gen.seq cursors;
-                   Pulse (a waiter's wake-up) and NetTracker (requests in flight)
+  events.ts        EventLog — a ring per attachment, read through boot.gen.seq cursors,
+                   long-poll readEvents; Pulse (a waiter's wake-up) and NetTracker
   page/capture.ts  one DOMSnapshot.captureSnapshot per renderer (+ OOPIF fan-out, cap 20)
                    → PageModel: visibility, roles, daemon-side accname, interactivity
   page/render.ts   PageModel → agent text: eNNN/f1eNNN refs, viewport first, budget, scope, new
@@ -221,7 +221,8 @@ dist/               build output, gitignored, publish only
   (ring overwrite, or a `gap()` from a dropped link the attachment survived) read
   `truncated: true`. A gap takes a seq that is never stored, so the same
   arithmetic sees it. Never drop either flag: lost events and silence must not
-  look the same.
+  look the same. `/events?wait=` parks on the log's own `Pulse` (it outlives a
+  `PageWatch`, which a gap replaces); never turn it into a poll loop.
 - **L3 is the optional top layer, not the main path.** To read data, use L1
   (`send`/`evalFn`) and L2 (`snapshot`). L3 (`/act`, `agent()`) is worth it only
   for a repeated action that must survive a redesign. Its value is the heal and
@@ -378,7 +379,9 @@ with `ok:false`, that a v7-shaped hello is closed with 4000, event-cache
 isolation, the three
 concurrency levels, response pairing across a give-up, detach-cancels-inflight,
 event subscription and filtering, the `/events` cursor (`reset` across a
-re-attach or another boot, `truncated` on overwrite), the tab operations (open,
+re-attach or another boot, `truncated` on overwrite), the `/events?wait=`
+long-poll (three reads each answer within 20ms of the event, an unmatched
+filter answers empty when the wait runs out), the tab operations (open,
 close, activate, 404 `UNKNOWN_TAB`), reconnect (WS drop with the worker alive
 keeps the attachment, refs, and cursor with `truncated`; a navigation during the
 drop makes the ref `STALE_REF`; a worker restart with the session kept re-pushes
@@ -436,7 +439,9 @@ check fails "BAD_SCRIPT before anything runs" and "still nothing sent"; dropping
 the `exceptionDetails` check in `eval` fails the `PAGE_ERROR` checks; no
 `DIALOG_OPEN` guard in `Tab.cdp` fails the four "dialog open" checks (each waits
 out the 500ms timeout); an `act` that counts an already-open dialog as "the
-click opened one" fails "a click (it never lands, so it is no ✓)". Keep them that way. An assertion that passes under the bug it names is worse than none.
+click opened one" fails "a click (it never lands, so it is no ✓)"; a
+`readEvents` that re-reads on a 100ms interval instead of the log's pulse fails
+"long-poll: answered <= 20ms after the event landed" (about 50ms each). Keep them that way. An assertion that passes under the bug it names is worse than none.
 
 Mock-ext test hooks: a method with a numeric `params.ms` answers after that
 delay, but it does not change what it answers. So a test can time a real method

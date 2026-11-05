@@ -538,13 +538,17 @@ export class RelayClient {
    * page's `cursor` back to get only what is new. **Check `truncated` and
    * `reset`**: they are the only thing separating "nothing happened" from "you
    * missed it" and "you are reading another attachment's log".
+   *
+   * @param opts.wait long-poll: with nothing new, the daemon holds the request
+   *   until an event lands (one `filter` takes) or `wait` ms pass (at most 30000)
    */
   async readEvents(
     tabId: number,
-    opts: { cursor?: string; filter?: string | RegExp } = {},
+    opts: { cursor?: string; filter?: string | RegExp; wait?: number } = {},
   ): Promise<EventPage> {
     const parts = [`tabId=${tabId}`];
     if (opts.cursor) parts.push(`cursor=${encodeURIComponent(opts.cursor)}`);
+    if (opts.wait) parts.push(`wait=${Math.round(opts.wait)}`);
     if (opts.filter) {
       const re = typeof opts.filter === "string" ? opts.filter : opts.filter.source;
       parts.push(`filter=${encodeURIComponent(re)}`);

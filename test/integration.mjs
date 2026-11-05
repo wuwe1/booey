@@ -421,6 +421,46 @@ try {
 
   await jpost("/attach", { browser: "shopee-A", tabId: 1002 });
 
+  // Long-poll: a read with nothing new parks and answers as soon as an event
+  // lands. Three in a row, each within 20ms: a poll loop would miss that.
+  const lpPath = "/events?browser=shopee-A&tabId=1001";
+  let lpCursor = (await jget(lpPath)).body.cursor;
+  const lags = [];
+  let parkedEach = true;
+  for (let i = 0; i < 3; i++) {
+    const t0 = Date.now();
+    const parked = jget(`${lpPath}&cursor=${lpCursor}&wait=5000`).then((r) => ({
+      r,
+      at: Date.now(),
+    }));
+    await wait(150);
+    await sendA(1001, "Test.dirty", {}); // the mock pushes the event before it answers
+    const landed = Date.now();
+    const { r, at } = await parked;
+    lags.push(at - landed);
+    parkedEach &&= at - t0 >= 140 && r.body.events.at(-1)?.method === "Page.loadEventFired";
+    lpCursor = r.body.cursor;
+  }
+  chk("long-poll: each read parked until the event, and got it", parkedEach, true);
+  chk(
+    `long-poll: answered <= 20ms after the event landed (${lags.join(", ")}ms)`,
+    lags.every((l) => l <= 20),
+    true,
+  );
+  const tQuiet = Date.now();
+  const quiet = await jget(`${lpPath}&cursor=${lpCursor}&wait=300&filter=^Nothing`);
+  const quietMs = Date.now() - tQuiet;
+  chk(
+    `long-poll: nothing matching answers empty when the wait runs out (${quietMs}ms)`,
+    `${quiet.status} ${quiet.body.events.length} ${quietMs >= 280 && quietMs < 600}`,
+    "200 0 true",
+  );
+  chk(
+    "long-poll: a wait that is not a number is 400",
+    (await jget(`${lpPath}&wait=soon`)).status,
+    400,
+  );
+
   // Two tabs of the SAME browser. Under v2's single in-flight slot these
   // serialized; that was the cap this protocol bump exists to remove.
   let t = now();

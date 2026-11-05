@@ -434,6 +434,7 @@ export class Tab {
   /** The one way an attachment ends. Idempotent. */
   end(): void {
     if (!this.attachment) return;
+    this.attachment.log.end();
     this.attachment = null;
     this.refs.forgetFrames();
   }

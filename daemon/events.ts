@@ -53,6 +53,10 @@ export function parseCursor(raw: string): ParsedCursor {
 
 export class EventLog {
   readonly gen: number;
+  /** Fires on every push and gap, and when the attachment ends: long-poll readers park on it. */
+  readonly pulse = new Pulse();
+  /** The attachment ended: nothing will be pushed here again. */
+  ended = false;
   private readonly cap: number;
   private readonly buf: CdpEvent[] = [];
   /** Index of the oldest held event in `buf`. */
@@ -67,17 +71,24 @@ export class EventLog {
 
   push(e: Omit<CdpEvent, "seq">): void {
     const ev = { seq: ++this.head, ...e };
-    if (this.buf.length < this.cap) {
-      this.buf.push(ev);
-      return;
+    if (this.buf.length < this.cap) this.buf.push(ev);
+    else {
+      this.buf[this.start] = ev;
+      this.start = (this.start + 1) % this.cap;
     }
-    this.buf[this.start] = ev;
-    this.start = (this.start + 1) % this.cap;
+    this.pulse.fire();
   }
 
   /** Events may have been lost here (the link dropped while the attachment lived). */
   gap(): void {
     this.head++;
+    this.pulse.fire();
+  }
+
+  /** The attachment ended. A parked reader answers now; its next read is another generation's. */
+  end(): void {
+    this.ended = true;
+    this.pulse.fire();
   }
 
   /** Drop what is held. Numbering goes on, so a reader behind the clear sees truncated. */
@@ -108,22 +119,51 @@ export class EventLog {
 }
 
 /**
- * "Something happened on this tab." Settle and waits park on it instead of
- * polling: every event fires it, and a waiter re-reads the state it cares about.
+ * Read after `cursor`. With `waitMs`, a read that finds nothing new parks until
+ * an event lands (one the filter takes), the attachment ends, or the wait runs
+ * out: no polling. A `truncated` or `reset` answer never waits, since it is
+ * news. The returned cursor always moves to the head, so a filtered-out event
+ * is never read twice.
+ */
+export async function readEvents(
+  log: EventLog,
+  boot: string,
+  cursor: ParsedCursor | null,
+  opts: { filter?: RegExp; waitMs?: number; signal?: AbortSignal } = {},
+): Promise<EventPage> {
+  const deadline = Date.now() + (opts.waitMs ?? 0);
+  let page = log.read(boot, cursor, opts.filter);
+  let truncated = page.truncated;
+  while (!page.events.length && !truncated && !page.reset && !log.ended) {
+    const left = deadline - Date.now();
+    if (left <= 0 || opts.signal?.aborted) break;
+    const from = parseCursor(page.cursor);
+    await log.pulse.next(left, opts.signal);
+    page = log.read(boot, from, opts.filter);
+    truncated ||= page.truncated;
+  }
+  return { ...page, truncated };
+}
+
+/**
+ * "Something happened." Settle, waits and long-poll readers park on it instead
+ * of polling: every event fires it, and a waiter re-reads the state it cares about.
  */
 export class Pulse {
   private waiters = new Set<() => void>();
 
-  /** Resolves on the next fire, or after `ms`, whichever is first. */
-  next(ms: number): Promise<void> {
+  /** Resolves on the next fire, after `ms`, or when `signal` aborts, whichever is first. */
+  next(ms: number, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
       const done = () => {
         clearTimeout(timer);
         this.waiters.delete(done);
+        signal?.removeEventListener("abort", done);
         resolve();
       };
       const timer = setTimeout(done, Math.max(0, ms));
       this.waiters.add(done);
+      signal?.addEventListener("abort", done, { once: true });
     });
   }
 

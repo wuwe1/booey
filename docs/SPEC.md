@@ -389,7 +389,7 @@ POST /send          {browser?, tabId, method, params?, ordered?, timeoutMs?, ses
 
 POST /events/subscribe {browser?, tabId, events} → { ok: true, result:{events, enabled, failed} }   (sets the extras)
 GET  /events/subscribe?browser=<>&tabId=N        → { tabId, events: [selector] }
-GET  /events?browser=<>&tabId=N&cursor=<c>&filter=<re>
+GET  /events?browser=<>&tabId=N&cursor=<c>&filter=<re>&wait=<ms>
                                                  → { events:[{seq, method, params, ts, sessionId?}],
                                                      cursor, truncated, reset }
 POST /events/clear  {browser?, tabId}            → { ok: true }
@@ -572,6 +572,14 @@ does not. Key anything that must survive a reattach on the target.
 `filter` is a regex matched against `method`. Reading the events of an
 unattached tab attaches it (so the cursor it returns covers everything from
 then on).
+
+**Long-poll.** With `wait=<ms>` (at most 30000; a larger value is cut to
+30000), a read that finds nothing new holds the request until an event lands
+that `filter` takes, the attachment ends, or the wait runs out, and then
+answers. It parks on the log; nothing polls, so it answers within a few ms of
+the event. An answer with `truncated` or `reset` never waits (that is news),
+and an empty answer still moves `cursor` to the head, past the events the
+filter skipped. A caller that hangs up ends the wait.
 
 A cursor is `boot.gen.seq`: the daemon boot, the attachment's generation, and the
 last seq read. Treat it as opaque. Each attachment takes a new generation from a
@@ -1033,7 +1041,7 @@ booey/
 │   ├── config.ts         # timeouts, /run budgets, SETTLE, BASE_EVENTS + extra presets, filter/domain compile
 │   ├── state.ts          # Registry > Browser > Tab > Attachment; planReconcile; handles; auto-attach
 │   ├── link.ts           # Link: one WS — the commands in flight, settle, decode
-│   ├── events.ts         # EventLog: ring + generation cursors (reset / truncated); Pulse; NetTracker
+│   ├── events.ts         # EventLog: ring + generation cursors (reset / truncated) + long-poll readEvents; Pulse; NetTracker
 │   ├── page/capture.ts   # captureSnapshot per renderer (+ OOPIF fan-out) → PageModel: roles, names
 │   ├── page/render.ts    # PageModel → agent text: refs, viewport first, budget, scope, new
 │   ├── page/refs.ts      # RefTable: refs pinned to the shown document; UNKNOWN_REF / STALE_REF

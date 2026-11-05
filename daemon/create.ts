@@ -20,9 +20,9 @@
 import http from "node:http";
 import { WebSocketServer } from "ws";
 import { type ActTab, act } from "./act.ts";
-import { ACTIONABLE_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
+import { ACTIONABLE_MS, EVENTS_WAIT_MAX_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
 import { BooeyError } from "./errors.ts";
-import { parseCursor } from "./events.ts";
+import { parseCursor, readEvents } from "./events.ts";
 import { runRequest } from "./run/run.ts";
 import { type Browser, Registry, type SnapshotOpts, type Tab } from "./state.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./wire.ts";
@@ -202,8 +202,20 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           throw new BooeyError("BAD_REQUEST", `invalid filter regex: ${(e as Error).message}`);
         }
       }
+      const waitRaw = q.get("wait");
+      if (waitRaw !== null && !/^\d+$/.test(waitRaw))
+        throw new BooeyError("BAD_REQUEST", "wait must be a whole number of ms");
+      const waitMs = Math.min(Number(waitRaw ?? 0), EVENTS_WAIT_MAX_MS);
+      // A caller that hangs up stops the wait: nobody is left to answer.
+      const gone = new AbortController();
+      res.on("close", () => gone.abort());
       const att = await tab.ensureAttached();
-      return sendJson(res, 200, att.log.read(registry.boot, cursor, re));
+      const page = await readEvents(att.log, registry.boot, cursor, {
+        ...(re ? { filter: re } : {}),
+        waitMs,
+        signal: gone.signal,
+      });
+      return sendJson(res, 200, page);
     }
     if (method === "GET" && path === "/sessions") {
       const tab = await tabQ();

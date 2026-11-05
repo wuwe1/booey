@@ -48,6 +48,7 @@ export const RUN_TIMEOUT_MS = 60_000; // the whole run
 export const RUN_MAX_OUT = 30_000; // characters of the whole transcript
 export const READ_MAX = 4_000; // characters of one get / eval value
 export const WAIT_TIMEOUT_MS = 10_000; // one `wait`, and `open` waiting for load
+export const EVENTS_WAIT_MAX_MS = 30_000; // the longest a GET /events?wait= parks
 
 /**
  * After an action: wait up to navGraceMs for a navigation to start, then for its

@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BooeyError } from "../daemon/errors.ts";
-import { EventLog, parseCursor } from "../daemon/events.ts";
+import { EventLog, parseCursor, readEvents } from "../daemon/events.ts";
 
 const BOOT = "b00t";
 const push = (log: EventLog, ...methods: string[]) => {
@@ -102,4 +102,75 @@ test("a malformed cursor is a 400", () => {
     () => parseCursor("12"),
     (e: unknown) => e instanceof BooeyError && e.code === "BAD_REQUEST",
   );
+});
+
+// Long-poll: readEvents parks on the log's pulse instead of polling.
+const poll = (log: EventLog, cursor: string | null, waitMs: number, filter?: RegExp) => {
+  const t0 = Date.now();
+  return readEvents(log, BOOT, cursor === null ? null : parseCursor(cursor), {
+    waitMs,
+    ...(filter ? { filter } : {}),
+  }).then((page) => ({ page, ms: Date.now() - t0 }));
+};
+
+test("a long-poll with nothing new parks, and answers as soon as an event lands", async () => {
+  const log = new EventLog(1, 10);
+  push(log, "A.a");
+  const head = read(log, null).cursor;
+  const parked = poll(log, head, 2000);
+  setTimeout(() => push(log, "A.b"), 80);
+  const { page, ms } = await parked;
+  assert.deepEqual(
+    page.events.map((e) => e.method),
+    ["A.b"],
+  );
+  assert.ok(ms >= 70 && ms < 200, `answered at ${ms}ms, the event landed at 80ms`);
+});
+
+test("a long-poll with events already there does not wait", async () => {
+  const log = new EventLog(1, 10);
+  push(log, "A.a");
+  const { page, ms } = await poll(log, null, 2000);
+  assert.equal(page.events.length, 1);
+  assert.ok(ms < 50, `${ms}ms`);
+});
+
+test("a filtered long-poll sleeps through events it does not take; its cursor still moves", async () => {
+  const log = new EventLog(1, 10);
+  const parked = poll(log, `${BOOT}.1.0`, 2000, /^Network\./);
+  setTimeout(() => push(log, "Page.a", "Page.b"), 30);
+  setTimeout(() => push(log, "Network.x"), 120);
+  const { page, ms } = await parked;
+  assert.deepEqual(
+    page.events.map((e) => e.method),
+    ["Network.x"],
+  );
+  assert.ok(ms >= 110, `woke for the Page events at ${ms}ms`);
+  assert.equal(page.cursor, `${BOOT}.1.3`);
+});
+
+test("a long-poll that runs out answers empty, with the head cursor", async () => {
+  const log = new EventLog(1, 10);
+  push(log, "A.a");
+  const { page, ms } = await poll(log, `${BOOT}.1.1`, 60, /nothing/);
+  assert.deepEqual(page.events, []);
+  assert.equal(page.cursor, `${BOOT}.1.1`);
+  assert.ok(ms >= 55, `${ms}ms`);
+});
+
+test("a long-poll on an attachment that ends answers at once; truncated and reset never wait", async () => {
+  const log = new EventLog(1, 2);
+  push(log, "A.a");
+  const head = read(log, null).cursor;
+  const parked = poll(log, head, 2000);
+  setTimeout(() => log.end(), 30);
+  const ended = await parked;
+  assert.ok(ended.ms < 200, `${ended.ms}ms`);
+  push(log, "A.b", "A.c", "A.d");
+  const behind = await poll(log, `${BOOT}.1.0`, 2000, /nothing/);
+  assert.equal(behind.page.truncated, true);
+  assert.ok(behind.ms < 50);
+  const other = await poll(log, `${BOOT}.9.1`, 2000, /nothing/);
+  assert.equal(other.page.reset, true);
+  assert.ok(other.ms < 50);
 });
