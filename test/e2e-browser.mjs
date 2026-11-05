@@ -180,8 +180,7 @@ try {
   await l3.eval(
     `document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button class=add onclick="this.dataset.clicked=1">Add B</button></li>')`,
   );
-  const moved = await act(l3, [{ ref: refB, method: "click" }]);
-  console.log("  act after an identical twin went in above:", JSON.stringify(moved[0]));
+  const moved = await l3.do({ cmd: "click", ref: refB });
   ok(
     "an identical twin inserted above: the ref still clicks the original",
     JSON.stringify(await clicked()) === '["Add B"]' &&
@@ -190,11 +189,15 @@ try {
       )) === "1",
     JSON.stringify(await clicked()),
   );
-  ok("...with no heal involved", moved[0].healed === undefined, JSON.stringify(moved[0]));
+  ok(
+    "...and the receipt names the ref it was given",
+    moved.target?.ref === refB,
+    JSON.stringify(moved),
+  );
   await unclick();
 
   const [refDeep] = refOf((await l3.snap({ all: true })).text, "button", "Deep");
-  await act(l3, [{ ref: refDeep, method: "click" }]);
+  await l3.do({ cmd: "click", ref: refDeep });
   ok(
     "a button below the fold is scrolled to and clicked",
     JSON.stringify(await clicked()) === '["Deep"]',
@@ -230,7 +233,7 @@ try {
   );
 
   const [refQ] = refOf(snap.text, "textbox", "");
-  await act(l3, [{ ref: refQ, method: "fill", args: ["new text"] }]);
+  await l3.do({ cmd: "fill", ref: refQ, text: "new text" });
   ok(
     "fill replaces the value",
     (await l3.eval(() => document.getElementById("q").value)) === "new text",
@@ -243,7 +246,7 @@ try {
   );
   let cover = "";
   try {
-    await act(l3, [{ ref: refUnder, method: "click" }]);
+    await l3.do({ cmd: "click", ref: refUnder });
   } catch (e) {
     cover = `${e.code} ${e.message}`;
   }
@@ -262,7 +265,7 @@ try {
   await until(async () => (await b.tabs()).some((t) => String(t.title).includes("booey-l3b")));
   ok(
     "a ref from before a navigation is STALE_REF",
-    (await codeOf(act(l3, [{ ref: refB, method: "click" }]))) === "409 STALE_REF",
+    (await codeOf(l3.do({ cmd: "click", ref: refB }))) === "409 STALE_REF",
   );
   ok("...and clicks nothing", (await clicked()).length === 0, JSON.stringify(await clicked()));
 
@@ -275,7 +278,7 @@ try {
   const [refK] = refOf((await l3.snap()).text, "button", "Keep");
   await l3.do({ cmd: "detach" });
   ok("detached", (await attached(l3)) === false);
-  await act(l3, [{ ref: refK, method: "click" }]);
+  await l3.do({ cmd: "click", ref: refK });
   ok(
     "after a detach, an action re-attaches on first use and a ref of the same document still clicks",
     JSON.stringify(await clicked()) === '["Keep"]',
@@ -349,7 +352,7 @@ try {
   );
   const evalAfter = await codeOf(l3.eval("document.title"));
   ok("...commands run on the kept session: no DEBUGGER_BUSY", evalAfter === "resolved", evalAfter);
-  await act(l3, [{ ref: refK2, method: "click" }]);
+  await l3.do({ cmd: "click", ref: refK2 });
   ok(
     "...and a ref from before the restart still clicks",
     JSON.stringify(await clicked()) === '["Keep"]',
@@ -394,7 +397,7 @@ try {
     JSON.stringify({ shownActive, nowActive, listed }),
   );
   const [goRef] = refOf((await bg.snap()).text, "button", "Go");
-  await act(bg, [{ ref: goRef, method: "click" }]);
+  await bg.do({ cmd: "click", ref: goRef });
   ok(
     "a click in a background tab lands",
     JSON.stringify(await clicked(bg)) === '["Go"]',

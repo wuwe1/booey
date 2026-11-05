@@ -546,13 +546,19 @@ try {
   chk("snap names the button by its ref", (await snapA()).split("\n")[0], 'e4 button "加入购物车"');
   const scoped = await jpost("/run", { browser: "shopee-A", tab: 1001, script: "snap e999" });
   chk("a scope that is not on the page is 404", scoped.status, 404);
-  const act = (tab, actions) => jpost("/act", { browser: "shopee-A", tab, actions });
+  /** Action steps on one of browser A's tabs, without the settle (the mock page is static). */
+  const act = (tab, steps) =>
+    jpost("/run", {
+      browser: "shopee-A",
+      tab,
+      steps: steps.map((st) => ({ settle: false, ...st })),
+    });
   const clicksA = async (tabId = 1001) =>
     (await sendA(tabId, "Test.clicks", {})).body.result.clicks;
-  const actAfterClear = await act(1001, [{ ref: "e4", method: "click" }]);
-  chk("act by a ref the snap showed runs", actAfterClear.status, 200);
-  chk("act by ref clicks that element", JSON.stringify(await clicksA()), '["add-cart"]');
-  chk("...and names it in target", actAfterClear.body.result.results[0].target.ref, "e4");
+  const actAfterClear = await act(1001, [{ cmd: "click", ref: "e4" }]);
+  chk("a click by a ref the snap showed runs", actAfterClear.status, 200);
+  chk("...and clicks that element", JSON.stringify(await clicksA()), '["add-cart"]');
+  chk("...and names it in target", actAfterClear.body.steps[0].result.target.ref, "e4");
 
   // ---- refs fail closed (page/refs.ts, page/input.ts) ----
   await sendA(1001, "Test.page", { name: "twins" });
@@ -562,27 +568,27 @@ try {
     'e7 button "购买"\ne8 button "购买"',
   );
   const twin = (await sendA(1001, "Test.insertTwin", { before: 8 })).body.result.backend;
-  const onOriginal = await act(1001, [{ ref: "e8", method: "click" }]);
+  const onOriginal = await act(1001, [{ cmd: "click", ref: "e8" }]);
   chk(
     "an identical twin inserted before the target: the original is clicked",
     `${onOriginal.status} ${JSON.stringify(await clicksA())}`,
     '200 ["#8"]',
   );
-  const unseen = await act(1001, [{ ref: `e${twin}`, method: "click" }]);
+  const unseen = await act(1001, [{ cmd: "click", ref: `e${twin}` }]);
   chk(
     "a ref no snapshot showed is 404 UNKNOWN_REF",
     `${unseen.status} ${unseen.body.code} ${JSON.stringify(await clicksA())}`,
     "404 UNKNOWN_REF []",
   );
-  const malformed = await act(1001, [{ ref: "button 2", method: "click" }]);
+  const malformed = await act(1001, [{ cmd: "click", ref: "button 2" }]);
   chk(
-    "a malformed ref is 404 UNKNOWN_REF",
-    `${malformed.status} ${malformed.body.code}`,
-    "404 UNKNOWN_REF",
+    "a malformed ref is 400 BAD_SCRIPT: the run never starts",
+    `${malformed.status} ${malformed.body.code} ${JSON.stringify(await clicksA())}`,
+    "400 BAD_SCRIPT []",
   );
 
   await sendA(1001, "Test.page", { name: "base" });
-  const left = await act(1001, [{ ref: "e8", method: "click" }]);
+  const left = await act(1001, [{ cmd: "click", ref: "e8" }]);
   chk(
     "a ref whose node left the page is 409 STALE_REF",
     `${left.status} ${left.body.code} ${JSON.stringify(await clicksA())}`,
@@ -592,7 +598,7 @@ try {
   await snapA();
   await sendA(1001, "Test.navigate", {});
   await wait(100);
-  const navigated = await act(1001, [{ ref: "e4", method: "click" }]);
+  const navigated = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
     "a ref from before a navigation is 409 STALE_REF, though the new page reuses its node id",
     `${navigated.status} ${navigated.body.code} ${JSON.stringify(await clicksA())}`,
@@ -601,13 +607,13 @@ try {
   await snapA();
   chk(
     "a fresh snapshot makes the ref good again",
-    (await act(1001, [{ ref: "e4", method: "hover" }])).status,
+    (await act(1001, [{ cmd: "hover", ref: "e4" }])).status,
     200,
   );
 
   await sendA(1001, "Test.page", { name: "far" });
   await snapA(1001, { all: true });
-  const below = await act(1001, [{ ref: "e10", method: "click" }]);
+  const below = await act(1001, [{ cmd: "click", ref: "e10" }]);
   chk(
     "a button below the fold is scrolled to, hit-tested where Chrome looks, and clicked",
     `${below.status} ${JSON.stringify(await clicksA())}`,
@@ -618,7 +624,7 @@ try {
 
   await sendA(1001, "Test.cover", { on: true });
   const tCover = now();
-  const obscured = await act(1001, [{ ref: "e4", method: "click" }]);
+  const obscured = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
     "a covered element is 409 NOT_INTERACTABLE, retriable, and never clicked",
     `${obscured.status} ${obscured.body.code} ${obscured.body.retriable} ${JSON.stringify(await clicksA())}`,
@@ -1074,13 +1080,13 @@ try {
     await snapA(1002),
     'f1e4 textbox "iframe 里的输入"',
   );
-  const inFrame = await act(1002, [{ ref: "f1e4", method: "click" }]);
+  const inFrame = await act(1002, [{ cmd: "click", ref: "f1e4" }]);
   chk(
     "a click by frame ref lands inside the out-of-process frame",
     `${inFrame.status} ${JSON.stringify(await clicksA(1002))}`,
     '200 ["frame-input"]',
   );
-  const filled = await act(1002, [{ ref: "f1e4", method: "fill", args: ["你好"] }]);
+  const filled = await act(1002, [{ cmd: "fill", ref: "f1e4", text: "你好" }]);
   chk(
     "fill focuses, selects all, and inserts the text",
     `${filled.status} ${JSON.stringify((await sendA(1002, "Test.clicks", {})).body.result.typed)}`,
@@ -1256,7 +1262,7 @@ try {
   chk("...and reports the gap as truncated, never as silence", kept.truncated, true);
   chk("...the events after the gap arrive", JSON.stringify(kept.events).includes("REQ-001"), true);
   chk("...reading on from there is whole again", (await readA(kept.cursor)).truncated, false);
-  const keptRef = await act(1001, [{ ref: "e4", method: "click" }]);
+  const keptRef = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
     "...and the refs: a ref from before the drop clicks its element",
     `${keptRef.status} ${JSON.stringify(await clicksA())}`,
@@ -1277,7 +1283,7 @@ try {
 
   mark = await readA();
   await reconnectA({ mode: "ws", navigate: "base" });
-  const navRef = await act(1001, [{ ref: "e4", method: "click" }]);
+  const navRef = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
     "a navigation while the link was down: the ref is STALE_REF, though the node id is reused",
     `${navRef.status} ${navRef.body.code} ${JSON.stringify(await clicksA())}`,
@@ -1308,7 +1314,7 @@ try {
     (await page1001()).attached,
     false,
   );
-  const reattached = await act(1001, [{ ref: "e4", method: "click" }]);
+  const reattached = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
     "...the next use re-attaches (adopting the session Chrome kept), and a ref of the same document still clicks",
     `${reattached.status} ${JSON.stringify(await clicksA())}`,
