@@ -16,10 +16,17 @@
 
 import http from "node:http";
 import { WebSocketServer } from "ws";
-import { type ActTab, act, resolveActions } from "./act.ts";
-import { DEFAULT_PORT, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS, PROTOCOL_VERSION } from "./config.ts";
+import { type ActTab, act } from "./act.ts";
+import {
+  ACTIONABLE_MS,
+  DEFAULT_PORT,
+  HEARTBEAT_MS,
+  NO_DATA_TIMEOUT_MS,
+  PROTOCOL_VERSION,
+} from "./config.ts";
 import { ExtConn, type ExtResult, type SnapshotOpts } from "./ext-conn.ts";
 import { httpError } from "./http-error.ts";
+import { CdpRefused } from "./page/capture.ts";
 import { ExtRegistry } from "./registry.ts";
 
 export interface DaemonOptions {
@@ -104,6 +111,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     }
     if (body.all === true) o.all = true;
     if (body.interactive === true) o.interactive = true;
+    if (body.new === true) o.new = true;
     return o;
   }
 
@@ -126,10 +134,17 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     return {
       tabId,
       attached: () => conn.attachedTabs.has(tabId),
-      sendCdp: (method, params) => conn.sendCdp(tabId, method, params),
-      captureNodes: () => conn.captureNodes(tabId),
-      cachedSnapshot: () => conn.snapshots.get(tabId),
-      revision: () => conn.pageState.get(tabId)?.revision ?? 0,
+      cdp: conn.cdpCall(tabId),
+      get refs() {
+        return conn.refTable(tabId);
+      },
+      sessionOf: (targetId) => conn.sessionOf(tabId, targetId),
+      capture: () =>
+        conn.capturePage(tabId).catch((e) => {
+          if (e instanceof CdpRefused) return null;
+          throw e;
+        }),
+      actionableMs: ACTIONABLE_MS,
     };
   }
 
@@ -198,10 +213,6 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       const conn = registry.resolve(url.searchParams.get("browser"));
       return sendJson(res, 200, conn.page(num(url.searchParams.get("tabId"))));
     }
-    if (method === "GET" && path === "/snapshot") {
-      const conn = registry.resolve(url.searchParams.get("browser"));
-      return sendJson(res, 200, conn.snapshotRead(num(url.searchParams.get("tabId"))));
-    }
     if (method === "GET" && path === "/events/subscribe") {
       const conn = registry.resolve(url.searchParams.get("browser"));
       const tabId = num(url.searchParams.get("tabId"));
@@ -269,8 +280,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       if (path === "/act") {
         const tab = actTab(registry.resolve(body.browser), num(body.tabId));
         if (!Array.isArray(body.actions)) throw httpError(400, "actions must be an array");
-        const actions = resolveActions(tab, body.actions);
-        return sendJson(res, 200, await act(tab, actions));
+        return sendJson(res, 200, { ok: true, result: { results: await act(tab, body.actions) } });
       }
     }
 
@@ -291,6 +301,8 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           error: e?.message || String(e),
           code: e?.code || "INTERNAL",
           retriable: e?.retriable ?? false,
+          // /act: the actions that ran before the one that failed.
+          ...(Array.isArray(e?.results) ? { results: e.results } : {}),
         });
       } catch {
         /* response already sent */

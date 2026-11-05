@@ -1,4 +1,4 @@
-// nodeRecords: the NodeRecord view /act still acts through (XPath, elementHash).
+// nodeRecords: the NodeRecord view the L3 heal scores (tag path, elementHash).
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -40,28 +40,18 @@ const button = (backend: number, cls: string): MockElement => ({
   children: [{ text: "Buy", backend: backend + 100, box: [0, 0, 5, 5] }],
 });
 
-test("XPath counts same-tag siblings, as document.evaluate does", () => {
-  const buttons = recordsOfFixture("twins").filter((n) => n.tag === "button");
-  assert.deepEqual(
-    buttons.map((n) => n.xp),
-    [1, 2, 3, 4, 5].map((k) => `/html[1]/body[1]/ul[1]/li[${k}]/button[1]`),
-  );
-});
-
 test("identical twins share an elementHash", () => {
   const buttons = recordsOfFixture("twins").filter((n) => n.tag === "button");
   assert.equal(new Set(buttons.map((n) => n.elementHash)).size, 1);
   assert.match(buttons[0]!.elementHash, /^[0-9a-f]{16}$/);
 });
 
-test("a node in a shadow tree gets a path no document.evaluate resolves", () => {
-  const star = recordsOfFixture("shop").find((n) => n.name === "1 stars")!;
-  assert.match(star.xp, /\/bench-rating\[1\]\/#shadow-root\/fieldset\[1\]\/button\[1\]$/);
-});
-
-test("a child document's nodes continue the host's path", () => {
-  const ask = recordsOfFixture("shop").find((n) => n.tag === "button" && n.name === "Ask")!;
-  assert.match(ask.xp, /\/iframe\[1\]\/html\[1\]\/body\[1\]\/form\[1\]\/button\[1\]$/);
+test("the tag path runs through shadow roots and child documents", () => {
+  const recs = recordsOfFixture("shop");
+  const star = recs.find((n) => n.name === "1 stars")!;
+  assert.match(star.tagPath, /\/bench-rating\/fieldset\/button$/);
+  const ask = recs.find((n) => n.tag === "button" && n.name === "Ask")!;
+  assert.match(ask.tagPath, /^\/html\/body\/.*\/iframe\/html\/body\/form\/button$/);
 });
 
 test("dynamic classes do not change elementHash; other attributes do", () => {

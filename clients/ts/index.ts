@@ -15,7 +15,7 @@
  * code in it, read what came back. `send()` is the escape hatch for the rest.
  */
 
-import type { Action, ActionDraft, ActionMethod, ActionResult } from "../../daemon/actions.ts";
+import type { ActionDraft, ActionMethod, ActionResult } from "../../daemon/actions.ts";
 import type { ElementFingerprint, NodeRecord, Snapshot } from "../../daemon/page-model.ts";
 
 export type { ActionDraft, ActionMethod, ActionResult, ElementFingerprint, NodeRecord, Snapshot };
@@ -39,9 +39,9 @@ export type RelayErrorCode =
   | "TIMEOUT" // no answer within the command budget
   | "BAD_REQUEST"
   | "NOT_FOUND"
-  | "CONFLICT"
-  | "NO_SNAPSHOT" // act by index before any snapshot of the tab
-  | "STALE_SNAPSHOT" // act by index on a snapshot the page has since moved past
+  | "UNKNOWN_REF" // a ref no snapshot of this tab showed (or malformed)
+  | "STALE_REF" // a ref whose page has navigated, or whose element is gone
+  | "NOT_INTERACTABLE" // the element has no box, or something covers it
   | "UNAVAILABLE"
   | "INTERNAL"
   | "DEBUGGER_ERROR" // chrome.debugger refused the command
@@ -52,6 +52,8 @@ export class RelayError extends Error {
   readonly code: RelayErrorCode;
   readonly retriable: boolean;
   readonly status?: number;
+  /** `act()` only: the actions that ran before the one that failed. */
+  results?: ActionResult[];
 
   constructor(
     message: string,
@@ -165,18 +167,17 @@ export interface PageState {
   url: string;
 }
 
-export interface SnapshotState {
-  tabId: number;
-  snapshot: Snapshot;
-  /** 页面在快照之后又动过（revision 前进）——手上的 ref 可能已失效。 */
-  stale: boolean;
-}
-
-/** 一个可缓存、可重放的完整动作（指纹齐全，replay 时直接当 ActionDraft 发）。 */
-export type CachedAction = Omit<Action, "description" | "fingerprint"> & {
+/**
+ * 一个可缓存、可重放的动作：存元素身份（elementHash + 指纹），从不存 ref——ref 只在
+ * 给出它的那个文档里有效。重放时直接当 ActionDraft 发。
+ */
+export interface CachedAction {
+  method: ActionMethod;
+  args: string[];
+  elementHash: string;
   fingerprint: ElementFingerprint;
   description?: string;
-};
+}
 
 export interface EventPage {
   events: RelayEvent[];
@@ -265,13 +266,20 @@ export class RelayClient {
       );
     }
     if (!res.ok) {
-      const e = json as { error?: string; code?: RelayErrorCode; retriable?: boolean };
-      throw new RelayError(
+      const e = json as {
+        error?: string;
+        code?: RelayErrorCode;
+        retriable?: boolean;
+        results?: ActionResult[];
+      };
+      const err = new RelayError(
         e.error ?? res.statusText,
         e.code ?? "INTERNAL",
         e.retriable ?? false,
         res.status,
       );
+      if (Array.isArray(e.results)) err.results = e.results;
+      throw err;
     }
     return json as T;
   }
@@ -583,10 +591,20 @@ export class RelayClient {
    * @param opts.max   character budget (at most 60000)
    * @param opts.all   document order to 60000 characters, no viewport priority
    * @param opts.interactive only interactive lines and the landmarks around them
+   * @param opts.new   only nodes the previous snapshot of their document did not have
+   *
+   * A ref works in `act()` only after a snapshot showed it, and only while its
+   * frame holds the same document.
    */
   async snapshot(
     tabId: number,
-    opts: { scope?: string; max?: number; all?: boolean; interactive?: boolean } = {},
+    opts: {
+      scope?: string;
+      max?: number;
+      all?: boolean;
+      interactive?: boolean;
+      new?: boolean;
+    } = {},
   ): Promise<Snapshot> {
     const r = await this.req<{ ok: true; result: Snapshot }>("POST", "/snapshot", {
       tabId,
@@ -595,22 +613,17 @@ export class RelayClient {
     return r.result;
   }
 
-  /** 读 daemon 缓存的快照（不重新取树）。`stale` = 页面在快照后又动过。 */
-  async snapshotRead(tabId: number): Promise<SnapshotState> {
-    return await this.req<SnapshotState>("GET", `/snapshot?tabId=${tabId}`);
-  }
-
   /**
-   * 执行一批动作（设计文档 §6）。`drafts` 是 LLM 返回的 {index, method, args}，
-   * `index` 是快照里 ref `eNNN` 的数字；daemon 用该快照给出的 ref 补齐
-   * xpath/elementHash，再执行。每个执行了的结果带 `target`（落到的元素身份）。
+   * 执行一批动作（设计文档 §6）。每个动作用快照里的 ref 指名元素：
+   * `{ ref: "e52", method: "click" }`。ref 失效时不猜：从没给出过 → `UNKNOWN_REF`，
+   * 页面已导航或元素已不在 → `STALE_REF`，元素没有盒子或被遮住 → `NOT_INTERACTABLE`
+   * （都抛 RelayError，`results` 是它之前已执行的动作）。
    *
-   * 四级回退：xpath → elementHash 精确（`healMethod:"exact"`）→ 指纹模糊
-   * （`healMethod:"fuzzy"`）→ `needsInference`。任何愈合都带 `relocated`，调用方据此
-   * 迁移缓存。结果与 `drafts` 一一对应、同序：没执行的动作（前面的动作
-   * `needsInference`，或执行后 revision 变了）带 `skipped: true`，后者还带
-   * `interrupted: true`。想要模糊这级，草稿里带上 `fingerprint`
-   * （按 index 时 daemon 自动填；重放时自己带）。多数情况用 `agent()` 编排器更省事。
+   * 重放缓存的动作不给 ref，给 `elementHash` + `fingerprint`：daemon 现拍一次快照，
+   * elementHash 唯一命中就执行；否则按指纹模糊找回（`healMethod:"fuzzy"`，带
+   * `relocated` 供迁移缓存）；再不行 `needsInference`。第一个没成功的动作之后的
+   * 动作都带 `skipped: true`。每个执行了的结果带 `target`（落到的元素的 ref 和身份）。
+   * 多数情况用 `agent()` 编排器更省事。
    */
   async act(tabId: number, drafts: ActionDraft[]): Promise<ActionResult[]> {
     const r = await this.req<{ ok: true; result: { results: ActionResult[] } }>("POST", "/act", {
@@ -895,7 +908,7 @@ export function sleep(ms: number): Promise<void> {
 export interface AgentLLM {
   infer(ctx: {
     instruction: string;
-    /** 给 LLM 读的快照文本（`e52 button "Add to cart"`；index 是 ref 的数字）。 */
+    /** 给 LLM 读的快照文本（`e52 button "Add to cart"`；动作用其中的 ref 指名元素）。 */
     text: string;
     url: string;
     snapshot: Snapshot;
@@ -919,9 +932,8 @@ export interface AgentOptions {
 export interface ActSummary {
   allOk: boolean;
   ran: number;
-  healed: { exact: number; fuzzy: number };
+  healed: { fuzzy: number };
   needsInference: boolean;
-  interrupted: boolean;
 }
 
 export interface AgentOutcome {
@@ -965,28 +977,24 @@ export function normalizeUrl(raw: string): string {
   }
 }
 
-/** 缓存 key = 归一化URL + instruction。不含结构指纹——改版靠四级愈合扛。 */
+/** 缓存 key = 归一化URL + instruction。不含结构指纹——改版靠愈合扛。 */
 export function cacheKey(url: string, instruction: string): string {
   return `${normalizeUrl(url)}\n${instruction.trim()}`;
 }
 
 /** 把一批结果压成一个好用的汇总。 */
 export function summarizeActions(results: ActionResult[]): ActSummary {
-  let exact = 0;
   let fuzzy = 0;
   let needsInference = false;
-  let interrupted = false;
   let allOk = true;
   let ran = 0;
   for (const r of results) {
     if (!r.skipped) ran++;
-    if (r.healMethod === "exact") exact++;
     if (r.healMethod === "fuzzy") fuzzy++;
     if (r.needsInference) needsInference = true;
-    if (r.interrupted) interrupted = true;
     if (!r.ok) allOk = false;
   }
-  return { allOk, ran, healed: { exact, fuzzy }, needsInference, interrupted };
+  return { allOk, ran, healed: { fuzzy }, needsInference };
 }
 
 const EMPTY_FINGERPRINT: ElementFingerprint = {
@@ -1002,7 +1010,6 @@ function cachedToDraft(a: CachedAction): ActionDraft {
   return {
     method: a.method,
     args: a.args,
-    xpath: a.xpath,
     elementHash: a.elementHash,
     fingerprint: a.fingerprint,
     ...(a.description ? { description: a.description } : {}),
@@ -1016,7 +1023,6 @@ function buildCached(drafts: ActionDraft[], results: ActionResult[]): CachedActi
     return {
       method: d.method,
       args: d.args ?? [],
-      xpath: t?.xpath ?? d.xpath ?? "",
       elementHash: t?.elementHash ?? d.elementHash ?? "",
       fingerprint: t?.fingerprint ?? d.fingerprint ?? EMPTY_FINGERPRINT,
       ...(d.description ? { description: d.description } : {}),
@@ -1033,7 +1039,6 @@ function applyRelocations(cached: CachedAction[], results: ActionResult[]): Cach
       changed = true;
       return {
         ...a,
-        xpath: r.relocated.xpath,
         elementHash: r.relocated.elementHash,
         fingerprint: r.relocated.fingerprint,
       };
@@ -1054,7 +1059,7 @@ export class BooeyAgent {
 
   /**
    * 执行一句自然语言任务，自带长寿链:
-   *   命中缓存 → 重放（四级愈合，零 LLM）→ relocated 则迁移缓存
+   *   命中缓存 → 重放（按身份找回元素，零 LLM）→ relocated 则迁移缓存
    *   未命中/需重推 → 快照 → llm.infer → 执行 → 写回缓存
    */
   async do(tabId: number, instruction: string): Promise<AgentOutcome> {
@@ -1065,7 +1070,7 @@ export class BooeyAgent {
       instruction,
     });
 
-    // 1. 命中缓存 → 直接重放（零 LLM、零快照；靠 act 的四级愈合扛改版）。
+    // 1. 命中缓存 → 直接重放（零 LLM；daemon 每个动作现拍一次快照按身份找回元素）。
     if (cache) {
       const cached = await cache.get(key);
       if (cached && cached.length > 0) {

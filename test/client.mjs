@@ -255,7 +255,6 @@ try {
   const snap = await relay.snapshot(1001);
   chk("snapshot text: ref, role, quoted name", snap.text, 'e4 button "加入购物车"');
   chk("snapshot carries the viewport", `${snap.viewport.w}x${snap.viewport.h}`, "1280x720");
-  chk("snapshot revision matches page revision", snap.revision, await relay.revision(1001));
   const tight = await relay.snapshot(1001, { max: 5 });
   chk("a snapshot over budget prints its cut", tight.text, "… 1 more line (all: true)");
   chk("...and reports it", tight.cut?.lines, 1);
@@ -266,19 +265,25 @@ try {
     chk("a scope that is not on the page is 404", e.status, 404);
   }
 
-  const sr1 = await relay.snapshotRead(1001);
-  chk("snapshotRead serves the cache", sr1.snapshot.text, tight.text);
-  chk("snapshotRead not stale when quiet", sr1.stale, false);
-  await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });
-  await wait(200);
-  chk("snapshotRead stale after a dirty event", (await relay.snapshotRead(1001)).stale, true);
-  await relay.send(1001, "Test.dirtyOnSnapshot");
-  await relay.snapshot(1001);
+  chk("snapshotRead (the snapshot cache) is gone", "snapshotRead" in relay, false);
+  await relay.send(1001, "Test.page", { name: "twins" });
   chk(
-    "a page that changed during capture is cached as stale",
-    (await relay.snapshotRead(1001)).stale,
-    true,
+    "new: true shows a page swap's buttons",
+    (await relay.snapshot(1001, { new: true })).text,
+    'e7 button "购买"\ne8 button "购买"',
   );
+  chk(
+    "new: true right after shows nothing new",
+    (await relay.snapshot(1001, { new: true })).text,
+    "",
+  );
+  const { backend: inserted } = await relay.send(1001, "Test.insertTwin", { before: 8 });
+  chk(
+    "new: true shows only the inserted button",
+    (await relay.snapshot(1001, { new: true })).text,
+    `e${inserted} button "购买"`,
+  );
+  await relay.send(1001, "Test.page", { name: "base" });
 
   // ---- cross-frame snapshot: the OOPIF spliced under its host element ----
   await relay.attach(1002, { events: ["nav"], sessions: true });
@@ -292,38 +297,33 @@ try {
   chk("...and lists the frame", snap2.frames.map((f) => f.ordinal).join(), "0,1");
 
   // ---- v6: actions (L3) ----
-  await relay.subscribe(1001, ["nav", "dom"]);
-  await wait(300); // the mock's burst for the new subscription bumps the revision
   await relay.snapshot(1001);
-  const results = await relay.act(1001, [{ index: 4, method: "click" }]);
+  const results = await relay.act(1001, [{ ref: "e4", method: "click" }]);
   chk("act click succeeds", results[0].ok, true);
-  chk("...no healing needed on a fresh xpath", results[0].healed === true, false);
-  chk(
-    "...and names the element it acted on",
-    results[0].target?.xpath,
-    "/html[1]/body[1]/button[1]",
-  );
+  chk("...no healing for a ref", results[0].healed === true, false);
+  chk("...and names the element it acted on", results[0].target?.ref, "e4");
   const btnTarget = results[0].target;
 
-  // 三级回退第二级：xpath 失效 → elementHash 重定位（healed:true，零 LLM）。
-  const btnHash = btnTarget.elementHash;
-  const healed = await relay.act(1001, [
-    { method: "click", xpath: "/html[1]/body[1]/STALE[1]", elementHash: btnHash },
+  // A cached action has no ref; its identity is found again in a fresh capture.
+  await relay.send(1001, "Test.clicks");
+  const cachedHit = await relay.act(1001, [
+    { method: "click", elementHash: btnTarget.elementHash },
   ]);
-  chk("stale xpath heals via elementHash", healed[0].ok, true);
-  chk("...and marks healed", healed[0].healed, true);
+  chk(
+    "a cached elementHash with one match acts without healing",
+    cachedHit[0].ok === true && cachedHit[0].healed === undefined,
+    true,
+  );
+  chk(
+    "...on that element",
+    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
+    '["add-cart"]',
+  );
 
-  // 2.5 级：xpath 和 elementHash 都失效，但指纹还在 → 按相似度模糊重定位（零 LLM）。
-  const fp = btnTarget.fingerprint;
   const fuzzy = await relay.act(1001, [
-    {
-      method: "click",
-      xpath: "/html[1]/body[1]/STALE[1]",
-      elementHash: "0000000000000000",
-      fingerprint: fp,
-    },
+    { method: "click", elementHash: "0000000000000000", fingerprint: btnTarget.fingerprint },
   ]);
-  chk("stale xpath+hash heals via fuzzy fingerprint", fuzzy[0].ok, true);
+  chk("a lost elementHash heals via the fuzzy fingerprint", fuzzy[0].ok, true);
   chk("...marked healMethod fuzzy", fuzzy[0].healMethod, "fuzzy");
   chk(
     "...returns relocated identity for cache migration",
@@ -331,98 +331,54 @@ try {
     true,
   );
 
-  // 最后一级：xpath / elementHash / 指纹都对不上 → needsInference。
-  const gone = await relay.act(1001, [
-    { method: "click", xpath: "/html[1]/body[1]/STALE[1]", elementHash: "0000000000000000" },
-  ]);
-  chk("missing element reports needsInference", gone[0].needsInference, true);
-  chk("...and fails", gone[0].ok, false);
+  const lost = await relay.act(1001, [{ method: "click", elementHash: "0000000000000000" }]);
+  chk("missing element reports needsInference", lost[0].needsInference, true);
+  chk("...and fails", lost[0].ok, false);
 
-  // /act answers one entry per requested action, in order, ran or not.
-  await relay.send(1001, "Test.page", { name: "form" });
+  // /act answers one entry per requested action, in order, until one fails.
+  await relay.snapshot(1001);
   await relay.send(1001, "Test.clicks");
-  await relay.snapshot(1001);
-  const batch = await relay.act(1001, [
-    { index: 9, method: "click" },
-    { index: 9, method: "click" },
-    { index: 9, method: "hover" },
-  ]);
-  chk("act answers one result per requested action", batch.length, 3);
-  chk("...in request order", batch.map((r) => r.method).join(), "click,click,hover");
-  chk(
-    "...the navigating click is its own success, not the interruption",
-    batch[0].ok === true && batch[0].interrupted === undefined,
-    true,
-  );
-  chk(
-    "...the actions it cut off are marked skipped + interrupted",
-    batch.slice(1).every((r) => r.ok === false && r.skipped === true && r.interrupted === true),
-    true,
-  );
-  chk(
-    "...and were never dispatched",
-    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
-    '["submit"]',
-  );
-  await relay.snapshot(1001);
   const cutShort = await relay.act(1001, [
-    { method: "click", xpath: "/html[1]/body[1]/STALE[1]", elementHash: "0000000000000000" },
-    { index: 9, method: "hover" },
+    { method: "click", elementHash: "0000000000000000" },
+    { ref: "e4", method: "hover" },
   ]);
   chk(
     "an action after a needsInference break gets a skipped entry",
     cutShort.length === 2 && cutShort[0].needsInference && cutShort[1].skipped === true,
     true,
   );
-  await relay.send(1001, "Test.page", { name: "base" });
-
-  // Level 1 must not trust a sibling XPath that now names a different element.
-  await relay.snapshot(1001);
-  await relay.send(1001, "Test.page", { name: "shifted" });
-  await relay.send(1001, "Test.clicks");
-  const moved = await relay.act(1001, [{ index: 4, method: "click" }]);
   chk(
-    "an XPath that now names another element is healed, not trusted",
-    moved[0].ok === true && moved[0].healed === true,
-    true,
+    "...and is never dispatched",
+    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
+    "[]",
   );
+
+  // A redesign moved the element: a cached identity follows it, a ref never does.
+  await relay.send(1001, "Test.page", { name: "shifted" });
+  const moved = await relay.act(1001, [{ method: "click", elementHash: btnTarget.elementHash }]);
   chk(
-    "...and the click lands on the element the index meant",
+    "a cached identity still finds its element after the page shifted",
     JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
     '["add-cart"]',
   );
-  chk(
-    "the heal leaves the caller's cached snapshot alone",
-    (await relay.snapshotRead(1001)).snapshot.text,
-    'e4 button "加入购物车"',
-  );
+  chk("...as the ref the capture gave it", moved[0].target?.ref, "e4");
   await relay.send(1001, "Test.page", { name: "base" });
 
-  // Twins share an elementHash, so an exact heal must not just take the first.
+  // Twins share an elementHash, so a cached identity must not just take the first.
   await relay.send(1001, "Test.page", { name: "twins" });
+  await relay.snapshot(1001);
   await relay.send(1001, "Test.clicks");
-  chk(
-    "twins get a ref each",
-    (await relay.snapshot(1001)).text,
-    'e7 button "购买"\ne8 button "购买"',
-  );
   const twins = (
     await relay.act(1001, [
-      { index: 7, method: "hover" },
-      { index: 8, method: "hover" },
+      { ref: "e7", method: "hover" },
+      { ref: "e8", method: "hover" },
     ])
   ).map((r) => r.target);
   chk("twins share an elementHash", twins[0].elementHash, twins[1].elementHash);
-  const twinFp = twins[0].fingerprint;
   const twinAct = await relay.act(1001, [
-    {
-      method: "click",
-      xpath: "/html[1]/body[1]/STALE[1]",
-      elementHash: twins[0].elementHash,
-      fingerprint: twinFp,
-    },
+    { method: "click", elementHash: twins[0].elementHash, fingerprint: twins[0].fingerprint },
   ]);
-  chk("a heal with twins defers to inference", twinAct[0].needsInference, true);
+  chk("a cached identity among twins defers to inference", twinAct[0].needsInference, true);
   chk(
     "...and clicks neither twin",
     JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
@@ -430,30 +386,40 @@ try {
   );
   await relay.send(1001, "Test.page", { name: "base" });
 
-  // An index means something only against the snapshot it came from.
+  // A ref means something only in the document that showed it.
   await relay.snapshot(1001);
-  await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });
+  await relay.send(1001, "Test.navigate");
   await wait(100);
-  for (const [name, tabId, want] of [
-    ["act by index on a stale snapshot", 1001, "409 STALE_SNAPSHOT"],
-    ["act by index with no snapshot", 1002, "409 NO_SNAPSHOT"],
+  for (const [name, ref, want] of [
+    ["act on a ref from before a navigation", "e4", "409 STALE_REF"],
+    ["act on a ref no snapshot showed", "e999", "404 UNKNOWN_REF"],
   ]) {
-    if (tabId === 1002) {
-      await relay.detach(1002);
-      await relay.attach(1002);
-    }
     try {
-      await relay.act(tabId, [{ index: 4, method: "click" }]);
+      await relay.act(1001, [{ ref, method: "click" }]);
       chk(`${name} throws`, false, true);
     } catch (e) {
       chk(`${name} is ${want}`, `${e.status} ${e.code}`, want);
+      chk(`...with no action run before it`, JSON.stringify(e.results), "[]");
     }
   }
+  await relay.snapshot(1001);
+  await relay.send(1001, "Test.cover", { on: true });
+  try {
+    await relay.act(1001, [{ ref: "e4", method: "click" }]);
+    chk("act on a covered element throws", false, true);
+  } catch (e) {
+    chk(
+      "act on a covered element is NOT_INTERACTABLE, retriable",
+      `${e.code} ${e.retriable}`,
+      "NOT_INTERACTABLE true",
+    );
+  }
+  await relay.send(1001, "Test.cover", { on: false });
 
   try {
     await relay.act(1001, [
-      { index: 4, method: "click" },
-      { index: 4, method: "dragAndDrop" },
+      { ref: "e4", method: "click" },
+      { ref: "e4", method: "dragAndDrop" },
     ]);
     chk("a batch naming an unknown method is rejected whole", false, true);
   } catch (e) {
@@ -466,7 +432,7 @@ try {
   const llm = {
     infer: () => {
       inferCalls++;
-      return [{ index: 4, method: "click" }];
+      return [{ ref: "e4", method: "click" }];
     },
   };
   const store = new Map();
@@ -484,7 +450,7 @@ try {
   chk("agent first run: llm called once", inferCalls, 1);
   chk("agent first run: cache written", store.size, 1);
 
-  // 再次：命中缓存 → 重放（零 LLM、零快照）。
+  // 再次：命中缓存 → 重放（零 LLM；缓存里存的是身份，不是 ref）。
   const a2 = await agent.do(1001, "点那个按钮");
   chk("agent second run: from cache", a2.fromCache, true);
   chk("agent second run: not reinferred", a2.reinferred, false);

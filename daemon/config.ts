@@ -30,6 +30,8 @@ export const HEARTBEAT_MS = 25_000; // daemon→ext ping cadence (keeps MV3 SW a
 export const NO_DATA_TIMEOUT_MS = 60_000; // close a conn that goes silent this long
 export const EVENT_CACHE_CAP = envNum("BOOEY_EVENT_CACHE_CAP", 1000); // per-(browser,tab) ring capacity
 export const MAX_INFLIGHT_PER_TAB = 8; // cap on concurrent unordered commands per tab
+/** How long /act waits for an element to get a box and come uncovered before NOT_INTERACTABLE. */
+export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
 
 /**
  * CDP methods safe to run concurrently within one tab: pure reads with no focus,
@@ -139,11 +141,18 @@ export const DIRTY_EVENT_METHODS = new Set([
 /** What `attach` subscribes to when the caller says nothing. */
 export const DEFAULT_EVENTS = ["nav"];
 
+/**
+ * In every subscription, whatever the caller asked for. A ref is pinned to its
+ * frame's document (page/refs.ts), and this event is how the daemon learns the
+ * document changed; without it a stale ref could not fail closed for free.
+ */
+export const REQUIRED_EVENTS = ["Page.frameNavigated"];
+
 const SELECTOR_RE = /^[A-Za-z][A-Za-z0-9]*\.(\*|[A-Za-z][A-Za-z0-9]*)$/;
 
 /**
  * Resolve preset names and validate selectors. Returns a sorted, de-duplicated
- * list. Throws on anything unrecognized rather than silently subscribing to
+ * list that always holds REQUIRED_EVENTS. Throws on anything unrecognized rather than silently subscribing to
  * nothing — a typo'd selector that quietly matches no events is the worst
  * possible failure here, because it looks exactly like "the page did nothing".
  * @param input
@@ -153,7 +162,7 @@ export function expandEventSelectors(input: unknown): string[] {
   if (input == null) return expandEventSelectors(DEFAULT_EVENTS);
   if (!Array.isArray(input))
     throw httpError(400, "events must be an array of selectors or preset names");
-  const out = new Set<string>();
+  const out = new Set<string>(REQUIRED_EVENTS);
   for (const raw of input) {
     if (typeof raw !== "string" || !raw)
       throw httpError(400, `bad event selector: ${JSON.stringify(raw)}`);

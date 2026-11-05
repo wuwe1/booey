@@ -1,0 +1,413 @@
+// input — act on an element by its backendNodeId. No XPath, no in-page locate.
+//
+// Pointer input goes to the element's visible centre after a hit test:
+//   1. DOM.scrollIntoViewIfNeeded on the element's own session (an out-of-process
+//      frame's call scrolls the tab around it too)
+//   2. DOM.getContentQuads: the first quad with area; frame-local coordinates
+//   3. in an out-of-process frame, add the host iframe's content-box origin
+//   4. DOM.getNodeForLocation at that point must land on the element or a
+//      descendant (shadow-including); otherwise NOT_INTERACTABLE names the cover
+// Steps 1-4 retry while the element has no box or is covered, up to a deadline;
+// dispatch is never retried. Input itself always goes to the tab's session, in
+// top-level viewport coordinates: Chrome routes it into the frame under the point.
+//
+// Measured on real Chromium: a detached node still answers getContentQuads (with
+// no quads) and resolveNode, while scrollIntoViewIfNeeded refuses it. A hit test
+// on the tab's session at a point inside an out-of-process frame finds no node
+// (a CDP error), so that case counts as "landed in a remote frame" and the
+// frame's own session runs the real hit test.
+
+import { httpError } from "../http-error.ts";
+import { type CdpCall, CdpRefused } from "./capture.ts";
+import type { ResolvedRef } from "./refs.ts";
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+/**
+ * Page functions run by Runtime.callFunctionOn with `this` = the element. Named
+ * here so the mock can answer each one by identity instead of guessing from text.
+ */
+export const PAGE_FN = {
+  isConnected: "function(){return this.isConnected}",
+  contains:
+    "function(hit){for(let n=hit;n;n=n.parentNode||n.host)if(n===this)return true;return false}",
+  selectAll:
+    "function(){if(typeof this.select==='function'){this.select();return}const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r)}",
+  selectOption:
+    "function(want){const o=[...(this.options||[])];const hit=o.find(x=>x.value===want)||o.find(x=>x.label.trim()===want||x.text.trim()===want);if(!hit)return false;this.value=hit.value;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return true}",
+} as const;
+
+const RETRY_GAP_MS = 100;
+const OBJECT_GROUP = "booey";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function notInteractable(el: ResolvedRef, why: string) {
+  return httpError(409, `${el.ref} ${why}`, { code: "NOT_INTERACTABLE", retriable: true });
+}
+
+function stale(el: ResolvedRef) {
+  return httpError(409, `${el.ref} is no longer in the page; take a snapshot`, {
+    code: "STALE_REF",
+  });
+}
+
+/** Chrome refused a node-addressed call: the node is gone (STALE_REF) or not rendered. */
+async function diagnose(cdp: CdpCall, el: ResolvedRef): Promise<Error> {
+  const s = el.session ?? undefined;
+  try {
+    const { object } = await cdp(
+      "DOM.resolveNode",
+      { backendNodeId: el.node, objectGroup: OBJECT_GROUP },
+      s,
+    );
+    const r = await cdp(
+      "Runtime.callFunctionOn",
+      { objectId: object.objectId, functionDeclaration: PAGE_FN.isConnected, returnByValue: true },
+      s,
+    );
+    if (r?.result?.value === true) return notInteractable(el, "is not rendered");
+  } catch (e) {
+    if (!(e instanceof CdpRefused)) throw e;
+  }
+  return stale(el);
+}
+
+/** A CDP call on the element's session that names it; a refusal is diagnosed. */
+async function onNode(cdp: CdpCall, el: ResolvedRef, method: string, params: object = {}) {
+  try {
+    return await cdp(method, { backendNodeId: el.node, ...params }, el.session ?? undefined);
+  } catch (e) {
+    if (e instanceof CdpRefused) throw await diagnose(cdp, el);
+    throw e;
+  }
+}
+
+async function objectOf(cdp: CdpCall, backendNodeId: number, session?: string): Promise<string> {
+  const { object } = await cdp(
+    "DOM.resolveNode",
+    { backendNodeId, objectGroup: OBJECT_GROUP },
+    session,
+  );
+  return object.objectId;
+}
+
+/** Run a PAGE_FN on the element; returns its by-value result. */
+async function callOn(cdp: CdpCall, el: ResolvedRef, fn: string, args: unknown[] = []) {
+  const s = el.session ?? undefined;
+  let objectId: string;
+  try {
+    objectId = await objectOf(cdp, el.node, s);
+  } catch (e) {
+    if (e instanceof CdpRefused) throw await diagnose(cdp, el);
+    throw e;
+  }
+  const r = await cdp(
+    "Runtime.callFunctionOn",
+    {
+      objectId,
+      functionDeclaration: fn,
+      arguments: args.map((value) => ({ value })),
+      returnByValue: true,
+    },
+    s,
+  );
+  return r?.result?.value;
+}
+
+const area = (q: number[]): number =>
+  Math.abs(
+    q[0]! * q[3]! -
+      q[2]! * q[1]! +
+      (q[2]! * q[5]! - q[4]! * q[3]!) +
+      (q[4]! * q[7]! - q[6]! * q[5]!) +
+      (q[6]! * q[1]! - q[0]! * q[7]!),
+  ) / 2;
+
+const centre = (q: number[]): Point => ({
+  x: (q[0]! + q[2]! + q[4]! + q[6]!) / 4,
+  y: (q[1]! + q[3]! + q[5]! + q[7]!) / 4,
+});
+
+/** `div#cookie-banner`, `div.modal.open`, or `div`. */
+async function label(cdp: CdpCall, backendNodeId: number, session?: string): Promise<string> {
+  try {
+    const { node } = await cdp("DOM.describeNode", { backendNodeId }, session);
+    const attrs: string[] = node.attributes ?? [];
+    const get = (k: string) => {
+      const i = attrs.findIndex((a, j) => j % 2 === 0 && a === k);
+      return i < 0 ? "" : (attrs[i + 1] ?? "");
+    };
+    const tag = String(node.localName || node.nodeName || "element").toLowerCase();
+    const id = get("id");
+    if (id) return `${tag}#${id}`;
+    const cls = get("class").split(/\s+/).filter(Boolean).slice(0, 2);
+    return cls.length ? `${tag}.${cls.join(".")}` : tag;
+  } catch (e) {
+    if (e instanceof CdpRefused) return "another element";
+    throw e;
+  }
+}
+
+/** Is `hit` the element or inside it (through shadow roots)? */
+async function holds(cdp: CdpCall, el: ResolvedRef, hit: number): Promise<boolean> {
+  if (hit === el.node) return true;
+  const s = el.session ?? undefined;
+  try {
+    const [self, other] = await Promise.all([objectOf(cdp, el.node, s), objectOf(cdp, hit, s)]);
+    const r = await cdp(
+      "Runtime.callFunctionOn",
+      {
+        objectId: self,
+        functionDeclaration: PAGE_FN.contains,
+        arguments: [{ objectId: other }],
+        returnByValue: true,
+      },
+      s,
+    );
+    return r?.result?.value === true;
+  } catch (e) {
+    if (e instanceof CdpRefused) return false;
+    throw e;
+  }
+}
+
+async function hitAt(cdp: CdpCall, p: Point, session?: string): Promise<number | null> {
+  try {
+    const r = await cdp(
+      "DOM.getNodeForLocation",
+      { x: Math.round(p.x), y: Math.round(p.y) },
+      session,
+    );
+    return typeof r?.backendNodeId === "number" ? r.backendNodeId : null;
+  } catch (e) {
+    if (e instanceof CdpRefused) return null;
+    throw e;
+  }
+}
+
+/** The host iframe's content-box origin in the tab's viewport. */
+async function frameOrigin(cdp: CdpCall, el: ResolvedRef): Promise<{ owner: number } & Point> {
+  try {
+    const { backendNodeId: owner } = await cdp("DOM.getFrameOwner", { frameId: el.oopif });
+    const { model } = await cdp("DOM.getBoxModel", { backendNodeId: owner });
+    return { owner, x: model.content[0], y: model.content[1] };
+  } catch (e) {
+    if (e instanceof CdpRefused) throw stale(el);
+    throw e;
+  }
+}
+
+async function tryPoint(cdp: CdpCall, el: ResolvedRef): Promise<Point> {
+  await onNode(cdp, el, "DOM.scrollIntoViewIfNeeded");
+  const { quads } = await onNode(cdp, el, "DOM.getContentQuads");
+  const quad = (quads as number[][] | undefined)?.find((q) => area(q) > 1);
+  if (!quad) throw notInteractable(el, "has no box");
+  const local = centre(quad);
+  if (!el.oopif) {
+    const hit = await hitAt(cdp, local);
+    if (hit === null || !(await holds(cdp, el, hit)))
+      throw notInteractable(
+        el,
+        `is covered by ${hit === null ? "nothing hittable" : await label(cdp, hit)}`,
+      );
+    return local;
+  }
+  const origin = await frameOrigin(cdp, el);
+  const point = { x: local.x + origin.x, y: local.y + origin.y };
+  const top = await hitAt(cdp, point);
+  if (top !== null && top !== origin.owner)
+    throw notInteractable(el, `is covered by ${await label(cdp, top)}`);
+  const hit = await hitAt(cdp, local, el.session ?? undefined);
+  if (hit === null || !(await holds(cdp, el, hit)))
+    throw notInteractable(
+      el,
+      `is covered by ${hit === null ? "nothing hittable" : await label(cdp, hit, el.session ?? undefined)}`,
+    );
+  return point;
+}
+
+/** Where a pointer action lands, retried while the element is boxless or covered. */
+export async function actionablePoint(
+  cdp: CdpCall,
+  el: ResolvedRef,
+  waitMs: number,
+): Promise<Point> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    try {
+      return await tryPoint(cdp, el);
+    } catch (e) {
+      if ((e as { code?: string }).code !== "NOT_INTERACTABLE" || Date.now() >= deadline) throw e;
+    }
+    await sleep(RETRY_GAP_MS);
+  }
+}
+
+async function mouse(
+  cdp: CdpCall,
+  p: Point,
+  o: { clicks: 0 | 1 | 2; button?: "left" | "right" },
+): Promise<void> {
+  await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+  const button = o.button ?? "left";
+  for (let clickCount = 1; clickCount <= o.clicks; clickCount++) {
+    await cdp("Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x: p.x,
+      y: p.y,
+      button,
+      clickCount,
+    });
+    await cdp("Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: p.x,
+      y: p.y,
+      button,
+      clickCount,
+    });
+  }
+}
+
+export async function click(
+  cdp: CdpCall,
+  el: ResolvedRef,
+  o: { waitMs: number; double?: boolean; right?: boolean },
+): Promise<void> {
+  const p = await actionablePoint(cdp, el, o.waitMs);
+  await mouse(cdp, p, { clicks: o.double ? 2 : 1, button: o.right ? "right" : "left" });
+}
+
+export async function hover(cdp: CdpCall, el: ResolvedRef, o: { waitMs: number }): Promise<void> {
+  await mouse(cdp, await actionablePoint(cdp, el, o.waitMs), { clicks: 0 });
+}
+
+export async function scrollTo(cdp: CdpCall, el: ResolvedRef): Promise<void> {
+  await onNode(cdp, el, "DOM.scrollIntoViewIfNeeded");
+}
+
+/** Focus, select what is there, and type over it (an empty `text` deletes it). */
+export async function fill(cdp: CdpCall, el: ResolvedRef, text: string): Promise<void> {
+  await onNode(cdp, el, "DOM.scrollIntoViewIfNeeded");
+  await onNode(cdp, el, "DOM.focus");
+  await callOn(cdp, el, PAGE_FN.selectAll);
+  if (text) await cdp("Input.insertText", { text });
+  else await press(cdp, null, "Delete");
+}
+
+/** Type into the element (focused first), keeping what it holds. */
+export async function typeText(cdp: CdpCall, el: ResolvedRef | null, text: string): Promise<void> {
+  if (el) await onNode(cdp, el, "DOM.focus");
+  await cdp("Input.insertText", { text });
+}
+
+/** Choose an option by value, then by its label. */
+export async function selectOption(cdp: CdpCall, el: ResolvedRef, option: string): Promise<void> {
+  if ((await callOn(cdp, el, PAGE_FN.selectOption, [option])) !== true)
+    throw notInteractable(el, `has no option ${JSON.stringify(option)}`);
+}
+
+// ---- keys ----
+
+interface KeyDef {
+  key: string;
+  code: string;
+  keyCode: number;
+  text?: string;
+}
+
+const MODIFIER_BITS: Record<string, number> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
+
+/** Named keys. Single characters (`a`, `7`, `/`) are derived; see keyDef. */
+export const KEY_TABLE: Record<string, KeyDef> = {
+  Enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  Escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  Backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+  Delete: { key: "Delete", code: "Delete", keyCode: 46 },
+  Space: { key: " ", code: "Space", keyCode: 32, text: " " },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  Home: { key: "Home", code: "Home", keyCode: 36 },
+  End: { key: "End", code: "End", keyCode: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+  Insert: { key: "Insert", code: "Insert", keyCode: 45 },
+  Shift: { key: "Shift", code: "ShiftLeft", keyCode: 16 },
+  Control: { key: "Control", code: "ControlLeft", keyCode: 17 },
+  Alt: { key: "Alt", code: "AltLeft", keyCode: 18 },
+  Meta: { key: "Meta", code: "MetaLeft", keyCode: 91 },
+  ...Object.fromEntries(
+    Array.from({ length: 12 }, (_, i) => [
+      `F${i + 1}`,
+      { key: `F${i + 1}`, code: `F${i + 1}`, keyCode: 112 + i },
+    ]),
+  ),
+};
+
+function keyDef(name: string, shift: boolean): KeyDef | null {
+  const named = KEY_TABLE[name];
+  if (named) return named;
+  if ([...name].length !== 1) return null;
+  if (/^[a-z]$/i.test(name)) {
+    const up = name.toUpperCase();
+    const key = shift ? up : name.toLowerCase();
+    return { key, code: `Key${up}`, keyCode: up.charCodeAt(0), text: key };
+  }
+  if (/^\d$/.test(name))
+    return { key: name, code: `Digit${name}`, keyCode: 48 + Number(name), text: name };
+  return { key: name, code: "", keyCode: 0, text: name };
+}
+
+/** `Enter`, `Control+A`, `Shift+Tab`: the modifiers go down first and up last. */
+export function parseChord(chord: string): { mods: KeyDef[]; bits: number; key: KeyDef } {
+  const parts = chord.endsWith("+")
+    ? [...chord.slice(0, -1).split("+").slice(0, -1), "+"]
+    : chord.split("+");
+  const last = parts.pop() ?? "";
+  let bits = 0;
+  const mods: KeyDef[] = [];
+  for (const m of parts) {
+    const bit = MODIFIER_BITS[m];
+    if (!bit)
+      throw httpError(400, `unknown modifier ${JSON.stringify(m)} in ${JSON.stringify(chord)}`);
+    bits |= bit;
+    mods.push(KEY_TABLE[m]!);
+  }
+  const key = keyDef(last, (bits & MODIFIER_BITS.Shift!) !== 0);
+  if (!key) throw httpError(400, `unknown key ${JSON.stringify(last)}`);
+  return { mods, bits, key };
+}
+
+/** Full key events for one chord, on the focused element (focused first when given). */
+export async function press(cdp: CdpCall, el: ResolvedRef | null, chord: string): Promise<void> {
+  const { mods, bits, key } = parseChord(chord);
+  if (el) await onNode(cdp, el, "DOM.focus");
+  const ev = (k: KeyDef, type: string, modifiers: number, text?: string) => ({
+    type,
+    key: k.key,
+    code: k.code,
+    windowsVirtualKeyCode: k.keyCode,
+    nativeVirtualKeyCode: k.keyCode,
+    modifiers,
+    ...(text ? { text, unmodifiedText: text } : {}),
+  });
+  let held = 0;
+  for (const m of mods) {
+    held |= MODIFIER_BITS[m.key]!;
+    await cdp("Input.dispatchKeyEvent", ev(m, "rawKeyDown", held));
+  }
+  // Ctrl/Alt/Meta chords are commands, not text.
+  const text = bits & ~MODIFIER_BITS.Shift! ? undefined : key.text;
+  await cdp("Input.dispatchKeyEvent", ev(key, text ? "keyDown" : "rawKeyDown", bits, text));
+  await cdp("Input.dispatchKeyEvent", ev(key, "keyUp", bits));
+  for (const m of [...mods].reverse()) {
+    held &= ~MODIFIER_BITS[m.key]!;
+    await cdp("Input.dispatchKeyEvent", ev(m, "keyUp", held));
+  }
+}

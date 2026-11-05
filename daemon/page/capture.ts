@@ -45,7 +45,6 @@ export interface RawDocument {
   nodes: {
     parentIndex: number[];
     nodeType: number[];
-    shadowRootType?: RareStrings;
     nodeName: number[];
     nodeValue: number[];
     backendNodeId: number[];
@@ -74,6 +73,8 @@ export interface PageNode {
   frame: number;
   /** backendNodeId, unique within one renderer. */
   node: number;
+  /** CDP frameId of the document the node lives in (an in-process child document has its own). */
+  frameId: string;
   /** Index into PageModel.nodes; -1 for a root. */
   parent: number;
   /** Lowercase tag, or "#text". */
@@ -97,8 +98,6 @@ export interface PageNode {
   inViewport: boolean;
   /** Set on landmark nodes: banner, main, navigation, ... */
   landmark?: string;
-  /** Inside a shadow tree: no XPath can reach it from the document. */
-  shadow?: true;
 }
 
 export interface PageFrame {
@@ -133,12 +132,34 @@ export interface CaptureInput {
   oopifs: OopifCapture[];
   metrics: PageModel["viewport"];
   skippedFrames?: PageModel["skippedFrames"];
+  /**
+   * frameId → loaderId from Page.getFrameTree, sent on each captured session just
+   * ahead of its captureSnapshot (refs are pinned to these; see page/refs.ts).
+   */
+  loaders?: Record<string, string>;
 }
 
 // ---- I/O: what the daemon sends ----
 
-/** One CDP call on the tab (sessionId: an out-of-process frame). Throws on a CDP error. */
+/** One CDP call on the tab (sessionId: an out-of-process frame). Throws CdpRefused on a CDP error. */
 export type CdpCall = (method: string, params: object, sessionId?: string) => Promise<any>;
+
+/** Chrome answered a CDP call with an error. Anything else thrown is the relay's own failure. */
+export class CdpRefused extends Error {
+  result: { ok: boolean; error?: { message: string; code?: string } };
+  constructor(result: { ok: boolean; error?: { message: string; code?: string } }) {
+    super(result.error?.message ?? "cdp error");
+    this.result = result;
+  }
+}
+
+/** frameId → loaderId over a Page.getFrameTree answer (in-process child frames included). */
+function loadersOf(tree: any, into: Record<string, string>): Record<string, string> {
+  const f = tree?.frame;
+  if (f?.id && f.loaderId) into[f.id] = f.loaderId;
+  for (const c of tree?.childFrames ?? []) loadersOf(c, into);
+  return into;
+}
 
 export interface FrameSession {
   frameId: string;
@@ -153,15 +174,27 @@ export interface FrameSession {
  * owners decide which (largest visible host first), at the cost of one more round.
  */
 export async function capturePage(cdp: CdpCall, frames: FrameSession[]): Promise<CaptureInput> {
+  const treeOf = (sessionId?: string) =>
+    cdp("Page.getFrameTree", {}, sessionId).then(
+      (r) => r?.frameTree,
+      () => null,
+    );
+  // Each session's frame tree is sent ahead of its capture: commands on one
+  // session are handled in order, so the loaderId read is never newer than the
+  // document captured.
   const captureFrame = (f: FrameSession) =>
-    cdp("DOMSnapshot.captureSnapshot", CAPTURE_PARAMS, f.sessionId).catch(() => null);
+    Promise.all([
+      treeOf(f.sessionId),
+      cdp("DOMSnapshot.captureSnapshot", CAPTURE_PARAMS, f.sessionId).catch(() => null),
+    ]);
   const ownerOf = (f: FrameSession) =>
     cdp("DOM.getFrameOwner", { frameId: f.frameId }).then(
       (r) => (typeof r?.backendNodeId === "number" ? (r.backendNodeId as number) : null),
       () => null,
     );
   const early = frames.length <= MAX_OOPIF_FRAMES;
-  const [main, metrics, owners, earlyRaws] = await Promise.all([
+  const [mainTree, main, metrics, owners, earlyRaws] = await Promise.all([
+    treeOf(),
     cdp("DOMSnapshot.captureSnapshot", CAPTURE_PARAMS) as Promise<RawSnapshot>,
     cdp("Page.getLayoutMetrics", {}),
     Promise.all(frames.map(ownerOf)),
@@ -181,21 +214,24 @@ export async function capturePage(cdp: CdpCall, frames: FrameSession[]): Promise
     picked = picked.map((p, i) => ({ ...p, raw: raws[i] }));
   }
   const oopifs: OopifCapture[] = [];
+  const loaders = loadersOf(mainTree, {});
   let failed = 0;
   for (const p of picked) {
-    if (!p.raw?.documents?.length) {
+    const [tree, raw] = p.raw ?? [null, null];
+    if (!raw?.documents?.length) {
       failed++;
       continue;
     }
-    oopifs.push({
-      ordinal: p.f.ordinal,
-      frameId: p.f.frameId,
-      url: p.f.url,
-      owner: p.owner,
-      raw: p.raw,
-    });
+    loadersOf(tree, loaders);
+    oopifs.push({ ordinal: p.f.ordinal, frameId: p.f.frameId, url: p.f.url, owner: p.owner, raw });
   }
-  return { main, oopifs, metrics: viewportOf(metrics), skippedFrames: { capped, failed } };
+  return {
+    main,
+    oopifs,
+    metrics: viewportOf(metrics),
+    skippedFrames: { capped, failed },
+    loaders,
+  };
 }
 
 function viewportOf(m: any): PageModel["viewport"] {
@@ -481,7 +517,6 @@ export function buildPageModel(input: CaptureInput): PageModel {
       return m;
     };
     const rareSet = (r: RareBools | undefined) => new Set(r?.index ?? []);
-    const shadow = rareStr(n.shadowRootType);
     const pseudo = rareStr(n.pseudoType);
     const inputValue = rareStr(n.inputValue);
     const textValue = rareStr(n.textValue);
@@ -498,6 +533,7 @@ export function buildPageModel(input: CaptureInput): PageModel {
       if (p >= 0) kids[p]!.push(i);
     }
     const [dx, dy] = docShift(host, doc);
+    const docFrameId = str(doc.frameId);
     const scope = ids.length;
     ids.push(new Map());
 
@@ -532,6 +568,7 @@ export function buildPageModel(input: CaptureInput): PageModel {
       const pn: PageNode = {
         frame,
         node: backend,
+        frameId: docFrameId,
         parent,
         tag,
         role: "",
@@ -548,7 +585,6 @@ export function buildPageModel(input: CaptureInput): PageModel {
         interactive: false,
         inViewport: false,
       };
-      if (shadow.has(i)) pn.shadow = true;
       if (type === 3) {
         const t = collapse(
           li === undefined ? str(n.nodeValue[i]) : str(doc.layout.text[li]) || str(n.nodeValue[i]),

@@ -126,48 +126,65 @@ try {
   ok("navigated tab appears in /tabs", !!tabs, "tab not listed");
   console.log("  tabs:", JSON.stringify(tabs));
 
-  // L3 against a real page: a same-tag sibling inserted above the target shifts
-  // its sibling-index XPath onto the neighbour.
+  // L3 against a real page: refs name backendNodeIds, so an inserted sibling
+  // (an identical twin included) never moves a ref onto its neighbour.
   const relay = new RelayClient({ base: `http://127.0.0.1:${port}` });
   const html = `<title>booey-l3</title>
     <ul id=list>${["A", "B", "C"].map((x) => `<li><button class=add onclick="this.dataset.clicked=1">Add ${x}</button></li>`).join("")}</ul>
     <div>${'<button class=buy onclick="this.dataset.clicked=1">Buy</button>'.repeat(2)}</div>
+    <input id=q value="old">
+    <button id=under onclick="this.dataset.clicked=1">Under</button>
     <span id=cart-count role=status>Cart (1)</span>`;
   await page.goto(`data:text/html,${encodeURIComponent(html)}`);
   const l3 = await until(async () =>
     (await relay.tabs()).find((t) => String(t.title).includes("booey-l3")),
   );
   await relay.attach(l3.tabId);
-  const clicked = () =>
-    relay.evalFn(l3.tabId, () =>
+  const clicked = (tabId = l3.tabId) =>
+    relay.evalFn(tabId, () =>
       [...document.querySelectorAll("button[data-clicked]")].map((b) => b.textContent),
     );
+  const unclick = () =>
+    relay.eval(
+      l3.tabId,
+      `document.querySelectorAll("[data-clicked]").forEach((b) => delete b.dataset.clicked)`,
+    );
+  const refOf = (text, role, name) =>
+    [...text.matchAll(/^\s*(e\d+) (\w+)(?: "([^"]*)")?/gm)]
+      .filter((m) => m[2] === role && (m[3] ?? "") === name)
+      .map((m) => m[1]);
+  const codeOf = (p) =>
+    p.then(
+      () => "resolved",
+      (e) => `${e.status} ${e.code}`,
+    );
   const snap = await relay.snapshot(l3.tabId);
-  const refOf = (text, name) =>
-    [...text.matchAll(/^\s*e(\d+) button "([^"]*)"/gm)]
-      .filter((m) => m[2] === name)
-      .map((m) => Number(m[1]));
-  const [idxB] = refOf(snap.text, "Add B");
-  ok("snapshot gives the target button a ref", idxB > 0, snap.text);
+  const [refB] = refOf(snap.text, "button", "Add B");
+  ok("snapshot gives the target button a ref", /^e\d+$/.test(refB ?? ""), snap.text);
   ok("a live region's text shows in the snapshot", snap.text.includes('"Cart (1)"'), snap.text);
   await relay.eval(
     l3.tabId,
-    `document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button class=add onclick="this.dataset.clicked=1">Add X</button></li>')`,
+    `document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button class=add onclick="this.dataset.clicked=1">Add B</button></li>')`,
   );
-  const moved = await relay.act(l3.tabId, [{ index: idxB, method: "click" }]);
-  console.log("  act on the shifted index:", JSON.stringify(moved[0]));
+  const moved = await relay.act(l3.tabId, [{ ref: refB, method: "click" }]);
+  console.log("  act after an identical twin went in above:", JSON.stringify(moved[0]));
   ok(
-    "act by an index whose XPath now names the neighbour clicks the meant button",
-    JSON.stringify(await clicked()) === '["Add B"]',
+    "an identical twin inserted above: the ref still clicks the original",
+    JSON.stringify(await clicked()) === '["Add B"]' &&
+      (await relay.evalFn(
+        l3.tabId,
+        () => document.querySelector("#list li:nth-child(3) button").dataset.clicked,
+      )) === "1",
     JSON.stringify(await clicked()),
   );
-  ok("...by healing, not by trusting level 1", moved[0].healed === true, JSON.stringify(moved[0]));
-  const cached = (await relay.snapshotRead(l3.tabId)).snapshot.text;
-  const buy = refOf(snap.text, "Buy");
+  ok("...with no heal involved", moved[0].healed === undefined, JSON.stringify(moved[0]));
+  await unclick();
+
+  const buy = refOf(snap.text, "button", "Buy");
   const buyTargets = (
     await relay.act(
       l3.tabId,
-      buy.map((index) => ({ index, method: "hover" })),
+      buy.map((ref) => ({ ref, method: "hover" })),
     )
   ).map((r) => r.target);
   ok(
@@ -178,23 +195,78 @@ try {
   const twinAct = await relay.act(l3.tabId, [
     {
       method: "click",
-      xpath: "/html[1]/body[1]/div[1]/button[9]",
       elementHash: buyTargets[0].elementHash,
       fingerprint: buyTargets[0].fingerprint,
     },
   ]);
-  console.log("  act needing a heal among twins:", JSON.stringify(twinAct[0]));
-  ok("a heal among twins defers to inference", twinAct[0].needsInference === true);
+  console.log("  a cached identity among twins:", JSON.stringify(twinAct[0]));
+  ok("a cached identity among twins defers to inference", twinAct[0].needsInference === true);
   ok(
     "...and clicks neither twin",
     !(await clicked()).includes("Buy"),
     JSON.stringify(await clicked()),
   );
+
+  const [refQ] = refOf(snap.text, "textbox", "");
+  await relay.act(l3.tabId, [{ ref: refQ, method: "fill", args: ["new text"] }]);
   ok(
-    "...and the cached snapshot still names Add B by the same ref",
-    refOf(cached, "Add B")[0] === idxB,
-    cached,
+    "fill replaces the value",
+    (await relay.evalFn(l3.tabId, () => document.getElementById("q").value)) === "new text",
+    await relay.evalFn(l3.tabId, () => document.getElementById("q").value),
   );
+
+  const [refUnder] = refOf(snap.text, "button", "Under");
+  await relay.eval(
+    l3.tabId,
+    `document.body.insertAdjacentHTML("beforeend", '<div id=cover style="position:fixed;inset:0;background:rgba(0,0,0,.3)"></div>')`,
+  );
+  let cover = "";
+  try {
+    await relay.act(l3.tabId, [{ ref: refUnder, method: "click" }]);
+  } catch (e) {
+    cover = `${e.code} ${e.message}`;
+  }
+  ok(
+    "a covered element is NOT_INTERACTABLE, naming the cover",
+    /^NOT_INTERACTABLE .*div#cover/.test(cover),
+    cover,
+  );
+  ok(
+    "...and is never clicked",
+    !(await clicked()).includes("Under"),
+    JSON.stringify(await clicked()),
+  );
+
+  await page.goto(`data:text/html,${encodeURIComponent(html.replace("booey-l3", "booey-l3b"))}`);
+  await until(async () => (await relay.tabs()).some((t) => String(t.title).includes("booey-l3b")));
+  ok(
+    "a ref from before a navigation is STALE_REF",
+    (await codeOf(relay.act(l3.tabId, [{ ref: refB, method: "click" }]))) === "409 STALE_REF",
+  );
+  ok("...and clicks nothing", (await clicked()).length === 0, JSON.stringify(await clicked()));
+
+  // A background tab (chrome.tabs.create active:false) takes the click too.
+  // Under Playwright the tab reads visibilityState "visible" whatever booey does
+  // (measured: Playwright's own focus emulation on every page), so "background"
+  // is checked as Chrome's own tab state, asked of the extension's worker.
+  const bg = await relay.openTab(
+    `data:text/html,${encodeURIComponent('<title>booey-bg</title><button onclick="this.dataset.clicked=1">Go</button>')}`,
+  );
+  await until(async () =>
+    (await relay.tabs()).some((t) => t.tabId === bg.tabId && String(t.title).includes("booey-bg")),
+  );
+  await relay.attach(bg.tabId);
+  const worker = ctx.serviceWorkers().find((w) => w.url().endsWith("/background.js"));
+  const active = await worker?.evaluate(async (id) => (await chrome.tabs.get(id)).active, bg.tabId);
+  ok("the opened tab is not its window's active tab", active === false, String(active));
+  const [goRef] = refOf((await relay.snapshot(bg.tabId)).text, "button", "Go");
+  await relay.act(bg.tabId, [{ ref: goRef, method: "click" }]);
+  ok(
+    "a click in a background tab lands",
+    JSON.stringify(await clicked(bg.tabId)) === '["Go"]',
+    JSON.stringify(await clicked(bg.tabId)),
+  );
+  await relay.closeTab(bg.tabId);
 } finally {
   await ctx?.close().catch(() => {});
   await daemon.close();

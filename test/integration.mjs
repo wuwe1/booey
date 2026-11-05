@@ -87,6 +87,7 @@ try {
   spawnNode(["daemon/server.ts", String(PORT)], {
     BOOEY_CMD_TIMEOUT_MS: "500",
     BOOEY_EVENT_CACHE_CAP: "4",
+    BOOEY_ACTIONABLE_MS: "200",
   });
   if (!(await pollUntil(async () => (await jget("/status")).status === 200)))
     throw new Error("daemon never came up");
@@ -394,13 +395,15 @@ try {
   const snap = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
   chk("snapshot ok", snap.body.ok, true);
   chk("snapshot text names the button by its ref", snap.body.result.text, 'e4 button "加入购物车"');
-  const snapCached = (await jget("/snapshot?browser=shopee-A&tabId=1001")).body;
-  chk("GET /snapshot serves the cache", snapCached.snapshot.text, snap.body.result.text);
+  chk(
+    "GET /snapshot (the snapshot cache) is gone",
+    (await jget("/snapshot?browser=shopee-A&tabId=1001")).status,
+    404,
+  );
   const scoped = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001, scope: "e999" });
   chk("a scope that is not on the page is 404", scoped.status, 404);
   await sendA(1001, "Test.dirty", {});
   await wait(100);
-  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
   const revBeforeClear = (await jget("/page?browser=shopee-A&tabId=1001")).body.revision;
   chk("revision moved before the clear", revBeforeClear > 0, true);
   await jpost("/events/clear", { browser: "shopee-A", tabId: 1001 });
@@ -414,16 +417,113 @@ try {
     (await jget("/page?browser=shopee-A&tabId=1001")).body.revision,
     revBeforeClear,
   );
-  const actAfterClear = await jpost("/act", {
-    browser: "shopee-A",
-    tabId: 1001,
-    actions: [{ index: 4, method: "click" }],
-  });
-  chk("events/clear keeps the cached snapshot: act by index still runs", actAfterClear.status, 200);
+  const act = (tabId, actions) => jpost("/act", { browser: "shopee-A", tabId, actions });
+  const clicksA = async (tabId = 1001) =>
+    (await sendA(tabId, "Test.clicks", {})).body.result.clicks;
+  const actAfterClear = await act(1001, [{ ref: "e4", method: "click" }]);
+  chk("events/clear keeps the refs: act by ref still runs", actAfterClear.status, 200);
+  chk("act by ref clicks that element", JSON.stringify(await clicksA()), '["add-cart"]');
+  chk("...and names it in target", actAfterClear.body.result.results[0].target.ref, "e4");
+
+  // ---- refs fail closed (page/refs.ts, page/input.ts) ----
+  await sendA(1001, "Test.page", { name: "twins" });
   chk(
-    "act by a ref's number clicks that element",
-    JSON.stringify((await sendA(1001, "Test.clicks", {})).body.result.clicks),
-    '["add-cart"]',
+    "twins get a ref each",
+    (await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 })).body.result.text,
+    'e7 button "购买"\ne8 button "购买"',
+  );
+  const twin = (await sendA(1001, "Test.insertTwin", { before: 8 })).body.result.backend;
+  const onOriginal = await act(1001, [{ ref: "e8", method: "click" }]);
+  chk(
+    "an identical twin inserted before the target: the original is clicked",
+    `${onOriginal.status} ${JSON.stringify(await clicksA())}`,
+    '200 ["#8"]',
+  );
+  const unseen = await act(1001, [{ ref: `e${twin}`, method: "click" }]);
+  chk(
+    "a ref no snapshot showed is 404 UNKNOWN_REF",
+    `${unseen.status} ${unseen.body.code} ${JSON.stringify(await clicksA())}`,
+    "404 UNKNOWN_REF []",
+  );
+  const malformed = await act(1001, [{ ref: "button 2", method: "click" }]);
+  chk(
+    "a malformed ref is 404 UNKNOWN_REF",
+    `${malformed.status} ${malformed.body.code}`,
+    "404 UNKNOWN_REF",
+  );
+
+  await sendA(1001, "Test.page", { name: "base" });
+  const left = await act(1001, [{ ref: "e8", method: "click" }]);
+  chk(
+    "a ref whose node left the page is 409 STALE_REF",
+    `${left.status} ${left.body.code} ${JSON.stringify(await clicksA())}`,
+    "409 STALE_REF []",
+  );
+
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
+  await sendA(1001, "Test.navigate", {});
+  await wait(100);
+  const navigated = await act(1001, [{ ref: "e4", method: "click" }]);
+  chk(
+    "a ref from before a navigation is 409 STALE_REF, though the new page reuses its node id",
+    `${navigated.status} ${navigated.body.code} ${JSON.stringify(await clicksA())}`,
+    "409 STALE_REF []",
+  );
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
+  chk(
+    "a fresh snapshot makes the ref good again",
+    (await act(1001, [{ ref: "e4", method: "hover" }])).status,
+    200,
+  );
+
+  await sendA(1001, "Test.cover", { on: true });
+  const tCover = now();
+  const obscured = await act(1001, [{ ref: "e4", method: "click" }]);
+  chk(
+    "a covered element is 409 NOT_INTERACTABLE, retriable, and never clicked",
+    `${obscured.status} ${obscured.body.code} ${obscured.body.retriable} ${JSON.stringify(await clicksA())}`,
+    "409 NOT_INTERACTABLE true []",
+  );
+  chkc("...naming what covers it", obscured.body.error, "div#cookie-banner");
+  chk("...after waiting out the actionable budget", msSince(tCover) >= 200, true);
+  await sendA(1001, "Test.cover", { on: false });
+
+  await sendA(1001, "Test.page", { name: "form" });
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
+  const batch = await act(1001, [
+    { ref: "e9", method: "click" },
+    { ref: "e9", method: "hover" },
+  ]);
+  chk(
+    "a navigating click: the next action on its ref is STALE_REF",
+    `${batch.status} ${batch.body.code} ${JSON.stringify(await clicksA())}`,
+    '409 STALE_REF ["submit"]',
+  );
+  chk(
+    "...and the error carries the action that ran",
+    JSON.stringify(batch.body.results?.map((r) => [r.method, r.ok])),
+    '[["click",true]]',
+  );
+  await sendA(1001, "Test.page", { name: "base" });
+
+  await jpost("/attach", { browser: "shopee-A", tabId: 1002, sessions: true });
+  await wait(250);
+  chkc(
+    "an out-of-process frame's input gets a frame ref",
+    (await jpost("/snapshot", { browser: "shopee-A", tabId: 1002 })).body.result.text,
+    'f1e4 textbox "iframe 里的输入"',
+  );
+  const inFrame = await act(1002, [{ ref: "f1e4", method: "click" }]);
+  chk(
+    "a click by frame ref lands inside the out-of-process frame",
+    `${inFrame.status} ${JSON.stringify(await clicksA(1002))}`,
+    '200 ["frame-input"]',
+  );
+  const filled = await act(1002, [{ ref: "f1e4", method: "fill", args: ["你好"] }]);
+  chk(
+    "fill focuses, selects all, and inserts the text",
+    `${filled.status} ${JSON.stringify((await sendA(1002, "Test.clicks", {})).body.result.typed)}`,
+    '200 ["你好"]',
   );
 
   // ---- v7: tab operations ----
@@ -480,7 +580,7 @@ try {
   chkc("CLI eval A", cli("eval", "1001", "x", "--browser", "shopee-A"), "shopee-A (mock)");
   chkc("CLI browsers lists B", cli("browsers"), "shopee-B");
 
-  // CLI L2/L3: snapshot prints the agent text; act runs against the cached one.
+  // CLI L2/L3: snapshot prints the agent text; act clicks a ref it showed.
   chkc(
     "CLI snapshot prints the agent text",
     cli("snapshot", "1001", "--browser", "shopee-A"),

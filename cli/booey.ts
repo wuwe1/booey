@@ -50,7 +50,7 @@ function parseArgs(argv: string[]): { args: string[]; flags: Record<string, any>
             [
               "--await",
               "--pretty",
-              "--snapshot",
+              "--new",
               "--full",
               "--focus",
               "--all",
@@ -142,7 +142,8 @@ async function post(path: string, body: any): Promise<{ status: number; body: an
 }
 
 function ensureOk(r: { status: number; body: any }, ctx: string): any {
-  if (r.status >= 400) fail(`${ctx}: HTTP ${r.status} ${r.body?.error || ""}`);
+  if (r.status >= 400)
+    fail(`${ctx}: HTTP ${r.status} ${r.body?.code || ""} ${r.body?.error || ""}`);
   return r.body;
 }
 
@@ -609,6 +610,7 @@ const cmds: Record<string, () => Promise<void>> = {
     if (flags.max !== undefined) body.max = Number(flags.max);
     if (flags.all) body.all = true;
     if (flags.interactive) body.interactive = true;
+    if (flags.new) body.new = true;
     const r = ensureOk(await post("/snapshot", withBrowser(body)), "snapshot");
     const snap = r.result;
     if (flags.full) return out(snap);
@@ -632,9 +634,8 @@ const cmds: Record<string, () => Promise<void>> = {
   // ---- L3 actions ----
 
   // Single action:  booey act <tab> "<ref> <method> [arg]"   (e.g. "e12 click", "e5 fill 你好")
-  // Batch (JSON):   booey act <tab> --json '[{"index":12,"method":"click"}]'
-  // Uses the daemon's cached snapshot (run `booey snapshot <tab>` first, or pass
-  // --snapshot to refresh one now).
+  // Batch (JSON):   booey act <tab> --json '[{"ref":"e12","method":"click"}]'
+  // A ref works once a snapshot of the page as it is now has shown it.
   async act() {
     const tabId = numArg(1, "tabId");
     let actions: any[];
@@ -649,15 +650,14 @@ const cmds: Record<string, () => Promise<void>> = {
       const spec = args[2];
       if (!spec) return fail("act: expected \"<ref> <method> [arg]\" or --json '[…]'");
       const parts = spec.trim().split(/\s+/);
-      const index = Number(parts[0]!.replace(/^e/, ""));
+      const ref = parts[0]!;
       const method = parts[1];
-      if (!Number.isFinite(index) || !method)
+      if (!method)
         return fail('act: expected "<ref> <method> [arg]" (e.g. "e12 click" or "e5 fill text")');
       // Everything after the method is one argument (so `fill a b c` → args ["a b c"]).
-      const rest = spec.trim().slice(parts[0]!.length).trim().slice(method.length).trim();
-      actions = [{ index, method, ...(rest ? { args: [rest] } : {}) }];
+      const rest = spec.trim().slice(ref.length).trim().slice(method.length).trim();
+      actions = [{ ref, method, ...(rest ? { args: [rest] } : {}) }];
     }
-    if (flags.snapshot) ensureOk(await post("/snapshot", withBrowser({ tabId })), "act --snapshot");
     const r = ensureOk(await post("/act", withBrowser({ tabId, actions })), "act");
     out(r.result?.results ?? r);
   },
@@ -772,14 +772,15 @@ INSPECT
   booey page <tabId>                   # tab revision / url / attached
 
 PAGE MODEL (L2) / ACTIONS (L3)
-  booey snapshot <tabId> [ref] [--all] [--max N] [-i] [--full]
+  booey snapshot <tabId> [ref] [--all] [--max N] [-i] [--new] [--full]
                                        # the page as agent text: refs on controls, viewport
                                        # first, 6000 chars; ref = only that subtree, -i =
-                                       # interactive only, --full = the whole Snapshot JSON
+                                       # interactive only, --new = only nodes the last
+                                       # snapshot lacked, --full = the whole Snapshot JSON
   booey sessions <tabId>               # out-of-process iframe sessions
   booey act <tabId> "<ref> <method> [arg]"     # e.g. "e12 click" or "e5 fill text"
-  booey act <tabId> --json '[{"index":12,"method":"click"}]'
-                                       # uses the cached snapshot; --snapshot refreshes one first
+  booey act <tabId> --json '[{"ref":"e12","method":"click"}]'
+                                       # refs from a snapshot of the page as it is now
 
 ESCAPE
   booey send <tabId> <Method> [<params-json>]

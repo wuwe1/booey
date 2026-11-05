@@ -32,29 +32,23 @@ function r(p: Partial<ActionResult>): ActionResult {
   return { ok: true, method: "click", ...p };
 }
 
-test("summarizeActions: 统计 healed / needsInference / interrupted / allOk", () => {
+test("summarizeActions: 统计 healed / needsInference / allOk", () => {
   const s = summarizeActions([
     r({ ok: true }),
-    r({ ok: true, healed: true, healMethod: "exact" }),
     r({ ok: true, healed: true, healMethod: "fuzzy", score: 0.9 }),
   ]);
   assert.deepEqual(s, {
     allOk: true,
-    ran: 3,
-    healed: { exact: 1, fuzzy: 1 },
+    ran: 2,
+    healed: { fuzzy: 1 },
     needsInference: false,
-    interrupted: false,
   });
 
   const bad = summarizeActions([r({ ok: false, needsInference: true })]);
   assert.equal(bad.allOk, false);
   assert.equal(bad.needsInference, true);
 
-  const cut = summarizeActions([
-    r({ ok: true }),
-    r({ ok: false, skipped: true, interrupted: true }),
-  ]);
-  assert.equal(cut.interrupted, true);
+  const cut = summarizeActions([r({ ok: false }), r({ ok: false, skipped: true })]);
   assert.equal(cut.allOk, false);
   assert.equal(cut.ran, 1, "a skipped action did not run");
 });

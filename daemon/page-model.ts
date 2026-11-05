@@ -1,6 +1,6 @@
-// page-model — the NodeRecord view of a PageModel (daemon/page/capture.ts) that L3
-// (/act, daemon/act.ts) still acts through: sibling-index XPath, elementHash and
-// the fingerprint the fuzzy heal scores. It goes when /act moves to refs.
+// page-model — the NodeRecord view of a PageModel (daemon/page/capture.ts) that the
+// L3 heal (daemon/act.ts) scores: elementHash and the fingerprint the fuzzy level
+// compares. It moves out of the daemon with the heal.
 //
 // elementHash 直接照搬 browser-use 的 compute_stable_hash（views.py:830）：
 //   sha256(`${rootTag/.../selfTag}|${排序后 k=v 拼接}${|ax_name=...}`)
@@ -16,6 +16,8 @@ import type { Rendered } from "./page/render.ts";
 export interface NodeRecord {
   /** `${frameOrdinal}-${backendNodeId}`，单次快照内的稳定地址。 */
   id: string;
+  /** Index into the PageModel's nodes. */
+  index: number;
   /** 父节点的 id；根元素为 null。 */
   parent: string | null;
   tag: string;
@@ -36,8 +38,8 @@ export interface NodeRecord {
   vis: boolean;
   /** 可交互（可见，且有交互 role、点击监听、cursor:pointer 起点或 tabindex；见 capture.ts）。 */
   int: boolean;
-  /** frame 内相对 XPath（兄弟序号，如 /html[1]/body[1]/button[1]）。 */
-  xp: string;
+  /** 纯 tag 的祖先路径（/html/body/div/button），跨 shadow root 与子文档照走。 */
+  tagPath: string;
   /** 稳定身份：跨快照/跨会话认出「同一个元素」。sha256 前 16 hex。 */
   elementHash: string;
   /** 只基于父分支路径（rootTag/.../selfTag）的哈希，用于结构指纹。 */
@@ -54,14 +56,13 @@ export interface ElementFingerprint {
   role: string;
   name: string;
   attrs: Record<string, string>;
-  /** 纯 tag 的祖先路径（xp 去掉兄弟序号）——插删 wrapper 时平滑降分，不归零。 */
+  /** 纯 tag 的祖先路径——插删 wrapper 时平滑降分，不归零。 */
   tagPath: string;
   parentBranchHash: string;
 }
 
 /** What `POST /snapshot` answers: the rendered text (its refs are in the text). */
 export interface Snapshot {
-  revision: number;
   url: string;
   title: string;
   viewport: PageModel["viewport"];
@@ -152,11 +153,6 @@ function computeParentBranchHash(branchPath: string[]): string {
 //   - 阈值比它严得多（它 40% 且返回并列最高分；动作点错不可逆，我们要唯一赢家）；
 //   - 兜底不是瞎猜而是交给 LLM（needsInference），所以模糊这级可以宁缺毋滥。
 
-/** xp（/html[1]/body[1]/button[1]）→ 纯 tag 路径（/html/body/button）。 */
-export function tagPathFromXpath(xp: string): string {
-  return xp.replace(/\[\d+\]/g, "");
-}
-
 /** NodeRecord → 指纹。 */
 export function fingerprintOf(node: NodeRecord): ElementFingerprint {
   return {
@@ -164,7 +160,7 @@ export function fingerprintOf(node: NodeRecord): ElementFingerprint {
     role: node.role,
     name: node.name,
     attrs: node.attrs,
-    tagPath: tagPathFromXpath(node.xp),
+    tagPath: node.tagPath,
     parentBranchHash: node.parentBranchHash,
   };
 }
@@ -218,7 +214,7 @@ export function scoreNode(fp: ElementFingerprint, node: NodeRecord): number {
   if (fp.name) facets.push([0.32, diceRatio(fp.name, node.name)]);
   if (fp.attrs.id) facets.push([0.16, diceRatio(fp.attrs.id, node.attrs.id ?? "")]);
   facets.push([0.12, attrsSimilarity(fp.attrs, node.attrs)]);
-  facets.push([0.15, diceRatio(fp.tagPath, tagPathFromXpath(node.xp))]);
+  facets.push([0.15, diceRatio(fp.tagPath, node.tagPath)]);
 
   let num = 0;
   let den = 0;
@@ -271,32 +267,20 @@ export function fuzzyRelocate(
   return { node: best, score: Math.round(bestScore * 100) / 100 };
 }
 
-/**
- * The model's elements as NodeRecords (all of them, or the node indexes in
- * `only`; paths are walked for every node either way). XPath is the sibling-index path
- * through the light DOM; a node in a shadow tree or a child document gets a path
- * no document.evaluate can resolve, so acting on it falls to the heal and then to
- * inference, as it did when those nodes were not in the model at all.
- */
+/** The model's elements as NodeRecords: all of them, or the node indexes in `only`. */
 export function nodeRecords(model: PageModel, only?: ReadonlySet<number>): NodeRecord[] {
   const { nodes } = model;
   const out: NodeRecord[] = [];
-  const xp: string[] = [];
   const branch: string[][] = [];
-  const counters = new Map<string, number>();
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i]!;
     if (n.tag === "#text") continue;
     const p = n.parent;
-    const crossesShadow = n.shadow === true && !(p >= 0 && nodes[p]!.shadow);
-    const bucket = `${p}${crossesShadow ? "s" : ""}/${n.tag}`;
-    const k = (counters.get(bucket) ?? 0) + 1;
-    counters.set(bucket, k);
-    xp[i] = `${p >= 0 ? xp[p] : ""}${crossesShadow ? "/#shadow-root" : ""}/${n.tag}[${k}]`;
-    branch[i] = [...(p >= 0 ? branch[p]! : []), n.tag];
+    branch[i] = [...(p >= 0 ? (branch[p] ?? []) : []), n.tag];
     if (only && !only.has(i)) continue;
     out.push({
       id: `${n.frame}-${n.node}`,
+      index: i,
       parent: p >= 0 ? `${nodes[p]!.frame}-${nodes[p]!.node}` : null,
       tag: n.tag,
       role: n.role,
@@ -306,7 +290,7 @@ export function nodeRecords(model: PageModel, only?: ReadonlySet<number>): NodeR
       rect: n.box,
       vis: n.visible,
       int: n.interactive,
-      xp: xp[i]!,
+      tagPath: `/${branch[i]!.join("/")}`,
       elementHash: computeElementHash(branch[i]!, n.attrs, n.name),
       parentBranchHash: computeParentBranchHash(branch[i]!),
     });

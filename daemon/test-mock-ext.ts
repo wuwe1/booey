@@ -19,13 +19,24 @@
 //   Test.detach           push `detached` for the tab, then never reply
 //   Test.strayEvent {tabId, method, params}  push an event for any tab, unfiltered
 //   Test.dirtyOnSnapshot  the tab's next main-frame capture emits a dirtying event mid-capture
-//   Test.page {name}      swap the main frame's buttons (PAGES), with no event
-//   Test.clicks           which buttons got a mouseReleased since the last call
+//   Test.page {name}      swap the main frame's buttons (PAGES), with no event; buttons
+//                         that leave the page become detached nodes
+//   Test.navigate {name}  a new document (new loaderId, Page.frameNavigated) that
+//                         reuses the old backendNodeIds, as a new renderer does
+//   Test.insertTwin {before}  insert an identical button (new backendNodeId) before
+//                         that one; it and the rest move down
+//   Test.cover {on}       a div#cookie-banner over the add-cart button
+//   Test.clicks           what got a mouseReleased, and what text was inserted, since
+//                         the last call
+// The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
+// errors (measured): a detached node still has getContentQuads (no quads) and
+// resolveNode, but scrollIntoViewIfNeeded refuses it; a hit test on the tab's
+// session inside the out-of-process frame finds no node.
 // Every subscription change re-emits the fake event burst, so a test can advance
 // the /events cursor without reattaching. tabs.* edit FAKE_TABS for real, and
 // tabs.close of an attached tab pushes `detached` after it answers.
 import WebSocket from "ws";
-import { sameElement } from "./act.ts";
+import { PAGE_FN } from "./page/input.ts";
 import {
   captureSnapshotOf,
   layoutMetricsOf,
@@ -54,10 +65,10 @@ const attached = new Set();
 const dirtyOnSnapshot = new Set<number>();
 
 /**
- * The main frame's buttons. Captures are built from this, a located XPath
- * resolves against it, and a click lands on whichever button's rect holds the
- * point. backendNodeIds stay fixed per element, as Chrome keeps them for a node
- * that survives a DOM change.
+ * The main frame's buttons. Captures are built from this, the DOM methods answer
+ * from it, and a click lands on whichever button's rect holds the point.
+ * backendNodeIds stay fixed per element, as Chrome keeps them for a node that
+ * survives a DOM change.
  */
 interface MockEl {
   backend: number;
@@ -104,24 +115,190 @@ const PAGES: Record<string, MockEl[]> = {
   ],
 };
 let page: MockEl[] = PAGES.base!;
-/** Which buttons got clicked since the last Test.clicks. */
+let loaderId = "LOADER-1";
+let loaderSeq = 1;
+let nextBackend = 200;
+/** Buttons that left the page: alive, but detached from the document. */
+const detached = new Set<number>();
+/** What got clicked and typed since the last Test.clicks. */
 let clicks: string[] = [];
-
-const xpathOf = (i: number): string => `/html[1]/body[1]/button[${i + 1}]`;
-const clickKey = (el: MockEl): string => el.attrs.id ?? `#${el.backend}`;
-const center = (el: MockEl) => ({ x: el.rect[0] + el.rect[2] / 2, y: el.rect[1] + el.rect[3] / 2 });
-
-function elementAt(x: number, y: number): MockEl | undefined {
-  return page.find(
-    (el) =>
-      x >= el.rect[0] &&
-      x <= el.rect[0] + el.rect[2] &&
-      y >= el.rect[1] &&
-      y <= el.rect[1] + el.rect[3],
-  );
-}
+let typed: string[] = [];
 
 const IFRAME_BACKEND = 5;
+const IFRAME_BOX: MockBox = [120, 600, 304, 154];
+const IFRAME_BORDER = 2;
+const COVER: MockEl = {
+  backend: 50,
+  attrs: { id: "cookie-banner" },
+  name: "We use cookies",
+  rect: [100, 460, 400, 80],
+};
+let covered = false;
+const FRAME_INPUT: MockBox = [10, 10, 200, 30];
+
+const clickKey = (el: MockEl): string => el.attrs.id ?? `#${el.backend}`;
+const inside = (x: number, y: number, r: MockBox) =>
+  x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
+
+/** Topmost thing under a main-frame point: the cover, then a button. */
+function elementAt(x: number, y: number): MockEl | undefined {
+  if (covered && inside(x, y, COVER.rect)) return COVER;
+  return page.find((el) => inside(x, y, el.rect));
+}
+
+const frameIdOf = (tabId: number) => `TGT-${tabId}-1`;
+
+/** A main-frame node's state and box; the iframe host and the cover included. */
+function mainNode(
+  backend: number,
+): { box: MockBox; tag: string; attrs: Record<string, string> } | "detached" | null {
+  if (backend === 2 || backend === 3)
+    return { box: [0, 0, 1280, 900], tag: backend === 2 ? "html" : "body", attrs: {} };
+  if (backend === IFRAME_BACKEND)
+    return { box: IFRAME_BOX, tag: "iframe", attrs: { src: "https://example.com/" } };
+  if (backend === COVER.backend && covered)
+    return { box: COVER.rect, tag: "div", attrs: COVER.attrs };
+  const el = page.find((e) => e.backend === backend);
+  if (el) return { box: el.rect, tag: "button", attrs: el.attrs };
+  return detached.has(backend) ? "detached" : null;
+}
+
+/** The out-of-process frame's nodes, in its own coordinates. */
+function frameNode(
+  backend: number,
+): { box: MockBox; tag: string; attrs: Record<string, string> } | null {
+  if (backend === 2) return { box: [0, 0, 300, 150], tag: "html", attrs: {} };
+  if (backend === 3) return { box: [8, 8, 284, 134], tag: "body", attrs: {} };
+  if (backend === 4) return { box: FRAME_INPUT, tag: "input", attrs: { type: "text" } };
+  return null;
+}
+
+const NO_NODE = `{"code":-32000,"message":"No node found for given backend id"}`;
+const DETACHED = `{"code":-32000,"message":"Node is detached from document"}`;
+
+/** DOM.* / Runtime.callFunctionOn by backendNodeId; undefined when `m` is none of them. */
+function domMethod(m: any): any {
+  const s: string | undefined = m.sessionId;
+  const id: number = m.params?.backendNodeId;
+  const look = (backend: number) => (s ? frameNode(backend) : mainNode(backend));
+  const live = (backend: number) => {
+    const n = look(backend);
+    if (n === null) throw new Error(NO_NODE);
+    return n;
+  };
+  const quad = ([x, y, w, h]: MockBox) => [x, y, x + w, y, x + w, y + h, x, y + h];
+  switch (m.method) {
+    case "DOM.scrollIntoViewIfNeeded":
+    case "DOM.focus": {
+      if (live(id) === "detached") throw new Error(DETACHED);
+      return {};
+    }
+    case "DOM.getContentQuads": {
+      const n = live(id);
+      return { quads: n === "detached" ? [] : [quad(n.box)] };
+    }
+    case "DOM.getBoxModel": {
+      const n = live(id);
+      if (n === "detached")
+        throw new Error(`{"code":-32000,"message":"Could not compute box model."}`);
+      const b = id === IFRAME_BACKEND ? IFRAME_BORDER : 0;
+      const [x, y, w, h] = n.box;
+      const content = quad([x + b, y + b, w - 2 * b, h - 2 * b]);
+      return {
+        model: {
+          content,
+          padding: content,
+          border: quad(n.box),
+          margin: quad(n.box),
+          width: w,
+          height: h,
+        },
+      };
+    }
+    case "DOM.describeNode": {
+      const n = live(id);
+      const tag = n === "detached" ? "button" : n.tag;
+      const attrs = n === "detached" ? [] : Object.entries(n.attrs).flat();
+      return {
+        node: {
+          nodeId: 0,
+          backendNodeId: id,
+          nodeType: 1,
+          nodeName: tag.toUpperCase(),
+          localName: tag,
+          nodeValue: "",
+          attributes: attrs,
+        },
+      };
+    }
+    case "DOM.resolveNode": {
+      const n = live(id);
+      const tag = n === "detached" ? "button" : n.tag;
+      return {
+        object: {
+          type: "object",
+          subtype: "node",
+          className: `HTML${tag[0]!.toUpperCase()}${tag.slice(1)}Element`,
+          description: tag,
+          objectId: `node:${s ?? "main"}:${id}`,
+        },
+      };
+    }
+    case "DOM.getNodeForLocation": {
+      const { x, y } = m.params;
+      if (!Number.isInteger(x) || !Number.isInteger(y))
+        throw new Error(
+          `{"code":-32602,"message":"Invalid parameters","data":"Failed to deserialize params.x - BINDINGS: int32 value expected"}`,
+        );
+      if (s)
+        return { backendNodeId: inside(x, y, FRAME_INPUT) ? 4 : 3, frameId: frameIdOf(m.tabId) };
+      const el = elementAt(x, y);
+      if (!el && inside(x, y, IFRAME_BOX))
+        throw new Error(`{"code":-32000,"message":"No node found at given location"}`);
+      return { backendNodeId: el ? el.backend : 3, frameId: "MAIN" };
+    }
+    case "Runtime.callFunctionOn": {
+      const backendOf = (objectId: string) => Number(String(objectId).split(":")[2]);
+      const self = backendOf(m.params?.objectId);
+      const fn = m.params?.functionDeclaration;
+      if (fn === PAGE_FN.isConnected)
+        return { result: { type: "boolean", value: look(self) !== "detached" } };
+      if (fn === PAGE_FN.contains) {
+        const hit = backendOf(m.params.arguments?.[0]?.objectId);
+        // html > body > everything else; the buttons hold only text.
+        const value = hit === self || self === 2 || (self === 3 && hit !== 2);
+        return { result: { type: "boolean", value } };
+      }
+      if (fn === PAGE_FN.selectAll) return { result: { type: "undefined" } };
+      if (fn === PAGE_FN.selectOption) return { result: { type: "boolean", value: false } };
+      throw new Error(`{"code":-32000,"message":"mock: unknown function"}`);
+    }
+    default:
+      return undefined;
+  }
+}
+
+/** The main frame's document changed: a new loaderId, announced like Chrome does. */
+function navigate(tabId: number, to: MockEl[]): void {
+  loaderId = `LOADER-${++loaderSeq}`;
+  page = to;
+  if (subscribed(tabId, "Page.frameNavigated"))
+    send({
+      type: "event",
+      tabId,
+      method: "Page.frameNavigated",
+      params: {
+        frame: {
+          id: "MAIN",
+          loaderId,
+          url: FAKE_TABS[0]!.url,
+          securityOrigin: "https://seller.shopee.tw",
+          mimeType: "text/html",
+        },
+        type: "Navigation",
+      },
+    });
+}
 
 /** The main frame as Chrome lays it out: body > the page's buttons, then an iframe host. */
 function mainDoc() {
@@ -132,6 +309,14 @@ function mainDoc() {
     box: el.rect,
     children: [{ text: el.name, backend: 100 + el.backend, box: el.rect }],
   }));
+  if (covered)
+    buttons.push({
+      tag: "div",
+      backend: COVER.backend,
+      attrs: COVER.attrs,
+      box: COVER.rect,
+      children: [{ text: COVER.name, backend: 100 + COVER.backend, box: COVER.rect }],
+    });
   return {
     url: FAKE_TABS[0]!.url,
     title: FAKE_TABS[0]!.title,
@@ -153,7 +338,7 @@ function mainDoc() {
               tag: "iframe",
               backend: IFRAME_BACKEND,
               attrs: { src: "https://example.com/" },
-              box: [120, 600, 304, 154] as MockBox,
+              box: IFRAME_BOX,
             },
           ],
         },
@@ -163,11 +348,11 @@ function mainDoc() {
 }
 
 /** The fake OOPIF's own document: one text input. */
-function frameDoc() {
+function frameDoc(tabId: number) {
   return {
     url: "https://example.com/",
     title: "example",
-    frameId: "TGT-frame",
+    frameId: frameIdOf(tabId),
     width: 300,
     height: 150,
     html: {
@@ -184,7 +369,7 @@ function frameDoc() {
               tag: "input",
               backend: 4,
               attrs: { type: "text", placeholder: "iframe 里的输入" },
-              box: [10, 10, 200, 30] as MockBox,
+              box: FRAME_INPUT,
               inputValue: "",
               clickable: true,
             },
@@ -195,10 +380,6 @@ function frameDoc() {
   };
 }
 
-/** A locate expression ends in a call with JSON arguments: `…})(xpath,want)`. */
-function locateArgs(expr: string): [string, any] {
-  return JSON.parse(`[${expr.slice(expr.lastIndexOf("})(") + 3, -1)}]`);
-}
 let nextFakeTabId = 2001;
 const FRESH_ONLY_TAB = { tabId: 1999, url: "mock://fresh-only", title: "only via tabs.list" };
 /** tabId → {exact:Set, wild:Set, domains:Set} — mirrors the real ext's filter */
@@ -305,28 +486,6 @@ function resultFor(m: any): any {
           },
         };
       }
-      // Action 执行器发来的表达式：locate 返回坐标，其它（fill/scroll/select）返回 true。
-      // xpath 含 "STALE" 时返回 null，模拟「页面改版、xpath 失效」，触发回退。xpath 命中
-      // 当前页面（PAGES）里的按钮时，返回它的中心，身份对不上时返回 null。
-      if (expr.includes("getBoundingClientRect")) {
-        if (expr.includes("STALE")) return { result: { type: "object", value: null } };
-        const [xpath, want] = locateArgs(expr);
-        const el = page.find((_, k) => xpathOf(k) === xpath);
-        if (!el) return { result: { type: "object", value: { x: 10, y: 10 } } };
-        // The identity check is the daemon's own predicate, run on what the page
-        // holds: the attributes it asks for, and the button text.
-        if (want) {
-          const attrs = Object.fromEntries(
-            Object.keys(want.attrs).map((k) => [k, el.attrs[k] ?? null]),
-          );
-          const got = { attrs, text: el.name, labelled: "aria-label" in el.attrs };
-          if (!sameElement(want, got)) return { result: { type: "object", value: null } };
-        }
-        return { result: { type: "object", value: center(el) } };
-      }
-      if (expr.includes("document.evaluate")) {
-        return { result: { type: "boolean", value: true } };
-      }
       return { result: { type: "string", value: `${LABEL || ID} (mock)` } };
     }
     case "Network.getResponseBody":
@@ -376,8 +535,29 @@ function runCdp(m: any): any {
     }
     return {};
   }
+  const dom = domMethod(m);
+  if (dom !== undefined) return dom;
+  if (m.method === "Page.getFrameTree") {
+    const frame = m.sessionId
+      ? {
+          id: frameIdOf(m.tabId),
+          parentId: "MAIN",
+          loaderId: "LOADER-F1",
+          url: "https://example.com/",
+        }
+      : { id: "MAIN", loaderId, url: FAKE_TABS[0]!.url };
+    return {
+      frameTree: {
+        frame: { ...frame, securityOrigin: new URL(frame.url).origin, mimeType: "text/html" },
+      },
+    };
+  }
+  if (m.method === "Input.insertText") {
+    typed.push(String(m.params?.text ?? ""));
+    return {};
+  }
   if (m.method === "DOMSnapshot.captureSnapshot") {
-    if (m.sessionId) return captureSnapshotOf(frameDoc());
+    if (m.sessionId) return captureSnapshotOf(frameDoc(m.tabId));
     // The page navigates while it is being captured: the event reaches the daemon
     // before the capture does, exactly the order the wire guarantees.
     if (dirtyOnSnapshot.delete(m.tabId) && subscribed(m.tabId, "Page.loadEventFired"))
@@ -387,7 +567,7 @@ function runCdp(m: any): any {
   if (m.method === "Page.getLayoutMetrics") return layoutMetricsOf(1280, 720, 900);
   if (m.method === "DOM.getFrameOwner") {
     // The fake OOPIF's host is the main frame's iframe element.
-    if (m.params?.frameId === `TGT-${m.tabId}-1`) return { backendNodeId: IFRAME_BACKEND };
+    if (m.params?.frameId === frameIdOf(m.tabId)) return { backendNodeId: IFRAME_BACKEND };
     throw new Error(`{"code":-32000,"message":"Frame with the given id was not found."}`);
   }
   if (m.method === "Test.detachSession") {
@@ -413,19 +593,47 @@ function runCdp(m: any): any {
     return { emitted: method };
   }
   if (m.method === "Test.page") {
-    page = PAGES[m.params?.name] ?? PAGES.base!;
+    const next = PAGES[m.params?.name] ?? PAGES.base!;
+    for (const el of page) if (!next.includes(el)) detached.add(el.backend);
+    for (const el of next) detached.delete(el.backend);
+    page = next;
+    return {};
+  }
+  if (m.method === "Test.navigate") {
+    navigate(m.tabId, PAGES[m.params?.name] ?? page);
+    return { loaderId };
+  }
+  if (m.method === "Test.insertTwin") {
+    const k = page.findIndex((el) => el.backend === m.params?.before);
+    if (k < 0) throw new Error(`{"code":-32000,"message":"mock: no button ${m.params?.before}"}`);
+    const at = page[k]!;
+    const shift = (el: MockEl): MockEl => ({
+      ...el,
+      rect: [el.rect[0], el.rect[1] + 40, el.rect[2], el.rect[3]],
+    });
+    page = [...page.slice(0, k), { ...at, backend: nextBackend++ }, ...page.slice(k).map(shift)];
+    return { backend: nextBackend - 1 };
+  }
+  if (m.method === "Test.cover") {
+    covered = m.params?.on !== false;
     return {};
   }
   if (m.method === "Test.clicks") {
-    const seen = clicks;
+    const seen = { clicks, typed };
     clicks = [];
-    return { clicks: seen };
+    typed = [];
+    return seen;
   }
   if (m.method === "Input.dispatchMouseEvent" && m.params?.type === "mouseReleased") {
-    const el = elementAt(m.params.x, m.params.y);
+    const { x, y } = m.params;
+    const el = elementAt(x, y);
     if (el) clicks.push(clickKey(el));
-    if (el?.navigates && subscribed(m.tabId, "Page.frameNavigated"))
-      send({ type: "event", tabId: m.tabId, method: "Page.frameNavigated", params: {} });
+    else if (inside(x, y, IFRAME_BOX)) {
+      const lx = x - IFRAME_BOX[0] - IFRAME_BORDER;
+      const ly = y - IFRAME_BOX[1] - IFRAME_BORDER;
+      if (inside(lx, ly, FRAME_INPUT)) clicks.push("frame-input");
+    }
+    if (el?.navigates) navigate(m.tabId, page);
   }
   if (m.method === "Test.dirtyOnSnapshot") {
     dirtyOnSnapshot.add(m.tabId);

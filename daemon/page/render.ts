@@ -15,6 +15,7 @@
 // in document order, then the rest of the text. A cut is always printed.
 
 import type { PageModel, PageNode } from "./capture.ts";
+import { refOf } from "./refs.ts";
 
 export const DEFAULT_BUDGET = 6000;
 export const ALL_BUDGET = 60000;
@@ -29,6 +30,8 @@ export interface RenderOpts {
   all?: boolean;
   /** Interactive lines (and the landmarks and frames around them) only. */
   interactive?: boolean;
+  /** Only nodes this says are new (and the landmarks and frames around them). */
+  isNew?: (node: number) => boolean;
 }
 
 export interface Rendered {
@@ -103,10 +106,6 @@ const OPAQUE = new Set(["select", "textarea", "input"]);
 const VALUE_ROLES = new Set(["textbox", "searchbox", "combobox", "spinbutton", "slider"]);
 const CHECK_ROLES = new Set(["checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"]);
 
-export function refOf(n: PageNode): string {
-  return n.frame === 0 ? `e${n.node}` : `f${n.frame}e${n.node}`;
-}
-
 const q = (s: string): string => JSON.stringify(s);
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
@@ -130,7 +129,12 @@ function hostLabel(url: string): string {
 }
 
 /** Every line the subtree would print, in document order. */
-function lines(model: PageModel, root: number | null, interactiveOnly: boolean): Line[] {
+function lines(
+  model: PageModel,
+  root: number | null,
+  interactiveOnly: boolean,
+  isNew?: (node: number) => boolean,
+): Line[] {
   const { nodes } = model;
   const kids: number[][] = nodes.map(() => []);
   const roots: number[] = [];
@@ -161,6 +165,7 @@ function lines(model: PageModel, root: number | null, interactiveOnly: boolean):
   const push = (i: number, depth: number, kind: Kind, body: string, ref = false) => {
     flush();
     if (interactiveOnly && (kind === "heading" || kind === "text")) return;
+    if (isNew && !isNew(i)) return;
     out.push(lineAt(i, depth, kind, body, ref));
   };
   /** Children of a header line: printed one level in, the header kept only if they print. */
@@ -176,12 +181,13 @@ function lines(model: PageModel, root: number | null, interactiveOnly: boolean):
     const at = out.length;
     for (const k of kids[i]!) walk(k, depth + 1, quiet);
     flush();
-    if (out.length > at || nodes[i]!.visible) out.splice(at, 0, lineAt(i, depth, kind, body, ref));
+    const alone = nodes[i]!.visible && (!isNew || isNew(i));
+    if (out.length > at || alone) out.splice(at, 0, lineAt(i, depth, kind, body, ref));
   };
   const walk = (i: number, depth: number, quiet: boolean): void => {
     const n = nodes[i]!;
     if (n.tag === "#text") {
-      if (!n.visible || quiet || !n.text) return;
+      if (!n.visible || quiet || !n.text || (isNew && !isNew(i))) return;
       if (!runAt) runAt = { node: i, depth, inViewport: n.inViewport };
       runs.push(q(clip(n.text, RUN_CAP)));
       return;
@@ -260,7 +266,7 @@ function select(all: Line[], budget: number, viewportFirst: boolean): Set<number
 }
 
 export function render(model: PageModel, opts: RenderOpts = {}): Rendered {
-  const all = lines(model, opts.scope ?? null, opts.interactive === true);
+  const all = lines(model, opts.scope ?? null, opts.interactive === true, opts.isNew);
   const budget = Math.min(opts.budget ?? (opts.all ? ALL_BUDGET : DEFAULT_BUDGET), ALL_BUDGET);
   const total = all.reduce((s, l) => s + cost(l), 0);
   const keep = total <= budget ? new Set(all.keys()) : select(all, budget, !opts.all);
