@@ -31,10 +31,12 @@ import {
   EVENT_CACHE_CAP,
   expandEventSelectors,
   extrasOf,
+  FIRST_BROWSER_MS,
+  FIRST_BROWSER_WINDOW_MS,
   MAX_INFLIGHT_PER_TAB,
 } from "./config.ts";
 import { BooeyError, fromExtErr } from "./errors.ts";
-import { EventLog } from "./events.ts";
+import { EventLog, Pulse } from "./events.ts";
 import { Link } from "./link.ts";
 import {
   buildPageModel,
@@ -48,6 +50,7 @@ import { parseRef, type RefIdentity, RefTable } from "./page/refs.ts";
 import { findLines, render } from "./page/render.ts";
 import { dialogOpenError, PAGE_EXPR, PageWatch } from "./page/settle.ts";
 import { fingerprintOf, nodeRecords, type Snapshot } from "./page-model.ts";
+import type { TabHandle } from "./run/ast.ts";
 import {
   ANSWERS_DURING_DIALOG,
   classify,
@@ -73,10 +76,17 @@ import {
   type WireTab,
 } from "./wire.ts";
 
-/** Daemon-issued tab handle: unique across browsers, stable for the tab's life. */
-export type TabHandle = `t${number}`;
-
 const HANDLE_RE = /^t\d+$/;
+
+/** No browser is connected: say what fixes it. */
+export function noBrowser(): BooeyError {
+  return new BooeyError(
+    "NO_BROWSER",
+    "no browser connected: load the extension (`booey ext path`, then chrome://extensions → " +
+      "Load unpacked) in a logged-in browser profile; if it is loaded, open its popup or run " +
+      "`booey doctor` (a version mismatch stops it reconnecting)",
+  );
+}
 
 /** Every fresh attachment: a background tab then takes input like a focused one. */
 const FOCUS_EMULATION: WireCall = {
@@ -959,6 +969,9 @@ export class Registry {
   /** Every socket, helloed or not (the heartbeat iterates this). */
   readonly links = new Set<Link>();
   readonly handles = new Map<TabHandle, Tab>();
+  readonly startedAt = Date.now();
+  /** Fires on every hello: a browser joined (or came back). */
+  readonly joined = new Pulse();
   readonly log: (...a: unknown[]) => void;
   private nextHandle = 1;
   private nextGen = 1;
@@ -1014,6 +1027,7 @@ export class Registry {
     }
     const again = b.link === link;
     b.bind(link, m);
+    this.joined.fire();
     this.log(`[${b.name}] hello ok (${b.tabs.size} tabs)${again ? " [re-hello]" : ""}`);
   }
 
@@ -1036,6 +1050,18 @@ export class Registry {
   }
 
   /**
+   * Right after a start (an auto-start, typically) the browsers are still
+   * dialing in: wait for the first one, up to FIRST_BROWSER_MS. A daemon up
+   * longer than FIRST_BROWSER_WINDOW_MS answers at once either way.
+   */
+  async firstBrowser(): Promise<void> {
+    if (Date.now() - this.startedAt > FIRST_BROWSER_WINDOW_MS) return;
+    const deadline = Date.now() + FIRST_BROWSER_MS;
+    while (!this.connected().length && Date.now() < deadline)
+      await this.joined.next(deadline - Date.now());
+  }
+
+  /**
    * Resolve a selector to one browser. Omitted: the one connected browser. By id
    * or label, a disconnected browser still in its grace period counts: its
    * commands then fail EXT_DISCONNECTED (retriable), not UNKNOWN_BROWSER.
@@ -1045,7 +1071,7 @@ export class Registry {
     if (selector == null || selector === "") {
       const ready = this.connected();
       if (ready.length === 1) return ready[0]!;
-      if (ready.length === 0) throw new BooeyError("NO_BROWSER", "no browser connected");
+      if (ready.length === 0) throw noBrowser();
       const names = ready.map((b) => b.name).join(", ");
       throw new BooeyError(
         "AMBIGUOUS_BROWSER",

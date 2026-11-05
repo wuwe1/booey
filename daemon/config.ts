@@ -39,6 +39,10 @@ export const MAX_INFLIGHT_PER_TAB = 8; // cap on concurrent unordered commands p
 export const BROWSER_GRACE_MS = envNum("BOOEY_BROWSER_GRACE_MS", 120_000);
 /** How long /act waits for an element to get a box and come uncovered before NOT_INTERACTABLE. */
 export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
+/** A /run within this long of the daemon's start waits for the first browser to connect... */
+export const FIRST_BROWSER_WINDOW_MS = 30_000;
+/** ...for up to this long, then runs (and fails NO_BROWSER if still none). */
+export const FIRST_BROWSER_MS = envNum("BOOEY_FIRST_BROWSER_MS", 20_000);
 /** How long another caller's ordered command waits for a tab a run holds, then TAB_BUSY. */
 export const LEASE_WAIT_MS = envNum("BOOEY_LEASE_WAIT_MS", 10_000);
 

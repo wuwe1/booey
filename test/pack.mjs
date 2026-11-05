@@ -9,7 +9,17 @@
 //
 //   node test/pack.mjs [port]
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,16 +111,36 @@ ok("tarball ships extension/", listed.includes("package/extension/manifest.json"
 ok("tarball ships the SPEC", listed.includes("package/docs/SPEC.md"));
 ok("tarball ships NO .ts sources", !listed.some((f) => f.endsWith(".ts") && !f.endsWith(".d.ts")));
 
+// 3b. the published types never reach `ws`: a strict consumer without @types/ws
+//     would fail to compile (it did, once). Walk index.d.ts's import closure.
+const seen = new Set();
+const pending = [resolve(installed, "dist/clients/ts/index.d.ts")];
+const wsIn = [];
+while (pending.length) {
+  const f = pending.pop();
+  if (seen.has(f) || !existsSync(f)) continue;
+  seen.add(f);
+  for (const [, spec] of readFileSync(f, "utf8").matchAll(/from\s+"([^"]+)"/g)) {
+    if (spec === "ws") wsIn.push(f.slice(installed.length));
+    else if (spec.startsWith("."))
+      pending.push(resolve(dirname(f), spec.replace(/\.[jt]s$/, ".d.ts")));
+  }
+}
+ok(
+  `the client's .d.ts closure (${seen.size} files) never imports ws`,
+  seen.size > 1 && wsIn.length === 0,
+  wsIn.join(", "),
+);
+
 // 4. the import a consumer actually writes — the type-stripping trap lives here
 const imported = spawnSync(
   process.execPath,
   [
     "--input-type=module",
     "-e",
-    `import { RelayClient, RelayError, PageJsError } from "${PKG_NAME}";
-     if (typeof RelayClient !== "function") throw new Error("no RelayClient");
-     if (typeof RelayError !== "function") throw new Error("no RelayError");
-     if (typeof PageJsError !== "function") throw new Error("no PageJsError");
+    `import { booey, BooeyError } from "${PKG_NAME}";
+     if (typeof booey !== "function") throw new Error("no booey");
+     if (typeof BooeyError !== "function") throw new Error("no BooeyError");
      console.log("import-ok");`,
   ],
   { cwd: consumer, encoding: "utf8" },
@@ -148,20 +178,18 @@ ok("packaged daemon starts", up);
 
 spawnInstalled("dist/daemon/test-mock-ext.js", [String(PORT), "browser-P", "packaged-A"]);
 const connected = await pollUntil(async () => {
-  const r = await fetch(`http://127.0.0.1:${PORT}/browsers`);
-  const b = await r.json();
-  return (b.browsers || []).length === 1;
+  const r = await fetch(`http://127.0.0.1:${PORT}/status`);
+  return (await r.json()).browsers.filter((b) => b.connected).length === 1;
 });
 ok("packaged mock ext connects (protocol versions agree)", connected);
 
 if (up && connected) {
-  const { RelayClient } = await import(resolve(installed, "dist/clients/ts/index.js"));
-  const relay = new RelayClient({ base: `http://127.0.0.1:${PORT}`, browser: "packaged-A" });
-  const tabs = await relay.tabs();
+  const { booey } = await import(resolve(installed, "dist/clients/ts/index.js"));
+  const b = booey({ port: PORT, autoStart: false, browser: "packaged-A" });
+  const tabs = await b.tabs();
   ok("packaged client lists tabs", Array.isArray(tabs) && tabs.length > 0);
   if (tabs.length) {
-    await relay.attach(tabs[0].tabId);
-    const r = await relay.eval(tabs[0].tabId, "1+1");
+    const r = await (await b.tab(tabs[0].tab)).eval("1+1");
     ok("packaged client evaluates through the packaged daemon", r !== undefined);
   }
 
@@ -192,6 +220,49 @@ if (up && connected) {
     JSON.stringify({ ext: report.extension, daemon: report.daemon }),
   );
 }
+
+// 7. `booey run` from node_modules on a port nobody serves: it starts the
+//    packaged daemon, which waits for the first browser to join.
+const free = await new Promise((res) => {
+  const srv = createServer();
+  srv.listen(0, "127.0.0.1", () => {
+    const { port } = srv.address();
+    srv.close(() => res(port));
+  });
+});
+const cliRun = new Promise((res) => {
+  const p = spawn(process.execPath, [bin, "run", "--port", String(free), "tabs"], {
+    cwd: consumer,
+  });
+  procs.push(p);
+  let out = "";
+  p.stdout.on("data", (d) => {
+    out += d;
+  });
+  p.on("exit", (code) => res({ code, out }));
+});
+const autoUp = await pollUntil(async () => (await fetch(`http://127.0.0.1:${free}/status`)).ok);
+ok("`booey run` on a free port starts the packaged daemon", autoUp);
+spawnInstalled("dist/daemon/test-mock-ext.js", [String(free), "browser-Q", "packaged-Q"]);
+const autoRun = await cliRun;
+ok(
+  "...and runs once a browser joins it",
+  autoRun.code === 0 && autoRun.out.startsWith("✓ tabs"),
+  JSON.stringify(autoRun),
+);
+const stopped = spawnSync(process.execPath, [bin, "daemon", "stop", "--port", String(free)], {
+  cwd: consumer,
+  encoding: "utf8",
+});
+ok(
+  "`booey daemon stop` stops it",
+  stopped.status === 0 &&
+    !(await fetch(`http://127.0.0.1:${free}/status`).then(
+      () => true,
+      () => false,
+    )),
+  stopped.stdout + stopped.stderr,
+);
 
 console.log(`\nPASS=${PASS} FAIL=${FAIL}`);
 process.exit(FAIL ? 1 : 0);

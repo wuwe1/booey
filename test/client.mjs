@@ -6,14 +6,11 @@
 //
 //   node test/client.mjs [port]
 import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  isRelayConnectionFailure,
-  PageJsError,
-  RelayClient,
-  RelayError,
-} from "../clients/ts/index.ts";
+import { act, BooeyAgent, BooeyError, booey, daemonFiles } from "../clients/ts/index.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PORT = Number(process.argv[2] || 9233);
@@ -48,6 +45,25 @@ async function pollUntil(fn, tries = 100, gap = 50) {
   return null;
 }
 
+function freePort() {
+  return new Promise((res) => {
+    const s = createServer();
+    s.listen(0, "127.0.0.1", () => {
+      const { port } = s.address();
+      s.close(() => res(port));
+    });
+  });
+}
+
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 let pass = 0,
   fail = 0;
 const chk = (n, got, want) => {
@@ -68,481 +84,362 @@ const chkc = (n, got, sub) => {
     fail++;
   }
 };
+/** The BooeyError a promise rejects with, or a FAIL when it resolves. */
+async function rejection(name, p) {
+  try {
+    await p;
+    chk(`${name} throws`, "resolved", "a BooeyError");
+    return {};
+  } catch (e) {
+    chk(`${name} throws a BooeyError`, e instanceof BooeyError, true);
+    return e;
+  }
+}
 
+let autoPort = 0;
 try {
-  spawnNode(["daemon/server.ts", String(PORT)], { BOOEY_CMD_TIMEOUT_MS: "800" });
+  spawnNode(["daemon/server.ts", String(PORT)], {
+    BOOEY_CMD_TIMEOUT_MS: "800",
+    BOOEY_EVENT_CACHE_CAP: "4",
+  });
   if (!(await pollUntil(async () => (await fetch(`http://127.0.0.1:${PORT}/status`)).ok)))
     throw new Error("daemon never came up");
   spawnNode(["daemon/test-mock-ext.ts", String(PORT), "browser-A", "shopee-A"]);
 
-  const relay = new RelayClient({ base: `http://127.0.0.1:${PORT}`, browser: "shopee-A" });
-  if (!(await pollUntil(async () => (await relay.browsers()).length === 1)))
+  const b = booey({ port: PORT, autoStart: false, browser: "shopee-A" });
+  if (!(await pollUntil(async () => (await b.status()).browsers.length === 1)))
     throw new Error("browser never registered");
 
-  // ---- discovery ----
+  // ---- status, tabs ----
+  const st = await b.status();
+  chk("status: protocol and package version", `${st.protocol} ${st.version}`, "8 4.0.0");
   chk(
-    "tabs({fresh:false}) reads the snapshot",
-    (await relay.tabs({ fresh: false })).some((t) => t.url === "mock://fresh-only"),
-    false,
+    "...one connected browser, by label",
+    `${st.browsers[0].label} ${st.browsers[0].connected}`,
+    "shopee-A true",
   );
+  const tabs = await b.tabs();
   chk(
-    "tabs() round-trips",
-    (await relay.tabs()).some((t) => t.url === "mock://fresh-only"),
+    "tabs() lists the browser's tabs with handles",
+    tabs.every((t) => /^t\d+$/.test(t.tab)),
     true,
   );
-  chk("findTab", (await relay.findTab(/seller\.shopee\.tw/)).tabId, 1001);
-
-  // ---- tab operations ----
-  const opened = await relay.openTab("https://example.com/probe");
-  chk("openTab returns the new tab", opened.url, "https://example.com/probe");
   chk(
-    "findOrOpenTab reuses the open one",
-    (await relay.findOrOpenTab(/example\.com\/probe/, "https://example.com/probe")).tabId,
-    opened.tabId,
-  );
-  chk("activateTab returns the tab", (await relay.activateTab(opened.tabId)).tabId, opened.tabId);
-  await relay.closeTab(opened.tabId);
-  chk(
-    "closeTab removes it from tabs()",
-    (await relay.tabs()).some((t) => t.tabId === opened.tabId),
-    false,
-  );
-  try {
-    await relay.activateTab(opened.tabId, { focus: true });
-    chk("activating a closed tab throws", false, true);
-  } catch (e) {
-    chk("...code UNKNOWN_TAB", e.code, "UNKNOWN_TAB");
-    chk("...not retriable", e.retriable, false);
-  }
-
-  // ---- attach returns the subscription it actually installed ----
-  const sub = await relay.attach(1001);
-  chk("attach reports enabled domains", sub.enabled.includes("Network"), true);
-  chk("attach holds the base events", sub.events.includes("Network.responseReceived"), true);
-  chk("attach reports no failures", sub.failed.length, 0);
-
-  // ---- running code ----
-  chkc("eval", await relay.eval(1001, "document.title"), "shopee-A (mock)");
-  chkc("evalFn", await relay.evalFn(1001, (a) => a, "arg"), "shopee-A (mock)");
-  await relay.navigate(1001, "https://seller.shopee.tw/portal");
-  chk("navigate resolves", true, true);
-  chk("screenshot returns bytes", (await relay.screenshot(1001)).byteLength > 0, true);
-
-  // ---- events, with the cursor ----
-  await wait(350);
-  const p1 = await relay.readEvents(1001, { filter: /^Network\./ });
-  chk("readEvents returns the burst's requests", p1.events.length, 3);
-  chk("...not truncated", p1.truncated, false);
-  await relay.subscribe(1001, []);
-  await wait(350);
-  const p2 = await relay.readEvents(1001, { cursor: p1.cursor, filter: /^Network\./ });
-  chk("cursor returns only new events", p2.events.length, 3);
-  chk("cursor advances", p2.cursor !== p1.cursor && !p2.reset, true);
-  chk(
-    "filter narrows",
-    (await relay.readEvents(1001, { filter: /responseReceived/ })).events.every(
-      (e) => e.method === "Network.responseReceived",
-    ),
-    true,
-  );
-  chkc(
-    "subscription() reads back",
-    (await relay.subscription(1001)).join(),
-    "Network.requestWillBeSent",
-  );
-
-  // ---- sessions (out-of-process iframes) ----
-  // Every fresh attachment auto-attaches out-of-process frames (flat sessions).
-  await relay.detach(1002).catch(() => {});
-  const fresh = await relay.attach(1002);
-  chk(
-    "every attachment carries the Target events",
-    fresh.events.includes("Target.attachedToTarget"),
-    true,
-  );
-  // Target has no enable method — its events come from setAutoAttach. It must
-  // show up in neither list: reporting it as failed would put a permanent entry
-  // in `failed`, whose whole job is to flag a typo'd domain name.
-  chk("Target is not reported as enabled", fresh.enabled.includes("Target"), false);
-  chk("...nor as failed", JSON.stringify(fresh.failed).includes("Target"), false);
-  const pool = await relay.sessions(1002);
-  chk("auto-attach populated the pool", pool.length, 1);
-  chk("...keyed on a stable targetId", pool[0].targetId, "TGT-1002-1");
-  chkc("...carrying the frame's url", pool[0].url, "example.com");
-
-  // The sessionId has to actually reach chrome.debugger, not be dropped en route.
-  const echoed = await relay.send(1002, "Test.sessionEcho", {}, { sessionId: pool[0].sessionId });
-  chk("sessionId reaches the extension", echoed.sawSessionId, pool[0].sessionId);
-  const noSession = await relay.send(1002, "Test.sessionEcho", {});
-  chk("...and is absent when not asked for", noSession.sawSessionId, null);
-
-  await relay.send(1002, "Test.detachSession", {});
-  await wait(200);
-  chk("detachedFromTarget evicts it", (await relay.sessions(1002)).length, 0);
-
-  // Sessions die with the attachment; handing out invalidated sessionIds after a
-  // reattach would be worse than reporting none.
-  await relay.detach(1002);
-  chk("detach empties the pool", (await relay.sessions(1002)).length, 0);
-  await relay.attach(1002);
-  chk("re-attach repopulates from scratch", (await relay.sessions(1002)).length, 1);
-
-  // ---- page, settled ----
-  const p0 = await relay.page(1001);
-  chk("page() reports the tab", p0.tabId, 1001);
-  chk("page() reports attached", p0.attached, true);
-  chk("page() no longer carries a revision", "revision" in p0, false);
-
-  // settled() is `wait --idle` in the daemon: a still page answers at once...
-  const tQuiet = Date.now();
-  const quiet = await relay.settled(1001, { timeoutMs: 5000 });
-  chk(`settled() returns quiet on a still page (${Date.now() - tQuiet}ms)`, quiet.quiet, true);
-  chk("...without waiting out a fixed quiet window", Date.now() - tQuiet < 300, true);
-
-  // ...and a request that never finishes keeps it busy until the timeout.
-  const hang = (method, params) =>
-    relay.send(1001, "Test.strayEvent", { tabId: 1001, method, params });
-  await hang("Network.requestWillBeSent", {
-    requestId: "HANG-1",
-    request: { url: "https://seller.shopee.tw/api/slow", method: "GET" },
-    type: "XHR",
-  });
-  const tBusy = Date.now();
-  const busy = await relay.settled(1001, { timeoutMs: 600 });
-  chk("settled() reports quiet:false while a request is in flight", busy.quiet, false);
-  chk("...after its timeout", Date.now() - tBusy >= 550, true);
-  await hang("Network.loadingFinished", { requestId: "HANG-1" });
-  chk(
-    "...and quiet once it finished",
-    (await relay.settled(1001, { timeoutMs: 2000 })).quiet,
+    "...asking the extension, not the pushed list",
+    tabs.some((t) => t.url === "mock://fresh-only"),
     true,
   );
 
-  // ---- snapshot (one capture per renderer, rendered in the daemon) ----
-  const snap = await relay.snapshot(1001);
-  chk("snapshot text: ref, role, quoted name", snap.text.split("\n")[0], 'e4 button "加入购物车"');
-  chk("snapshot carries the viewport", `${snap.viewport.w}x${snap.viewport.h}`, "1280x720");
-  const tight = await relay.snapshot(1001, { max: 5 });
-  chk("a snapshot over budget prints its cut", tight.text, "… 3 more lines (all: true)");
+  // ---- run: failures as data, BAD_SCRIPT thrown ----
+  const listed = await b.run("tabs");
+  chk("run() answers the transcript", listed.text.startsWith(`✓ tabs  ${tabs.length}`), true);
+  const shop = await b.tab(/seller\.shopee\.tw/);
+  chk(
+    "tab(/re/) finds the one matching tab",
+    shop.info.url,
+    "https://seller.shopee.tw/portal/product/list",
+  );
+  chk("tab(handle) names the same tab", (await b.tab(shop.handle)).info.url, shop.info.url);
+  const failed = await b.run("snap\nclick e99999\nget title", { tab: shop.handle });
+  chk(
+    "a failed step comes back as data: ok false, its error, the rest skipped",
+    `${failed.ok} ${failed.steps[1].error?.code} ${failed.steps[2].skipped}`,
+    "false UNKNOWN_REF true",
+  );
+  const bad = await rejection("a script that does not parse", b.run("click e4 --dubble"));
+  chk("...BAD_SCRIPT, 400", `${bad.code} ${bad.status}`, "BAD_SCRIPT 400");
+  chk(
+    "...with every problem located",
+    JSON.stringify(bad.errors?.map((e) => [e.line, e.col])),
+    "[[1,10]]",
+  );
+  const unknown = await rejection(
+    "a starting tab the daemon never issued",
+    b.run("snap", { tab: "t9999" }),
+  );
+  chk(
+    "...UNKNOWN_TAB, 404, not retriable",
+    `${unknown.code} ${unknown.status} ${unknown.retriable}`,
+    "UNKNOWN_TAB 404 false",
+  );
+
+  // ---- do: typed, throws the step's code ----
+  chk(
+    "do() resolves with the step's typed result",
+    (await shop.do({ cmd: "get", what: "title" })).value,
+    "shopee-A (mock)",
+  );
+  const stale = await rejection("do() on a failing step", shop.do({ cmd: "click", ref: "e99999" }));
+  chk(
+    "...carries the step's code, status and retriable",
+    `${stale.code} ${stale.status} ${stale.retriable}`,
+    "UNKNOWN_REF 404 false",
+  );
+  chk("...and the run it failed in", stale.run?.steps?.[0]?.error?.code, "UNKNOWN_REF");
+  chkc("...its message is the daemon's", stale.message, "was never shown for this tab");
+
+  // ---- eval ----
+  chk(
+    "eval(fn, ...args) ships the function and its JSON args",
+    await shop.eval((a, n) => a + n, "x", 1),
+    "shopee-A (mock)",
+  );
+  chk("eval(expression)", await shop.eval("document.title"), "shopee-A (mock)");
+  const threw = await rejection("eval of a page exception", shop.eval("THROW"));
+  chk("...PAGE_ERROR, 422", `${threw.code} ${threw.status}`, "PAGE_ERROR 422");
+  chkc("...with the exception text", threw.message, "mock page blew up");
+
+  // ---- snap ----
+  const snap = await shop.snap();
+  chk("snap(): ref, role, quoted name", snap.text.split("\n")[0], 'e4 button "加入购物车"');
+  chk("...with the page's url", snap.url, "https://seller.shopee.tw/portal/product/list");
+  const tight = await shop.snap({ max: 5 });
+  chk("a snap over budget prints its cut", tight.text, "… 3 more lines (all: true)");
   chk("...and reports it", tight.cut?.lines, 3);
-  try {
-    await relay.snapshot(1001, { scope: "e999" });
-    chk("a scope that is not on the page throws", false, true);
-  } catch (e) {
-    chk("a scope that is not on the page is 404", e.status, 404);
-  }
-
-  chk("snapshotRead (the snapshot cache) is gone", "snapshotRead" in relay, false);
-  await relay.send(1001, "Test.page", { name: "twins" });
+  const scope = await rejection("snap of a scope not on the page", shop.snap({ ref: "e999" }));
+  chk("...is 404", scope.status, 404);
+  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "twins" } });
   chk(
-    "new: true shows a page swap's buttons",
-    (await relay.snapshot(1001, { new: true })).text,
+    "snap({new}) shows a page swap's buttons",
+    (await shop.snap({ new: true })).text,
     'e7 button "购买"\ne8 button "购买"',
   );
+  chk("...and nothing new right after", (await shop.snap({ new: true })).text, "");
+  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "base" } });
+  const frameTab = (await b.tabs()).find((t) => t.url === "chrome://newtab/");
   chk(
-    "new: true right after shows nothing new",
-    (await relay.snapshot(1001, { new: true })).text,
-    "",
-  );
-  const { backend: inserted } = await relay.send(1001, "Test.insertTwin", { before: 8 });
-  chk(
-    "new: true shows only the inserted button",
-    (await relay.snapshot(1001, { new: true })).text,
-    `e${inserted} button "购买"`,
-  );
-  await relay.send(1001, "Test.page", { name: "base" });
-
-  // ---- cross-frame snapshot: the OOPIF spliced under its host element ----
-  await relay.attach(1002);
-  const snap2 = await relay.snapshot(1002);
-  chk(
-    "cross-frame snapshot splices the OOPIF under its host, with frame refs",
-    snap2.text,
+    "a cross-site frame is spliced under its host, with frame refs",
+    (await (await b.tab(frameTab.tab)).snap()).text,
     'e4 button "加入购物车"\nf1: iframe (example.com)\n f1e4 textbox "iframe 里的输入" =""',
   );
-  chk("...and lists the frame", snap2.frames.map((f) => f.ordinal).join(), "0,1");
 
-  // ---- v6: actions (L3) ----
-  await relay.snapshot(1001);
-  const results = await relay.act(1001, [{ ref: "e4", method: "click" }]);
-  chk("act click succeeds", results[0].ok, true);
-  chk("...no healing for a ref", results[0].healed === true, false);
-  chk("...and names the element it acted on", results[0].target?.ref, "e4");
-  const btnTarget = results[0].target;
+  // ---- capture ----
+  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "settle" } });
+  await shop.snap();
+  const caught = await shop.capture(/\/api\/mock\//, () => shop.do({ cmd: "click", ref: "e12" }));
+  chk(
+    "capture() returns the responses its trigger caused, bodies parsed",
+    `${caught.length} ${caught.every((c) => c.status === 200 && c.json?.code === 0)}`,
+    "2 true",
+  );
+  chk(
+    "...not the attach burst's request, which does not match",
+    caught.some((c) => c.url.includes("get_product")),
+    false,
+  );
+  chk(
+    "a capture whose trigger does nothing returns none of the earlier ones",
+    (await shop.capture(/\/api\/mock\//, async () => {})).length,
+    0,
+  );
+  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "base" } });
 
-  // A cached action has no ref; its identity is found again in a fresh capture.
-  await relay.send(1001, "Test.clicks");
-  const cachedHit = await relay.act(1001, [
-    { method: "click", elementHash: btnTarget.elementHash },
-  ]);
+  // ---- events: long-polled, gaps never silent ----
+  // Bounded: an iterator that skips what it should yield must fail here, not park for good.
+  const within = (it, ms = 2000) =>
+    Promise.race([it.next().then((r) => r.value), wait(ms).then(() => "(nothing)")]);
+  const iter = shop.events()[Symbol.asyncIterator]();
+  const first = await within(iter);
+  chk(
+    "events() over a ring that overflowed yields a truncated gap first",
+    JSON.stringify(first),
+    '{"gap":"truncated"}',
+  );
+  for (let held = 0; held < 4; held++) await within(iter);
+  setTimeout(() => shop.do({ cmd: "cdp", method: "Test.dirty", params: {} }), 150);
+  const t0 = Date.now();
+  const next = await within(iter);
+  chk(
+    `...then parks until the next event arrives (${Date.now() - t0}ms; sent at 150ms)`,
+    `${next?.method} ${Date.now() - t0 >= 140}`,
+    "Page.loadEventFired true",
+  );
+  const reset = shop.events({ cursor: "otherboot.1.1" })[Symbol.asyncIterator]();
+  chk(
+    "a cursor from another daemon boot yields a reset gap",
+    JSON.stringify(await within(reset)),
+    '{"gap":"reset"}',
+  );
+
+  // ---- open, tab(/re/, {open}), status().attached ----
+  const opened = await b.open("https://example.com/probe");
+  chk("open() returns the new tab, loaded", opened.info.url, "https://example.com/probe");
+  chk("tab(/re/) finds the open one", (await b.tab(/example\.com\/probe/)).handle, opened.handle);
+  const viaOpen = await b.tab(/example\.com\/elsewhere/, { open: "https://example.com/elsewhere" });
+  chk(
+    "tab(/re/, {open}) opens a tab when none matches",
+    viaOpen.info.url,
+    "https://example.com/elsewhere",
+  );
+  chk(
+    "status() lists the tabs the daemon attached",
+    (await b.status()).browsers[0].attached.includes(opened.handle),
+    true,
+  );
+  await opened.do({ cmd: "close" });
+  await viaOpen.do({ cmd: "close" });
+  const closed = await rejection("a closed tab", opened.do({ cmd: "get", what: "title" }));
+  chk("...is UNKNOWN_TAB", closed.code, "UNKNOWN_TAB");
+
+  // ---- L3 (POST /act until U8): heal by identity, the agent loop ----
+  await shop.snap();
+  const [clicked] = await act(shop, [{ ref: "e4", method: "click" }]);
+  chk("act by ref clicks and names its target", `${clicked.ok} ${clicked.target?.ref}`, "true e4");
+  const btn = clicked.target;
+  await shop.do({ cmd: "cdp", method: "Test.clicks" });
+  const [cached] = await act(shop, [{ method: "click", elementHash: btn.elementHash }]);
   chk(
     "a cached elementHash with one match acts without healing",
-    cachedHit[0].ok === true && cachedHit[0].healed === undefined,
+    cached.ok === true && cached.healed === undefined,
     true,
   );
   chk(
     "...on that element",
-    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
+    JSON.stringify((await shop.do({ cmd: "cdp", method: "Test.clicks" })).result.clicks),
     '["add-cart"]',
   );
-
-  const fuzzy = await relay.act(1001, [
-    { method: "click", elementHash: "0000000000000000", fingerprint: btnTarget.fingerprint },
-  ]);
-  chk("a lost elementHash heals via the fuzzy fingerprint", fuzzy[0].ok, true);
-  chk("...marked healMethod fuzzy", fuzzy[0].healMethod, "fuzzy");
-  chk(
-    "...returns relocated identity for cache migration",
-    typeof fuzzy[0].relocated?.elementHash === "string",
-    true,
-  );
-
-  const lost = await relay.act(1001, [{ method: "click", elementHash: "0000000000000000" }]);
-  chk("missing element reports needsInference", lost[0].needsInference, true);
-  chk("...and fails", lost[0].ok, false);
-
-  // /act answers one entry per requested action, in order, until one fails.
-  await relay.snapshot(1001);
-  await relay.send(1001, "Test.clicks");
-  const cutShort = await relay.act(1001, [
-    { method: "click", elementHash: "0000000000000000" },
-    { ref: "e4", method: "hover" },
+  const [fuzzy] = await act(shop, [
+    { method: "click", elementHash: "0000000000000000", fingerprint: btn.fingerprint },
   ]);
   chk(
-    "an action after a needsInference break gets a skipped entry",
-    cutShort.length === 2 && cutShort[0].needsInference && cutShort[1].skipped === true,
-    true,
+    "a lost elementHash heals by the fuzzy fingerprint",
+    `${fuzzy.ok} ${fuzzy.healMethod}`,
+    "true fuzzy",
   );
   chk(
-    "...and is never dispatched",
-    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
-    "[]",
+    "...with the relocated identity for the cache",
+    typeof fuzzy.relocated?.elementHash,
+    "string",
   );
-
-  // A redesign moved the element: a cached identity follows it, a ref never does.
-  await relay.send(1001, "Test.page", { name: "shifted" });
-  const moved = await relay.act(1001, [{ method: "click", elementHash: btnTarget.elementHash }]);
-  chk(
-    "a cached identity still finds its element after the page shifted",
-    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
-    '["add-cart"]',
-  );
-  chk("...as the ref the capture gave it", moved[0].target?.ref, "e4");
-  await relay.send(1001, "Test.page", { name: "base" });
-
-  // Twins share an elementHash, so a cached identity must not just take the first.
-  await relay.send(1001, "Test.page", { name: "twins" });
-  await relay.snapshot(1001);
-  await relay.send(1001, "Test.clicks");
+  const [lost] = await act(shop, [{ method: "click", elementHash: "0000000000000000" }]);
+  chk("a missing element asks for inference", `${lost.ok} ${lost.needsInference}`, "false true");
+  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "twins" } });
+  await shop.snap();
+  await shop.do({ cmd: "cdp", method: "Test.clicks" });
   const twins = (
-    await relay.act(1001, [
+    await act(shop, [
       { ref: "e7", method: "hover" },
       { ref: "e8", method: "hover" },
     ])
   ).map((r) => r.target);
   chk("twins share an elementHash", twins[0].elementHash, twins[1].elementHash);
-  const twinAct = await relay.act(1001, [
+  const [twinAct] = await act(shop, [
     { method: "click", elementHash: twins[0].elementHash, fingerprint: twins[0].fingerprint },
   ]);
-  chk("a cached identity among twins defers to inference", twinAct[0].needsInference, true);
+  chk("a cached identity among twins defers to inference", twinAct.needsInference, true);
   chk(
-    "...and clicks neither twin",
-    JSON.stringify((await relay.send(1001, "Test.clicks")).clicks),
+    "...and clicks neither",
+    JSON.stringify((await shop.do({ cmd: "cdp", method: "Test.clicks" })).result.clicks),
     "[]",
   );
-  await relay.send(1001, "Test.page", { name: "base" });
+  await shop.do({ cmd: "cdp", method: "Test.page", params: { name: "base" } });
+  const unseen = await rejection(
+    "act on a ref no snapshot showed",
+    act(shop, [{ ref: "e999", method: "click" }]),
+  );
+  chk(
+    "...404 UNKNOWN_REF, nothing run before it",
+    `${unseen.status} ${unseen.code} ${JSON.stringify(unseen.results)}`,
+    "404 UNKNOWN_REF []",
+  );
 
-  // A ref means something only in the document that showed it.
-  await relay.snapshot(1001);
-  await relay.send(1001, "Test.navigate");
-  await wait(100);
-  for (const [name, ref, want] of [
-    ["act on a ref from before a navigation", "e4", "409 STALE_REF"],
-    ["act on a ref no snapshot showed", "e999", "404 UNKNOWN_REF"],
-  ]) {
-    try {
-      await relay.act(1001, [{ ref, method: "click" }]);
-      chk(`${name} throws`, false, true);
-    } catch (e) {
-      chk(`${name} is ${want}`, `${e.status} ${e.code}`, want);
-      chk(`...with no action run before it`, JSON.stringify(e.results), "[]");
-    }
-  }
-  await relay.snapshot(1001);
-  await relay.send(1001, "Test.cover", { on: true });
-  try {
-    await relay.act(1001, [{ ref: "e4", method: "click" }]);
-    chk("act on a covered element throws", false, true);
-  } catch (e) {
-    chk(
-      "act on a covered element is NOT_INTERACTABLE, retriable",
-      `${e.code} ${e.retriable}`,
-      "NOT_INTERACTABLE true",
-    );
-  }
-  await relay.send(1001, "Test.cover", { on: false });
-
-  try {
-    await relay.act(1001, [
-      { ref: "e4", method: "click" },
-      { ref: "e4", method: "dragAndDrop" },
-    ]);
-    chk("a batch naming an unknown method is rejected whole", false, true);
-  } catch (e) {
-    chk("a batch naming an unknown method is rejected whole", e.status, 400);
-    chk("...code BAD_REQUEST", e.code, "BAD_REQUEST");
-  }
-
-  // ---- orchestrator: 注入 llm + cache 的自维护循环 ----
   let inferCalls = 0;
-  const llm = {
-    infer: () => {
-      inferCalls++;
-      return [{ ref: "e4", method: "click" }];
-    },
-  };
   const store = new Map();
-  const cache = {
-    get: (k) => store.get(k) ?? null,
-    set: (k, v) => void store.set(k, v),
-  };
-  const agent = relay.agent({ llm, cache });
-
-  // 首次：未命中 → 快照 + 推理 + 执行 + 写回缓存。
-  const a1 = await agent.do(1001, "点那个按钮");
-  chk("agent first run: reinferred", a1.reinferred, true);
-  chk("agent first run: not from cache", a1.fromCache, false);
-  chk("agent first run: ok", a1.ok, true);
-  chk("agent first run: llm called once", inferCalls, 1);
-  chk("agent first run: cache written", store.size, 1);
-
-  // 再次：命中缓存 → 重放（零 LLM；缓存里存的是身份，不是 ref）。
-  const a2 = await agent.do(1001, "点那个按钮");
-  chk("agent second run: from cache", a2.fromCache, true);
-  chk("agent second run: not reinferred", a2.reinferred, false);
-  chk("agent second run: ok", a2.ok, true);
-  chk("agent second run: llm NOT called again", inferCalls, 1);
-
-  // ---- errors carry codes, not prose ----
-  try {
-    await relay.eval(9999, "1");
-    chk("a tab the browser does not have throws", false, true);
-  } catch (e) {
-    chk("...RelayError", e instanceof RelayError, true);
-    chk("...code UNKNOWN_TAB", e.code, "UNKNOWN_TAB");
-    chk("...not retriable", e.retriable, false);
-  }
-  try {
-    await relay.eval(1001, "THROW");
-    chk("page exception throws", false, true);
-  } catch (e) {
-    chk("...PageJsError, not RelayError", e instanceof PageJsError, true);
-    chk("...not a connection failure", isRelayConnectionFailure(e), false);
-  }
-  try {
-    await relay.send(1001, "Bogus.enable");
-    chk("a CDP method Chrome refuses throws", false, true);
-  } catch (e) {
-    chk(
-      "...RelayError CDP_ERROR, HTTP 422, not retriable",
-      `${e instanceof RelayError} ${e.code} ${e.status} ${e.retriable}`,
-      "true CDP_ERROR 422 false",
-    );
-    chkc("...the message names the method", e.message, "Bogus.enable");
-  }
-  try {
-    await relay.send(1001, "Test.noReply", {}, { timeoutMs: 200 });
-    chk("per-command timeout fires", false, true);
-  } catch (e) {
-    chk("...code TIMEOUT", e.code, "TIMEOUT");
-    chk("...marked retriable", e.retriable, true);
-    chkc("...names the budget it used, not the daemon default", e.message, "200ms");
-    chk("...classified as a connection failure", isRelayConnectionFailure(e), true);
-  }
-  // ---- L1 ergonomics: network capture + waits (single browser, tab 1001) ----
-  await relay.send(1001, "Test.page", { name: "settle" });
-  const fetchClick = () =>
-    relay.send(1001, "Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x: 168,
-      y: 178,
-      button: "left",
-      clickCount: 1,
-    });
-  setTimeout(fetchClick, 100);
-  const t0 = Date.now();
-  const resp = await relay.waitForResponse(1001, /\/api\/mock\//, { timeoutMs: 3000 });
-  chk("waitForResponse matches the next api url", /\/api\/mock\//.test(resp.url), true);
-  chk("...after it happened (click at 100ms, 80ms fetch)", Date.now() - t0 >= 170, true);
-  chk("...carries status", resp.status, 200);
-  chk("...body parsed as json", resp.json?.code, 0);
-  try {
-    await relay.waitForResponse(1001, /never-requested/, { timeoutMs: 200 });
-    chk("waitForResponse with none throws", false, true);
-  } catch (e) {
-    chk(
-      "waitForResponse with none: RelayError WAIT_TIMEOUT, retriable",
-      `${e.code} ${e.retriable}`,
-      "WAIT_TIMEOUT true",
-    );
-  }
-
-  const captured = await relay.captureResponses(1001, /\/api\/mock\//, { timeoutMs: 3000 });
-  chk(
-    "captureResponses collects the matching calls since the attach, with bodies",
-    captured.length === 2 && captured.every((c) => c.json?.code === 0 && c.status === 200),
-    true,
-  );
-  await relay.send(1001, "Test.page", { name: "base" });
-
-  chk(
-    "waitForSelector resolves",
-    await relay.waitForSelector(1001, ".price", { timeoutMs: 2000 }),
-    true,
-  );
-
-  chk(
-    "settled() goes quiet after the burst",
-    (await relay.settled(1001, { timeoutMs: 3000 })).quiet,
-    true,
-  );
-
-  // ---- withTab: attach, run, and detach only what it attached ----
-  let gotTab = 0;
-  await relay.withTab(1001, async (t) => {
-    gotTab = t.tabId;
+  const agent = new BooeyAgent(shop, {
+    llm: {
+      infer: () => {
+        inferCalls++;
+        return [{ ref: "e4", method: "click" }];
+      },
+    },
+    cache: { get: (k) => store.get(k) ?? null, set: (k, v) => void store.set(k, v) },
   });
-  chk("withTab passes the tab to fn", gotTab, 1001);
-  chk("withTab leaves a pre-attached tab attached", (await relay.page(1001)).attached, true);
+  const a1 = await agent.do("点那个按钮");
+  chk(
+    "agent first run: snapshot + llm + act, cache written",
+    `${a1.reinferred} ${a1.ok} ${inferCalls} ${store.size}`,
+    "true true 1 1",
+  );
+  const a2 = await agent.do("点那个按钮");
+  chk(
+    "agent second run: replayed from cache, llm not called",
+    `${a2.fromCache} ${a2.ok} ${inferCalls}`,
+    "true true 1",
+  );
 
-  await relay.detach(1001);
-  await relay.withTab(1001, async () => {});
-  chk("withTab detaches a tab it attached itself", (await relay.page(1001)).attached, false);
-
-  const twoBrowsers = new RelayClient({ base: `http://127.0.0.1:${PORT}` });
+  // ---- two browsers: a browser-less open is ambiguous ----
   spawnNode(["daemon/test-mock-ext.ts", String(PORT), "browser-B", "shopee-B"]);
-  await pollUntil(async () => (await twoBrowsers.browsers()).length === 2);
-  try {
-    await twoBrowsers.tabs();
-    chk("ambiguous selector throws", false, true);
-  } catch (e) {
-    chk("...code AMBIGUOUS_BROWSER", e.code, "AMBIGUOUS_BROWSER");
-  }
-  const dead = new RelayClient({ base: "http://127.0.0.1:9", timeoutMs: 500 });
-  try {
-    await dead.browsers();
-    chk("unreachable daemon throws", false, true);
-  } catch (e) {
-    chk("...code UNREACHABLE", e.code, "UNREACHABLE");
-    chk("...retriable", e.retriable, true);
-  }
+  await pollUntil(async () => (await b.status()).browsers.length === 2);
+  const anyBrowser = booey({ port: PORT, autoStart: false });
+  const amb = await rejection(
+    "open with two browsers and none named",
+    anyBrowser.open("https://example.com/"),
+  );
+  chk("...AMBIGUOUS_BROWSER", amb.code, "AMBIGUOUS_BROWSER");
+  chk(
+    "tabs() with none named lists every browser's",
+    new Set((await anyBrowser.tabs()).map((t) => t.browser)).size,
+    2,
+  );
+
+  // ---- the daemon process: unreachable, auto-start, reuse ----
+  const deadPort = await freePort();
+  const down = await rejection(
+    "autoStart off and nothing on the port",
+    booey({ port: deadPort, autoStart: false }).status(),
+  );
+  chk("...UNREACHABLE, retriable", `${down.code} ${down.retriable}`, "UNREACHABLE true");
+  chk("...and nothing was started", existsSync(daemonFiles(deadPort).pid), false);
+
+  autoPort = await freePort();
+  process.env.BOOEY_FIRST_BROWSER_MS = "600";
+  const files = daemonFiles(autoPort);
+  const auto = booey({ port: autoPort });
+  const tNone = Date.now();
+  const none = await auto.run("tabs");
+  const noneMs = Date.now() - tNone;
+  chk("auto-start: the first call starts a daemon on the port", existsSync(files.pid), true);
+  const pid = Number(readFileSync(files.pid, "utf8"));
+  chk("...which writes its own pid file once it listens", alive(pid), true);
+  chk(
+    `...and waits for a first browser, then says what to do (${noneMs}ms; bound 600ms)`,
+    `${none.steps[0].error?.code} ${noneMs >= 550}`,
+    "NO_BROWSER true",
+  );
+  chkc("...naming the fix", none.steps[0].error?.error, "load the extension");
+  const boot = (await auto.status()).boot;
+  spawnNode(["daemon/test-mock-ext.ts", String(autoPort), "browser-C", "auto-C"]);
+  await pollUntil(async () => (await auto.status()).browsers.length === 1);
+  chk("...the started daemon serves the browser that joins it", (await auto.run("tabs")).ok, true);
+  const again = booey({ port: autoPort });
+  chk(
+    "a second client on the port reuses the daemon (same boot)",
+    (await again.status()).boot,
+    boot,
+  );
+  chk("...and the same process", Number(readFileSync(files.pid, "utf8")), pid);
+  chk(
+    "...which started once",
+    readFileSync(files.log, "utf8")
+      .split("\n")
+      .filter((l) => l.includes(`daemon up :${autoPort}`)).length,
+    1,
+  );
+  await fetch(`http://127.0.0.1:${autoPort}/shutdown`, { method: "POST" });
+  chk(
+    "shutdown: the daemon exits and takes its pid file",
+    !!(await pollUntil(() => !alive(pid) && !existsSync(files.pid))),
+    true,
+  );
 
   console.log(`\n===== CLIENT PASS=${pass} FAIL=${fail} =====`);
 } catch (e) {
-  console.log("HARNESS ERROR:", e.message);
+  console.log("HARNESS ERROR:", e.stack || e.message);
   fail++;
 } finally {
   cleanup();
+  if (autoPort)
+    await fetch(`http://127.0.0.1:${autoPort}/shutdown`, { method: "POST" }).catch(() => {});
   await wait(100);
   process.exit(fail ? 1 : 0);
 }

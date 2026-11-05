@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { REST_COMMANDS } from "../daemon/run/ast.ts";
 import { COMMAND_SPECS } from "../daemon/run/commands.ts";
 import { checkTabs, formatStep, helpText, parseScript, parseSteps } from "../daemon/run/parse.ts";
 
@@ -238,4 +239,12 @@ test("net lists or prints one body; its flags do not mix", () => {
   assert.match(errs[1]!.message, /--filter and --bodies go with net, not net body/);
   assert.match(errs[2]!.message, /bad regex/);
   assert.match(errs[3]!.message, /want body, got bodies/);
+});
+
+test("REST_COMMANDS (the CLI's one-line sugar reads it) is exactly the commands with a rest arg", () => {
+  const rest = Object.entries(COMMAND_SPECS)
+    .filter(([, spec]) => spec.args.some((a) => a.kind === "rest"))
+    .map(([cmd]) => cmd)
+    .sort();
+  assert.deepEqual(rest, [...REST_COMMANDS].sort());
 });

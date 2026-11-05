@@ -2,8 +2,11 @@
 // 协议行为由 integration/client 套件覆盖，这里只盯「可内嵌」这条路径的生命周期。
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { createDaemon } from "../daemon/create.ts";
+import type { Status } from "../daemon/run/ast.ts";
+import { PROTOCOL_VERSION } from "../daemon/wire.ts";
 
 const silent = () => {};
 
@@ -24,10 +27,11 @@ test("createDaemon starts, serves /status, and close() frees the port", async ()
 
     const res = await fetch(`http://127.0.0.1:${port}/status`);
     assert.equal(res.status, 200);
-    const body = (await res.json()) as { port: number; version: number; browserCount: number };
+    const body = (await res.json()) as Status;
     assert.equal(body.port, port);
-    assert.equal(typeof body.version, "number");
-    assert.equal(body.browserCount, 0);
+    assert.equal(body.protocol, PROTOCOL_VERSION);
+    assert.equal(body.version, JSON.parse(readFileSync("package.json", "utf8")).version);
+    assert.deepEqual(body.browsers, []);
   } finally {
     await d.close();
   }

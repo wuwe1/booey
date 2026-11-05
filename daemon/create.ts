@@ -17,12 +17,16 @@
 // non-2xx; a success is 200. A command that needs the debugger attaches on first
 // use; there is no attach-before-send step.
 
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { type ActTab, act } from "./act.ts";
 import { ACTIONABLE_MS, EVENTS_WAIT_MAX_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
 import { BooeyError } from "./errors.ts";
 import { parseCursor, readEvents } from "./events.ts";
+import type { Status } from "./run/ast.ts";
 import { runRequest } from "./run/run.ts";
 import { type Browser, Registry, type SnapshotOpts, type Tab } from "./state.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./wire.ts";
@@ -51,6 +55,20 @@ export interface Daemon {
   close(): Promise<void>;
 }
 
+/** The package's version: package.json sits one level up in the repo, two in dist/. */
+const PACKAGE_VERSION = (() => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const file = [
+    resolve(here, "..", "package.json"),
+    resolve(here, "..", "..", "package.json"),
+  ].find(existsSync);
+  try {
+    return String(JSON.parse(readFileSync(file ?? "", "utf8")).version);
+  } catch {
+    return "unknown";
+  }
+})();
+
 function defaultLog(...args: any[]): void {
   console.error(`[booey ${new Date().toISOString()}]`, ...args);
 }
@@ -64,6 +82,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const host = opts.host ?? "127.0.0.1";
   const log = opts.log ?? defaultLog;
   const registry = new Registry(log);
+  let boundPort = port;
 
   // ---- http helpers ----
 
@@ -150,13 +169,20 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     };
   }
 
-  function statusSnapshot() {
-    const browsers = registry.list();
+  function status(): Status {
     return {
-      port,
-      version: PROTOCOL_VERSION,
-      browserCount: browsers.length,
-      browsers,
+      version: PACKAGE_VERSION,
+      protocol: PROTOCOL_VERSION,
+      port: boundPort,
+      boot: registry.boot,
+      browsers: [...registry.browsers.values()].map((b) => ({
+        id: b.id,
+        label: b.label,
+        connected: b.connected,
+        tabs: b.tabs.size,
+        attached: [...b.tabs.values()].filter((t) => t.attachment).map((t) => t.handle),
+        stats: b.info().stats,
+      })),
     };
   }
 
@@ -170,7 +196,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     // Endpoints that don't target a specific browser.
     if (method === "GET" && path === "/browsers")
       return sendJson(res, 200, { browsers: registry.list() });
-    if (method === "GET" && path === "/status") return sendJson(res, 200, statusSnapshot());
+    if (method === "GET" && path === "/status") return sendJson(res, 200, status());
     if (method === "POST" && path === "/shutdown") {
       sendJson(res, 200, { ok: true });
       // Let the response flush first. The standalone entry exits the process; the
@@ -190,7 +216,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       return sendJson(res, 200, { tabs: await b.listTabs(q.get("fresh") !== "0") });
     }
     if (method === "GET" && path === "/events") {
-      const tab = await tabQ();
+      const tab = await registry.tab(q.get("browser"), q.get("tab") ?? q.get("tabId"));
       const filter = q.get("filter");
       const raw = q.get("cursor");
       const cursor = raw ? parseCursor(raw) : null;
@@ -284,7 +310,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       if (path === "/act") {
         if (!Array.isArray(body.actions))
           throw new BooeyError("BAD_REQUEST", "actions must be an array");
-        const tab = actTab(await tabB());
+        const tab = actTab(await registry.tab(body.browser, body.tab ?? body.tabId));
         return sendJson(res, 200, { ok: true, result: { results: await act(tab, body.actions) } });
       }
     }
@@ -383,7 +409,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       // Report the actual bound port — matters when the caller passed 0 (pick any
       // free port), which an embedder reasonably might.
       const addr = httpServer.address();
-      const boundPort = addr && typeof addr === "object" ? addr.port : port;
+      boundPort = addr && typeof addr === "object" ? addr.port : port;
       log(`daemon up :${boundPort} (ws path /ext), protocol v${PROTOCOL_VERSION}`);
       resolve({ registry, httpServer, wss, port: boundPort, close });
     });

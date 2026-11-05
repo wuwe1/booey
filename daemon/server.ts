@@ -5,6 +5,7 @@
 // failure, and a /shutdown that exits. All the daemon itself lives in create.ts
 // so it can also be embedded in another process (import { createDaemon }).
 
+import { rmSync, writeFileSync } from "node:fs";
 import { createDaemon } from "./create.ts";
 import { DEFAULT_PORT } from "./wire.ts";
 
@@ -24,6 +25,11 @@ try {
   }
   throw e;
 }
+
+// Written once the port is ours, so a start that lost a race never claims it.
+const pidFile = `/tmp/booey-${daemon.port}.pid`;
+writeFileSync(pidFile, `${process.pid}\n`);
+process.on("exit", () => rmSync(pidFile, { force: true }));
 
 const shutdown = () => void daemon.close().then(() => process.exit(0));
 process.on("SIGINT", shutdown);

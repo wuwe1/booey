@@ -3,8 +3,16 @@
 // into steps and steps back into text, exec.ts runs them.
 
 import type { ErrorBody } from "../errors.ts";
+import type { NetRecord } from "../events.ts";
 import type { Ref } from "../page/refs.ts";
-import type { TabHandle } from "../state.ts";
+import type { SettleReceipt } from "../page/settle.ts";
+
+/**
+ * A tab's daemon-issued address: unique across browsers, alive as long as the
+ * tab and the daemon. Defined here, not in state.ts, so the client's types
+ * never reach the `ws` types.
+ */
+export type TabHandle = `t${number}`;
 
 /** An action's settle: a cap in ms, or false for `--no-settle`. Absent: the default cap. */
 export type SettleFlags = { settle?: number | false };
@@ -60,6 +68,9 @@ export type Step =
 export type StepCmd = Step["cmd"];
 export type StepOf<K extends StepCmd> = Extract<Step, { cmd: K }>;
 
+/** Commands whose last argument takes the rest of the line verbatim. */
+export const REST_COMMANDS: ReadonlySet<StepCmd> = new Set<StepCmd>(["eval", "cdp"]);
+
 export interface ParseError {
   line: number;
   col: number;
@@ -76,6 +87,73 @@ export interface TabSummary {
   status: "loading" | "complete" | "unloaded";
   attached: boolean;
 }
+
+/** What an action reports. */
+export interface ActReceipt {
+  target?: { ref: string; tag: string; role: string; name: string };
+  /** null with --no-settle. */
+  settle: SettleReceipt | null;
+  /** Whether the document changed without a navigation; null when unknown or it navigated. */
+  dom: boolean | null;
+}
+
+/** A budget cut: how many lines were left out, and how to see them. */
+export type Cut = { lines: number; hint: string } | null;
+
+/** A response body as a step reports it: cut to `max`, the cut said. */
+export interface ResponseBody {
+  body: string | null;
+  base64: boolean;
+  cut: boolean;
+  json?: unknown;
+  /** Why there is no body (Chrome evicted it, or the request had none). */
+  error?: string;
+}
+
+/** Each command's structured result: what `do()` resolves with, and `result` in a StepOutcome. */
+export interface StepResults {
+  browsers: { browsers: Array<{ id: string; label: string; connected: boolean; tabs: number }> };
+  tabs: { tabs: TabSummary[] };
+  tab: { tab: TabSummary; opened: boolean; loadMs?: number | null };
+  open: { tab: TabSummary; loadMs: number | null };
+  close: { closed: TabHandle };
+  goto: ActReceipt;
+  back: ActReceipt;
+  forward: ActReceipt;
+  reload: ActReceipt;
+  snap: { text: string; cut: Cut; url: string; title: string };
+  find: { text: string; refs: number; cut: Cut };
+  get: { value: string | null; cut: boolean };
+  click: ActReceipt;
+  hover: ActReceipt;
+  fill: ActReceipt;
+  type: ActReceipt;
+  press: ActReceipt;
+  select: ActReceipt;
+  check: ActReceipt;
+  uncheck: ActReceipt;
+  scroll: ActReceipt;
+  dialog: ActReceipt & { type: string; message: string };
+  wait: { ms: number; url?: string; response?: NetRecord & ResponseBody };
+  net:
+    | { records: Array<NetRecord & Partial<ResponseBody>>; cut: boolean; dropped: number }
+    | NetBodyResult;
+  eval: { value: unknown; cut: boolean };
+  shot: { path: string; w: number; h: number };
+  events: { extra: string[]; failed: Array<{ domain: string; message: string }> };
+  cdp: { result: unknown };
+  detach: Record<string, never>;
+}
+
+/** `net body <requestId>`. */
+export type NetBodyResult = { requestId: string } & ResponseBody;
+
+/** The result of one step, narrowed by its shape (`net body` vs `net`). */
+export type ResultOf<S extends Step> = S extends { cmd: "net"; body: string }
+  ? NetBodyResult
+  : S extends { cmd: "net" }
+    ? Exclude<StepResults["net"], NetBodyResult>
+    : StepResults[S["cmd"]];
 
 export type StepOutcome =
   | { i: number; line: number; cmd: StepCmd; ok: true; ms: number; result: unknown }
@@ -100,4 +178,23 @@ export interface RunRequest {
   steps?: unknown[];
   timeoutMs?: number;
   maxOut?: number;
+}
+
+/** GET /status. */
+export interface Status {
+  /** The package version. */
+  version: string;
+  protocol: number;
+  port: number;
+  /** Random per daemon start; a different boot means every handle and cursor is void. */
+  boot: string;
+  browsers: Array<{
+    id: string;
+    label: string;
+    /** false while its link is down (its state waits out a grace period). */
+    connected: boolean;
+    tabs: number;
+    attached: TabHandle[];
+    stats: { matchedEvents: number; filteredEvents: number; droppedEvents: number } | null;
+  }>;
 }

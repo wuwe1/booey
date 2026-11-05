@@ -10,8 +10,7 @@
 
 import { expandSelector, isBaseSelector } from "../config.ts";
 import type { Ref } from "../page/refs.ts";
-import type { TabHandle } from "../state.ts";
-import type { StepCmd, StepOf } from "./ast.ts";
+import type { StepCmd, StepOf, TabHandle } from "./ast.ts";
 
 /**
  * A positional's kind. `rest` takes the rest of the line verbatim (no quoting,

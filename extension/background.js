@@ -32,7 +32,8 @@
 
 importScripts("wire.gen.js", "port.js"); // the wire constants + filter + classifier; resolvePort
 const RECONNECT_BASE_MS = 1_000;
-const RECONNECT_MAX_MS = 15_000;
+// Short, because the CLI starts a daemon on first use and waits for the browsers to dial in.
+const RECONNECT_MAX_MS = 5_000;
 const TABS_CHANGED_DEBOUNCE_MS = 150;
 const WS_BUFFER_LIMIT_BYTES = 4 * 1024 * 1024; // above this, shed events (never responses)
 

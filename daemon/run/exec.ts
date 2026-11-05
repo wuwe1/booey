@@ -28,8 +28,18 @@ import {
 } from "../page/settle.ts";
 import { responseMiss, responseSince, textWaitExpr, until, WAIT_FN } from "../page/wait.ts";
 import type { Lease, Order } from "../sched.ts";
-import type { Attachment, Registry, Tab, TabHandle } from "../state.ts";
-import type { SettleFlags, StepCmd, StepOf, TabSummary, WaitCond } from "./ast.ts";
+import { type Attachment, noBrowser, type Registry, type Tab } from "../state.ts";
+import type {
+  ActReceipt,
+  ResponseBody,
+  SettleFlags,
+  StepCmd,
+  StepOf,
+  StepResults,
+  TabHandle,
+  TabSummary,
+  WaitCond,
+} from "./ast.ts";
 
 export interface Ctx {
   registry: Registry;
@@ -45,21 +55,12 @@ export interface Ctx {
 }
 
 /** One step's outcome: the structured result, and what the transcript prints for it. */
-export interface Done {
-  result: unknown;
+export interface Done<R = unknown> {
+  result: R;
   /** After the echoed command on the ✓ line. */
   note?: string;
   /** Indented lines under it. */
   body?: string;
-}
-
-/** What an action reports. */
-export interface ActReceipt {
-  target?: { ref: string; tag: string; role: string; name: string };
-  /** null with --no-settle. */
-  settle: SettleReceipt | null;
-  /** Whether the document changed without a navigation; null when unknown or it navigated. */
-  dom: boolean | null;
 }
 
 export function summary(tab: Tab): TabSummary {
@@ -191,7 +192,7 @@ async function act(
   ctx: Ctx,
   s: SettleFlags & { ref?: string },
   perform: (cdp: CdpCall, el: ResolvedRef | null) => Promise<void>,
-): Promise<Done> {
+): Promise<Done<ActReceipt>> {
   const tab = use(ctx);
   await tab.ready();
   const att = tab.attachment!;
@@ -236,7 +237,11 @@ async function history(cdp: CdpCall, delta: -1 | 1): Promise<void> {
   await cdp("Page.navigateToHistoryEntry", { entryId: entry.id });
 }
 
-async function setChecked(ctx: Ctx, s: StepOf<"check" | "uncheck">, on: boolean): Promise<Done> {
+async function setChecked(
+  ctx: Ctx,
+  s: StepOf<"check" | "uncheck">,
+  on: boolean,
+): Promise<Done<ActReceipt>> {
   const tab = use(ctx);
   await tab.ready();
   const el = tab.refs.resolve(s.ref, (t) => tab.sessionOf(t));
@@ -250,7 +255,7 @@ async function setChecked(ctx: Ctx, s: StepOf<"check" | "uncheck">, on: boolean)
       note: `already ${on ? "checked" : "unchecked"}`,
     };
   const done = await act(ctx, s, (cdp) => input.click(cdp, el, { waitMs: ACTIONABLE_MS }));
-  if ((done.result as ActReceipt).settle?.dialog) return done;
+  if (done.result.settle?.dialog) return done;
   if ((await read()) !== on)
     throw new BooeyError(
       "NOT_INTERACTABLE",
@@ -274,15 +279,7 @@ async function scrollPage(cdp: CdpCall, dir: "up" | "down", px: number | undefin
 
 // ---- waits ----
 
-/** A response body as a step reports it: cut to `max`, the cut said. */
-interface Body {
-  body: string | null;
-  base64: boolean;
-  cut: boolean;
-  json?: unknown;
-  /** Why there is no body (Chrome evicted it, or the request had none). */
-  error?: string;
-}
+type Body = ResponseBody;
 
 async function bodyOf(tab: Tab, lease: Ctx["lease"], rec: NetRecord, max: number): Promise<Body> {
   try {
@@ -409,7 +406,11 @@ interface WaitOpts {
   timeout: number;
   max: number;
 }
-type Wait<K extends WaitKind> = (ctx: Ctx, cond: CondOf<K>, o: WaitOpts) => Promise<Done>;
+type Wait<K extends WaitKind> = (
+  ctx: Ctx,
+  cond: CondOf<K>,
+  o: WaitOpts,
+) => Promise<Done<StepResults["wait"]>>;
 
 const timedOut = (message: string) => new BooeyError("WAIT_TIMEOUT", message);
 
@@ -541,7 +542,7 @@ async function openTab(
   url: string,
   browser: string | undefined,
   wait: boolean,
-): Promise<Done> {
+): Promise<Done<StepResults["open"]>> {
   const b = ctx.registry.resolve(browser ?? ctx.browser);
   const { tab: info } = await b.openTab(url);
   const tab = ctx.registry.handles.get(info.handle)!;
@@ -565,14 +566,14 @@ function tabLine(t: TabSummary): string {
 async function tabsOf(ctx: Ctx, browser: string | undefined): Promise<Tab[]> {
   const sel = browser ?? ctx.browser;
   const browsers = sel ? [ctx.registry.resolve(sel)] : ctx.registry.connected();
-  if (!browsers.length) throw new BooeyError("NO_BROWSER", "no browser connected");
+  if (!browsers.length) throw noBrowser();
   await Promise.all(browsers.map((b) => b.listTabs(true)));
   return browsers.flatMap((b) => [...b.tabs.values()]);
 }
 
 // ---- the table ----
 
-type Exec<K extends StepCmd> = (ctx: Ctx, s: StepOf<K>) => Promise<Done>;
+type Exec<K extends StepCmd> = (ctx: Ctx, s: StepOf<K>) => Promise<Done<StepResults[K]>>;
 
 export const EXEC: { [K in StepCmd]: Exec<K> } = {
   async browsers(ctx) {
@@ -619,7 +620,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
     if (!s.open)
       throw new BooeyError("UNKNOWN_TAB", `no tab matches /${s.url}/ (add --open <url>)`);
     const opened = await openTab(ctx, s.open, s.browser, true);
-    return { ...opened, result: { ...(opened.result as object), opened: true } };
+    return { ...opened, result: { ...opened.result, opened: true } };
   },
   open: (ctx, s) => openTab(ctx, s.url, s.browser, s.wait !== false),
   async close(ctx, s) {
@@ -719,10 +720,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
         ...(s.text === undefined ? {} : { promptText: s.text }),
       });
     });
-    return {
-      ...done,
-      result: { type: open.type, message: open.message, ...(done.result as object) },
-    };
+    return { ...done, result: { type: open.type, message: open.message, ...done.result } };
   },
   wait(ctx, s) {
     const t0 = Date.now();

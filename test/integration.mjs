@@ -315,26 +315,17 @@ try {
     "Network.responseReceived",
   );
 
-  // `net list --filter` filters requests by URL, which is what a caller means.
-  const netList = (...a) => JSON.parse(cli("net", "1001", "list", ...a, "--browser", "shopee-A"));
-  const byUrl = netList("--filter", "get_product_extensive");
-  chk(
-    "CLI net list --filter matches the request URL",
-    byUrl.requests.length === 1 && byUrl.requests[0].url.includes("get_product_extensive"),
-    true,
+  // One-line CLI sugar: `booey net --filter re -t t1` is `booey run -t t1 'net --filter re'`.
+  const hA = listA.find((t) => t.tabId === 1001).handle;
+  chkc(
+    "CLI sugar: booey net --filter lists the matching requests",
+    cli("net", "--filter", "get_product_extensive", "-t", hA),
+    "REQ-001 200 GET XHR https://seller.shopee.tw/api/v3/opt/mpsku/list/v2/get_product_extensive_info",
   );
   chk(
-    "...and drops requests whose URL does not match",
-    netList("--filter", "no-such-api").requests.length,
-    0,
-  );
-  const held = (await jget("/events?browser=shopee-A&tabId=1001")).body;
-  const sent = held.events.findLast((e) => e.method === "Network.requestWillBeSent");
-  const afterSent = `${held.cursor.split(".").slice(0, 2).join(".")}.${sent.seq}`;
-  chk(
-    "CLI net list takes the URL from the response when requestWillBeSent is not in view",
-    netList("--cursor", afterSent).requests[0]?.url,
-    "https://seller.shopee.tw/api/v3/opt/mpsku/list/v2/get_product_extensive_info",
+    "...and none for a filter nothing matches",
+    cli("net", "--filter", "no-such-api", "-t", hA).includes("REQ-"),
+    false,
   );
 
   // An event that lands for a tab nobody attached (a late one, after a detach)
@@ -410,8 +401,12 @@ try {
 
   // status
   const st = (await jget("/status")).body;
-  chk("status browserCount", st.browserCount, 2);
-  chk("status browsers carry subscriptions", typeof st.browsers[0].subscriptions, "object");
+  chk("status lists both browsers, connected", st.browsers.filter((x) => x.connected).length, 2);
+  chk(
+    "status names each browser's attached tabs by handle",
+    st.browsers.every((x) => x.attached.every((h) => /^t\d+$/.test(h))),
+    true,
+  );
 
   // ---- v3: message ids, per-tab lanes, give-up semantics ----
   const now = () => process.hrtime.bigint();
@@ -524,18 +519,14 @@ try {
   chk(`...promptly (${goneMs.toFixed(0)}ms, timeout would be 500)`, goneMs < 300, true);
   await jpost("/attach", { browser: "shopee-A", tabId: 1001 });
 
-  chk(
-    "status reports inflight count",
-    typeof (await jget("/status")).body.browsers[0].inflight,
-    "number",
-  );
   // The daemon↔ext message id is internal plumbing and must not reach a caller.
   chk(
     "send response carries no wire id",
     "id" in (await sendA(1001, "Runtime.evaluate", {})).body,
     false,
   );
-  chk("status version", (await jget("/status")).body.version, 8);
+  const ver = (await jget("/status")).body;
+  chk("status: protocol 8, package 4.0.0", `${ver.protocol} ${ver.version}`, "8 4.0.0");
 
   // ---- every failure is non-2xx, with a plain-string error and a code beside it ----
   const refused = await sendA(1001, "Bogus.enable", {});
@@ -1102,6 +1093,17 @@ try {
     cliExit("run", "-t", handleA, "click"),
     "2 booey: BAD_SCRIPT line 1 col 6",
   );
+  let parseErr = "";
+  try {
+    cli("run", "-t", handleA, "click");
+  } catch (e) {
+    parseErr = String(e.stderr);
+  }
+  chk(
+    "...printing the problem once",
+    parseErr.trim().split("\n").length === 1 && parseErr.includes("line 1 col 6"),
+    true,
+  );
   const ev = await run("events +console\nevents -console");
   chkc(
     "events +x adds an extra on top of the base",
@@ -1205,43 +1207,33 @@ try {
     404,
   );
 
-  // CLI layer
-  chkc("CLI eval A", cli("eval", "1001", "x", "--browser", "shopee-A"), "shopee-A (mock)");
-  chkc("CLI browsers lists B", cli("browsers"), "shopee-B");
-
-  // CLI L2/L3: snapshot prints the agent text; act clicks a ref it showed.
+  // CLI: one line of sugar per command; -t / -b / --json are the CLI's.
+  chkc("CLI sugar eval", cli("eval", "x", "-t", hA), '✓ eval x  "shopee-A (mock)"');
+  chkc("CLI sugar browsers lists B", cli("browsers"), "shopee-B");
+  chkc("CLI sugar snap prints the agent text", cli("snap", "-t", hA), 'e4 button "加入购物车"');
+  chkc("CLI sugar click acts on a ref the snap showed", cli("click", "e4", "-t", hA), "✓ click e4");
   chkc(
-    "CLI snapshot prints the agent text",
-    cli("snapshot", "1001", "--browser", "shopee-A"),
-    'e4 button "加入购物车"',
+    "CLI sugar quotes an argument with spaces",
+    cli("wait", "--gone", "no such text here", "-t", hA),
+    '✓ wait --gone "no such text here"  gone',
   );
-  chkc("CLI page shows the handle", cli("page", "1001", "--browser", "shopee-A"), '"handle":"t');
-  chkc("CLI act clicks by ref", cli("act", "1001", "e4 click", "--browser", "shopee-A"), "click");
-
-  const cliTab = JSON.parse(cli("open", "https://example.com/cli", "--browser", "shopee-A"));
-  chk("CLI open prints the new tab", cliTab.url, "https://example.com/cli");
-  chkc(
-    "CLI activate prints the tab",
-    cli("activate", String(cliTab.tabId), "--focus", "--browser", "shopee-A"),
-    `"tabId":${cliTab.tabId}`,
+  chk(
+    "CLI --json prints the RunResult",
+    JSON.parse(cli("get", "title", "-t", hA, "--json")).steps[0].result.value,
+    "shopee-A (mock)",
   );
-  chkc("CLI close", cli("close", String(cliTab.tabId), "--browser", "shopee-A"), '"ok":true');
-  chk("CLI close removed the tab", (await tabIdsA()).includes(cliTab.tabId), false);
-  chkc(
-    "CLI reload sends Page.reload",
-    cli("reload", "1001", "--browser", "shopee-A"),
-    "Page.reload",
+  const cliOpen = cli("open", "https://example.com/cli", "-b", "shopee-A");
+  const cliHandle = cliOpen.match(/ {2}(t\d+) {2}/)?.[1];
+  chkc("CLI sugar open prints the new tab's handle", cliOpen, "✓ open https://example.com/cli  t");
+  chkc("CLI sugar close", cli("close", cliHandle), `✓ close ${cliHandle}`);
+  chk(
+    "CLI close removed the tab",
+    (await jget("/tabs?browser=shopee-A")).body.tabs.some((t) => t.handle === cliHandle),
+    false,
   );
-  chkc(
-    "CLI back goes to the previous history entry",
-    cli("back", "1001", "--browser", "shopee-A"),
-    '"sawEntryId":11',
-  );
-  chkc(
-    "CLI forward goes to the next history entry",
-    cli("forward", "1001", "--browser", "shopee-A"),
-    '"sawEntryId":13',
-  );
+  chkc("CLI sugar reload", cli("reload", "-t", hA), "✓ reload");
+  chkc("CLI sugar back", cli("back", "-t", hA), "✓ back");
+  chkc("CLI sugar forward", cli("forward", "-t", hA), "✓ forward");
 
   // ---- reconnect: the Browser outlives its link, the Tab its attachment ----
   const page1001 = () => jget("/page?browser=shopee-A&tabId=1001").then((r) => r.body);

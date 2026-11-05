@@ -121,6 +121,7 @@ export async function runRequest(
     req.script !== undefined ? parseScript(req.script) : parseSteps(req.steps!);
   if ("errors" in parsed) throw badScript(parsed.errors);
   const { steps, lines } = parsed;
+  await registry.firstBrowser();
   const start = req.tab === undefined ? null : await registry.tab(req.browser, req.tab);
   const tabErrors = checkTabs(steps, lines, start !== null);
   if (tabErrors.length) throw badScript(tabErrors);

@@ -177,31 +177,86 @@ function v3({ lib, base, browser, rec, cli }) {
   };
 }
 
-/** Filled in when the v4 client lands (U7). Until then every op fails loudly. */
-function v4() {
-  const missing = (op) => () => {
-    throw new Error(`bench adapter v4: ${op} is not written yet`);
+/**
+ * v4: `booey()` and `/run`. A tab is a BooeyTab (its `.handle` is what the CLI
+ * takes). Attach is implicit, Network is always recorded, settle and waits are
+ * the daemon's, and cross-site frames are always reached.
+ */
+function v4({ lib, base, browser, rec, cli }) {
+  const b = lib.booey({ port: Number(new URL(base).port), autoStart: false, browser });
+  const ok = (r, what) => {
+    if (!r.ok) throw new Error(`${what} failed: ${r.text}`);
+    return r;
   };
-  const ops = [
-    "browsers",
-    "tabs",
-    "open",
-    "findTab",
-    "eval",
-    "settle",
-    "capture",
-    "screenshot",
-    "reachFrames",
-    "snapshot",
-    "click",
-    "detach",
-    "close",
-  ];
+  const onTab = (tab, steps, phase) =>
+    rec.time(phase, () => b.run(steps, { tab: tab.handle })).then((r) => ok(r, phase));
+  /** A snap step's body in a CLI transcript: the lines under the ✓, unindented. */
+  const cliSnapText = (out) =>
+    out
+      .split("\n")
+      .slice(1)
+      .filter((l) => !l.startsWith("-- "))
+      .map((l) => l.replace(/^ {2}/, ""))
+      .join("\n");
   return {
-    ...Object.fromEntries(ops.map((op) => [op, missing(op)])),
-    cli: Object.fromEntries(
-      ["open", "eval", "snapshot", "click"].map((op) => [op, missing(`cli.${op}`)]),
-    ),
+    browsers: async () => (await b.status()).browsers.filter((x) => x.connected),
+    tabs: async () => (await b.tabs()).map((t) => ({ tab: { handle: t.tab }, url: t.url })),
+    open: (url) => rec.time("open", () => b.open(url)),
+    findTab: (re) => rec.time("findTab", () => b.tab(re)),
+    async eval(tab, fn) {
+      const r = await onTab(tab, [{ cmd: "eval", js: `(${fn})()`, max: 50_000_000 }], "eval");
+      return r.steps[0].result.value;
+    },
+    async settle(tab) {
+      await onTab(tab, [{ cmd: "wait", cond: { idle: true } }], "settled");
+    },
+    async capture(tab, re, trigger) {
+      // One script, as an agent would write it: the trigger, the first matching
+      // response it caused, the rest of its burst, then every match with its body.
+      const r = await onTab(
+        tab,
+        [
+          { cmd: "eval", js: `(${trigger})()` },
+          { cmd: "wait", cond: { response: re.source } },
+          { cmd: "wait", cond: { idle: true } },
+          { cmd: "net", filter: re.source, bodies: true, max: 50_000_000 },
+        ],
+        "capture",
+      );
+      return r.steps[3].result.records.filter((x) => x.body != null);
+    },
+    async screenshot(tab) {
+      const r = await onTab(tab, [{ cmd: "shot" }], "screenshot");
+      return readFileSync(r.steps[0].result.path);
+    },
+    async reachFrames() {},
+    async snapshot(tab, phase = "snapshot") {
+      const r = await onTab(tab, [{ cmd: "snap" }], phase);
+      const text = r.steps[0].result.text;
+      return { text, nodes: undefined, refs: (role, name) => refsInText(text, role, name) };
+    },
+    async click(tab, ref) {
+      return (await onTab(tab, [{ cmd: "click", ref }], "act")).steps[0];
+    },
+    detach: (tab) => b.run([{ cmd: "detach" }], { tab: tab.handle }),
+    close: (tab) => b.run([{ cmd: "close" }], { tab: tab.handle }),
+    cli: {
+      async open(url) {
+        return { handle: JSON.parse(await cli(["open", url, "--json"])).tab.tab };
+      },
+      async eval(tab, expr) {
+        return JSON.parse(await cli(["eval", expr, "-t", tab.handle, "--json"])).steps[0].result
+          .value;
+      },
+      async snapshot(tab) {
+        const text = cliSnapText(await cli(["snap", "-t", tab.handle]));
+        return { text, nodes: undefined, refs: (role, name) => refsInText(text, role, name) };
+      },
+      async click(tab, ref) {
+        const r = JSON.parse(await cli(["click", ref, "-t", tab.handle, "--json"]));
+        return ok(r, "act").steps[0];
+      },
+    },
   };
 }
 
