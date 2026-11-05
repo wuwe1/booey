@@ -22,8 +22,9 @@
 //
 // Snap = { text, nodes, refs(role, name) -> ref[] }. A ref is whatever this
 // version's snapshot hands a caller to act on; scenarios only pass it back.
-// v3 spans two snapshot shapes (indexedText + selectorMap, then text + refs);
-// the adapter reads whichever the checkout answers.
+// v3 spans two snapshot shapes (indexedText + selectorMap, then text + refs) and
+// two /act shapes (by index, then by ref); the adapter reads whichever the
+// checkout answers and speaks whichever its /act takes.
 // `rec.time(phase, fn)` records a phase; each op names its own phases.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,17 +33,19 @@ const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** v3 before the one-tree snapshot printed `[12]<button …>name</button>`. */
 const INDEXED_TEXT = /^\s*\*?\[\d+\]</m;
-/** Since: `e52 button "Add to cart"`; a frame ref `f1e5` has no /act index. */
-const REF_LINE = /^\s*((?:f\d+)?e(\d+)) (\S+)(?: ("(?:[^"\\]|\\.)*"))?/gm;
+/** Since: `e52 button "Add to cart"`. */
+const REF_LINE = /^\s*((?:f\d+)?e\d+) (\S+)(?: ("(?:[^"\\]|\\.)*"))?/gm;
 
 function refsInText(text, role, name) {
   return [...text.matchAll(REF_LINE)]
-    .filter((m) => m[3] === role && JSON.parse(m[4] ?? '""').includes(name))
-    .map((m) => (m[1].startsWith("f") ? m[1] : Number(m[2])));
+    .filter((m) => m[2] === role && JSON.parse(m[3] ?? '""').includes(name))
+    .map((m) => m[1]);
 }
 
 function v3({ lib, base, browser, rec, cli }) {
   const relay = new lib.RelayClient({ base, browser });
+  // /act took {index} (the number in a main-frame ref) while snapshots were cached.
+  const byIndex = "snapshotRead" in lib.RelayClient.prototype;
   const tabOf = (info) => ({ tabId: info.tabId, attached: false });
   // v3 has attach-before-send: the first op on a tab pays for it, as a caller would.
   const ready = async (tab, opts) => {
@@ -73,10 +76,13 @@ function v3({ lib, base, browser, rec, cli }) {
           ].map((m) => Number(m[1]))
         : refsInText(text, role, name),
   });
-  const actIndex = (ref) => {
-    if (typeof ref !== "number")
+  /** One /act draft for a snapshot's ref, in the shape this checkout's /act takes. */
+  const draft = (ref) => {
+    if (typeof ref === "number") return { index: ref };
+    if (!byIndex) return { ref };
+    if (ref.startsWith("f"))
       throw new Error(`act failed: v3 /act has no index for frame ref ${ref}`);
-    return ref;
+    return { index: Number(ref.slice(1)) };
   };
   const cliTab = async (tab) => {
     if (tab.attached) return;
@@ -116,8 +122,8 @@ function v3({ lib, base, browser, rec, cli }) {
     },
     async click(tab, ref) {
       await ready(tab);
-      const index = actIndex(ref);
-      const acted = await rec.time("act", () => relay.act(tab.tabId, [{ index, method: "click" }]));
+      const action = { ...draft(ref), method: "click" };
+      const acted = await rec.time("act", () => relay.act(tab.tabId, [action]));
       if (!acted[0]?.ok) throw new Error(`act failed: ${JSON.stringify(acted)}`);
       return acted[0];
     },
@@ -135,7 +141,10 @@ function v3({ lib, base, browser, rec, cli }) {
       },
       async click(tab, ref) {
         await cliTab(tab);
-        const acted = JSON.parse(await cli(["act", String(tab.tabId), `${actIndex(ref)} click`]));
+        const d = draft(ref);
+        const acted = JSON.parse(
+          await cli(["act", String(tab.tabId), `${d.ref ?? d.index} click`]),
+        );
         if (!acted[0]?.ok) throw new Error(`act failed: ${JSON.stringify(acted)}`);
         return acted[0];
       },

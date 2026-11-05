@@ -586,7 +586,6 @@ const SCENARIOS = [
     name: "S7",
     what: "identical buttons, snapshot, a twin inserted before the target, click the target",
     modes: ["real"],
-    knownFail: { 3: /clicked the inserted twin/ },
     async setup(side, env) {
       const browser = side.labels[0];
       return { browser, tab: await prepareTab(side, env, browser, "twins.html") };
@@ -613,7 +612,6 @@ const SCENARIOS = [
     name: "S8",
     what: "snapshot, click a button inside a cross-site (out-of-process) iframe",
     modes: ["real"],
-    knownFail: { 3: /act failed: (.*"element not found"|v3 \/act has no index for frame ref)/ },
     async setup(side, env) {
       const browser = side.labels[0];
       const tab = await prepareTab(side, env, browser, "oopif.html");
