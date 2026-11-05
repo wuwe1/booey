@@ -28,6 +28,7 @@
 /** @typedef {import("../daemon/wire.ts").Outcome} Outcome */
 /** @typedef {import("../daemon/wire.ts").WireFilter} WireFilter */
 /** @typedef {import("../daemon/wire.ts").WireTab} WireTab */
+/** @typedef {import("../daemon/wire.ts").ChromeTabId} ChromeTabId */
 
 importScripts("wire.gen.js", "port.js"); // the wire constants + filter + classifier; resolvePort
 const RECONNECT_BASE_MS = 1_000;
@@ -85,7 +86,13 @@ async function setLabel(label) {
 }
 
 // ---- state ----
-/** @type {Set<number>} */
+/**
+ * The tabs this extension holds a debugger session on. A service worker restart
+ * empties it, but Chrome keeps the sessions (measured on real Chromium: the
+ * session, its enabled domains, and its events all carry on into the new
+ * worker). findOwnSessions() fills it again before the first hello.
+ * @type {Set<number>}
+ */
 const attachedTabs = new Set();
 /**
  * tabId → the filter the daemon installed with `attach`. Checked in onEvent
@@ -211,7 +218,14 @@ function pushEventToDaemon(msg) {
 async function sendHelloToDaemon() {
   const { id, label } = await ensureIdentity();
   const tabs = await listTabsForDaemon();
-  sendToDaemon({ type: "hello", version: PROTOCOL_VERSION, browser: id, label, tabs });
+  await ownSessionsFound;
+  // A session found again after a worker restart has no filter until the daemon
+  // installs one; until then its events are dropped.
+  const attached = [...attachedTabs].map((tab) => ({
+    tab: /** @type {ChromeTabId} */ (tab),
+    filter: filters.get(tab) ?? null,
+  }));
+  sendToDaemon({ type: "hello", version: PROTOCOL_VERSION, browser: id, label, tabs, attached });
 }
 
 /** @returns {Promise<WireTab[]>} */
@@ -224,7 +238,12 @@ async function listTabsForDaemon() {
  * @returns {WireTab}
  */
 function tabInfo(t) {
-  return { tab: t.id ?? chrome.tabs.TAB_ID_NONE, url: t.url || "", title: t.title || "" };
+  return {
+    tab: /** @type {ChromeTabId} */ (t.id ?? chrome.tabs.TAB_ID_NONE),
+    url: t.url || "",
+    title: t.title || "",
+    status: t.status === "loading" ? "loading" : t.status === "unloaded" ? "unloaded" : "complete",
+  };
 }
 
 // Coalesced: chrome.tabs.onUpdated fires on every title change, and each push
@@ -281,7 +300,7 @@ async function chromeCall(api, fn) {
 // Every command carries `id` and its response quotes it. Nothing here awaits
 // anything else, so commands the daemon sends concurrently run concurrently —
 // chrome.debugger.sendCommand is callback-based and takes as many in flight as
-// we give it. Ordering, where it matters, is the daemon's job (see ExtConn lanes).
+// we give it. Ordering, where it matters, is the daemon's job (its lanes, sched.ts).
 /** @param {string} raw */
 async function handleDaemonMessage(raw) {
   /** @type {DaemonMsg} */
@@ -374,22 +393,56 @@ function runCommand(m) {
 // ---- chrome.debugger plumbing ----
 
 /**
- * "already attached" means another debugger (DevTools) holds the tab: it is
- * classified `debugger_busy`, never taken as success.
+ * Chrome answers "Another debugger is already attached" when this extension
+ * already holds a session on the tab (measured): after a worker restart the set
+ * above forgot it. A probe tells ours from anyone else's; ours is taken back,
+ * anything else is `debugger_busy`.
  * @param {number} tabId
  * @returns {Promise<void>}
  */
 function attach(tabId) {
   return new Promise((resolve, reject) => {
     if (attachedTabs.has(tabId)) return resolve();
-    chrome.debugger.attach({ tabId }, "1.3", () => {
+    chrome.debugger.attach({ tabId }, "1.3", async () => {
       const err = chrome.runtime.lastError;
-      if (err) return reject(classifyChromeError("attach", err.message || ""));
+      if (err) {
+        const e = classifyChromeError("attach", err.message || "");
+        if (e.kind !== "debugger_busy" || !(await ownsSession(tabId))) return reject(e);
+        log(`tab ${tabId}: taking back our session from before a worker restart`);
+      }
       attachedTabs.add(tabId);
       resolve();
     });
   });
 }
+
+/**
+ * Does this extension hold the tab's debugger session? sendCommand reaches only
+ * a session the calling extension owns, so a harmless command answers that.
+ * @param {number} tabId
+ * @returns {Promise<boolean>}
+ */
+function ownsSession(tabId) {
+  return new Promise((resolve) =>
+    chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", { expression: "0" }, () =>
+      resolve(!chrome.runtime.lastError),
+    ),
+  );
+}
+
+/**
+ * On worker start: the sessions Chrome kept for us across a restart. getTargets
+ * marks a tab attached whoever holds it, so each candidate is probed.
+ */
+async function findOwnSessions() {
+  const targets = await chrome.debugger.getTargets();
+  const tabs = targets.filter((t) => t.attached && t.tabId !== undefined).map((t) => t.tabId ?? -1);
+  const owned = await Promise.all(tabs.map(async (id) => ((await ownsSession(id)) ? id : null)));
+  for (const id of owned) if (id !== null) attachedTabs.add(id);
+  if (attachedTabs.size) log(`found our debugger sessions again: ${[...attachedTabs].join(", ")}`);
+}
+
+const ownSessionsFound = findOwnSessions().catch((e) => log("finding our sessions:", errorText(e)));
 
 /**
  * @param {number} tabId
@@ -445,7 +498,8 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
     return;
   }
   stats.matched++;
-  pushEventToDaemon({ type: "event", tab: tabId, method, params, ...(session ? { session } : {}) });
+  const tab = /** @type {ChromeTabId} */ (tabId);
+  pushEventToDaemon({ type: "event", tab, method, params, ...(session ? { session } : {}) });
 });
 
 chrome.debugger.onDetach.addListener((source, reason) => {
@@ -454,7 +508,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   attachedTabs.delete(tabId);
   filters.delete(tabId);
   log(`debugger detached from tab ${tabId}: ${reason}`);
-  sendToDaemon({ type: "detached", tab: tabId, reason: String(reason) });
+  sendToDaemon({ type: "detached", tab: /** @type {ChromeTabId} */ (tabId), reason: String(reason) });
 });
 
 // ---- tabs lifecycle → the `tabs` push ----
@@ -462,7 +516,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 chrome.tabs.onCreated.addListener(pushTabsChanged);
 chrome.tabs.onRemoved.addListener(pushTabsChanged);
 chrome.tabs.onUpdated.addListener((_id, changeInfo) => {
-  if (changeInfo.url || changeInfo.title) pushTabsChanged();
+  if (changeInfo.url || changeInfo.title || changeInfo.status) pushTabsChanged();
 });
 
 // ---- popup message API ----

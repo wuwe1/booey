@@ -38,6 +38,9 @@ test("the extension's filter passes exactly the subscribed methods", () => {
 test("each Chrome error text lands on its kind, in the extension and the daemon alike", () => {
   const cases: [wire.ChromeApi, string, wire.ExtErr][] = [
     ["tabs", "No tab with id: 42.", { kind: "no_tab", message: "No tab with id: 42." }],
+    // chrome.debugger's wording for the same thing (measured on real Chromium).
+    ["send", "No tab with given id 42.", { kind: "no_tab", message: "No tab with given id 42." }],
+    ["attach", "No tab with given id 42.", { kind: "no_tab", message: "No tab with given id 42." }],
     [
       "attach",
       "Another debugger is already attached to the tab with id: 7.",

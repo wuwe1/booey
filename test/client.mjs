@@ -111,7 +111,7 @@ try {
     await relay.activateTab(opened.tabId, { focus: true });
     chk("activating a closed tab throws", false, true);
   } catch (e) {
-    chk("...code TAB_NOT_FOUND", e.code, "TAB_NOT_FOUND");
+    chk("...code UNKNOWN_TAB", e.code, "UNKNOWN_TAB");
     chk("...not retriable", e.retriable, false);
   }
 
@@ -135,9 +135,9 @@ try {
   chk("...not truncated", p1.truncated, false);
   await relay.subscribe(1001, ["net"]);
   await wait(350);
-  const p2 = await relay.readEvents(1001, { since: p1.nextSeq });
+  const p2 = await relay.readEvents(1001, { cursor: p1.cursor });
   chk("cursor returns only new events", p2.events.length, 3);
-  chk("cursor advances", p2.nextSeq > p1.nextSeq, true);
+  chk("cursor advances", p2.cursor !== p1.cursor && !p2.reset, true);
   chk(
     "filter narrows",
     (await relay.readEvents(1001, { filter: /responseReceived/ })).events.every(
@@ -226,16 +226,20 @@ try {
   await wait(200);
   chk("unsubscribed dirtying event is invisible", await relay.revision(1001), r3);
 
-  // Re-attaching ends the observation, so the count starts over. Otherwise a
-  // caller holding a baseline from before the gap would read "unchanged" across
-  // a detach — the one answer that must never be wrong.
+  // A detach is a gap in observation, so it moves the revision, and the count
+  // never starts over: a caller holding a baseline from before the gap must
+  // never read "unchanged" across it.
   await relay.subscribe(1001, ["nav", "dom"]);
   await relay.send(1001, "Test.dirty", {});
   await wait(200);
-  chk("revision is non-zero before detaching", (await relay.revision(1001)) > 0, true);
+  const beforeGap = await relay.revision(1001);
   await relay.detach(1001);
   await relay.attach(1001, { events: ["nav", "dom"] });
-  chk("re-attaching resets the revision", await relay.revision(1001), 0);
+  chk(
+    "a detach and re-attach moves the revision past any baseline",
+    (await relay.revision(1001)) > beforeGap,
+    true,
+  );
 
   // settled(): quiet page returns fast; churning page reports quiet:false.
   await relay.subscribe(1001, ["nav", "dom"]);
@@ -460,10 +464,10 @@ try {
   // ---- errors carry codes, not prose ----
   try {
     await relay.eval(9999, "1");
-    chk("unattached tab throws", false, true);
+    chk("a tab the browser does not have throws", false, true);
   } catch (e) {
     chk("...RelayError", e instanceof RelayError, true);
-    chk("...code TAB_NOT_ATTACHED", e.code, "TAB_NOT_ATTACHED");
+    chk("...code UNKNOWN_TAB", e.code, "UNKNOWN_TAB");
     chk("...not retriable", e.retriable, false);
   }
   try {

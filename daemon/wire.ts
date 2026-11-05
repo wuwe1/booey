@@ -1,6 +1,6 @@
 // The daemon ↔ extension wire (protocol v8). See ../docs/SPEC.md.
 //
-// One union, three readers: the daemon (ext-conn.ts) and the mock
+// One union, three readers: the daemon (link.ts, state.ts) and the mock
 // (test-mock-ext.ts) import it, and extension/background.js reads it through
 // JSDoc types under `// @ts-check`. The constants and the two pure functions the
 // extension runs are copied into extension/wire.gen.js by scripts/gen-wire.mjs;
@@ -13,13 +13,16 @@
 export const PROTOCOL_VERSION = 8;
 export const DEFAULT_PORT = 9224; // 9223 is the legacy v1 relay's port; keep them separate
 
-export type ChromeTabId = number;
+/** Chrome's tab id. Unique only within one browser; parsed at the HTTP boundary. */
+export type ChromeTabId = number & { readonly __brand: "ChromeTabId" };
 export type SessionId = string;
 
 export interface WireTab {
   tab: ChromeTabId;
   url: string;
   title: string;
+  /** chrome.tabs status; `unloaded` is a discarded tab. */
+  status: "loading" | "complete" | "unloaded";
 }
 
 /**
@@ -87,9 +90,9 @@ export type WireHandlers = {
  * text.
  */
 export type ExtErrKind =
-  | "no_tab" //        chrome.tabs / debugger: "No tab with id: N."
+  | "no_tab" //        chrome.tabs: "No tab with id: N."; debugger: "No tab with given id N."
   | "not_attached" //  sendCommand to a tab the debugger is not attached to
-  | "debugger_busy" // attach refused: another debugger (DevTools) holds the tab
+  | "debugger_busy" // attach: "already attached", and a probe shows the session is not ours
   | "no_session" //    -32001: no session with that id (the frame went away)
   | "cdp" //           the browser answered with a CDP error {code, message}
   | "chrome"; //       anything else a chrome.* API threw
@@ -118,6 +121,19 @@ export interface Hello {
   browser: string;
   label: string;
   tabs: WireTab[];
+  /**
+   * The debugger sessions this extension holds right now. After a WS drop with
+   * the service worker alive, each carries the filter in force. After a service
+   * worker restart the sessions survive in Chrome but the filters do not: the
+   * extension finds its sessions again by probing and reports them with
+   * `filter: null`, and forwards no event until the daemon installs one.
+   */
+  attached: WireAttached[];
+}
+
+export interface WireAttached {
+  tab: ChromeTabId;
+  filter: WireFilter | null;
 }
 
 export interface EventStats {
@@ -132,7 +148,7 @@ export interface EventStats {
 export type ExtPush =
   | Hello
   | { type: "event"; tab: ChromeTabId; method: string; params: unknown; session?: SessionId }
-  /** The full tab list, debounced; pushed when a tab opens, closes, or changes url or title. */
+  /** The full tab list, debounced; pushed when a tab opens, closes, or changes url, title, or status. */
   | { type: "tabs"; tabs: WireTab[] }
   | { type: "detached"; tab: ChromeTabId; reason: string }
   | { type: "pong"; stats: EventStats };
@@ -154,7 +170,9 @@ export function matchesFilter(f: WireFilter, method: string): boolean {
  * object, for example `{"code":-32601,"message":"'Foo.bar' wasn't found"}`.
  */
 export function classifyChromeError(api: ChromeApi, message: string): ExtErr {
-  if (message.startsWith("No tab with id")) return { kind: "no_tab", message };
+  // chrome.tabs says "No tab with id: N."; chrome.debugger says "No tab with given id N.".
+  if (message.startsWith("No tab with id") || message.startsWith("No tab with given id"))
+    return { kind: "no_tab", message };
   if (api === "attach" && message.includes("already attached"))
     return { kind: "debugger_busy", message };
   if (api === "send" && message.startsWith("Debugger is not attached"))

@@ -72,7 +72,6 @@ const CONNECTION_CODES: ReadonlySet<string> = new Set([
   "UNREACHABLE",
   "NO_BROWSER",
   "UNKNOWN_BROWSER",
-  "EXT_NOT_READY",
   "EXT_DISCONNECTED",
   "TAB_DETACHED",
   "TIMEOUT",
@@ -87,13 +86,19 @@ export function isRelayConnectionFailure(error: unknown): boolean {
 
 export interface TabInfo {
   tabId: number;
+  /**
+   * The daemon's handle for the tab (`t7`): unique across browsers, stable while
+   * the tab and the daemon live. The HTTP routes take it in place of `tabId`.
+   */
+  handle: string;
   url: string;
   title: string;
+  status: "loading" | "complete" | "unloaded";
 }
 
 /**
- * Same shape as BrowserInfo in daemon/registry.ts. Importing it from there would
- * pull ExtConn and the `ws` types into this entry's .d.ts graph.
+ * Same shape as BrowserInfo in daemon/state.ts. Importing it from there would
+ * pull the daemon and the `ws` types into this entry's .d.ts graph.
  */
 export interface BrowserInfo {
   id: string;
@@ -140,12 +145,18 @@ export interface RelayEvent {
   method: string;
   params: unknown;
   ts: number;
+  /** Set when the event came from an out-of-process frame's or a worker's session. */
+  sessionId?: string;
 }
 
 export interface PageState {
   tabId: number;
+  handle: string;
   attached: boolean;
-  /** Monotonic; bumped by navigation / load / document-swap events. */
+  /**
+   * Monotonic for the tab's life; bumped by navigation / load / document-swap
+   * events and by every gap in observation (detach, a dropped link). Never reset.
+   */
   revision: number;
   /** What bumped it last, or null if nothing has. */
   lastDirty: { method: string; ts: number } | null;
@@ -168,12 +179,12 @@ export interface CachedAction {
 
 export interface EventPage {
   events: RelayEvent[];
-  /** Pass as `since` next time to read only what is new. */
-  nextSeq: number;
-  /** How many events the ring has overwritten on this tab, ever. */
-  dropped: number;
-  /** The ring ate events this reader had not seen. Holes, not silence. */
+  /** Pass as `cursor` next time to read only what is new. */
+  cursor: string;
+  /** Events after your cursor are gone (the ring overwrote them, or a dropped link lost them). */
   truncated: boolean;
+  /** Your cursor is from another attachment or daemon boot: this is everything held. */
+  reset: boolean;
 }
 
 export interface RelayOptions {
@@ -382,7 +393,9 @@ export class RelayClient {
   // ---- attachment ----
 
   /**
-   * Attach the debugger and set the tab's event subscription.
+   * Attach the debugger and set the tab's event subscription. Every call that
+   * needs the debugger attaches on first use (subscription `nav`), so this is
+   * only for choosing the subscription or turning on sessions.
    *
    * Subscriptions are **not retroactive** — subscribe before the traffic you
    * want to see. Default is `nav` (page lifecycle only); ask for `net` if you
@@ -518,16 +531,17 @@ export class RelayClient {
   }
 
   /**
-   * Read cached events. Pass the previous page's `nextSeq` as `since` to get
-   * only what is new. **Check `truncated`** — it is the only thing separating
-   * "nothing happened" from "the ring overwrote it before you looked".
+   * Read cached events (attaching the tab on first use). Pass the previous
+   * page's `cursor` back to get only what is new. **Check `truncated` and
+   * `reset`**: they are the only thing separating "nothing happened" from "you
+   * missed it" and "you are reading another attachment's log".
    */
   async readEvents(
     tabId: number,
-    opts: { since?: number; filter?: string | RegExp } = {},
+    opts: { cursor?: string; filter?: string | RegExp } = {},
   ): Promise<EventPage> {
     const parts = [`tabId=${tabId}`];
-    if (opts.since) parts.push(`since=${opts.since}`);
+    if (opts.cursor) parts.push(`cursor=${encodeURIComponent(opts.cursor)}`);
     if (opts.filter) {
       const re = typeof opts.filter === "string" ? opts.filter : opts.filter.source;
       parts.push(`filter=${encodeURIComponent(re)}`);
@@ -644,7 +658,7 @@ export class RelayClient {
     const deadline = Date.now() + timeoutMs;
     let last = await this.revision(tabId);
     // Start the net cursor at "now" so only requests after this call count.
-    let netSince = watchNet ? (await this.readEvents(tabId, {})).nextSeq : 0;
+    let netCursor = watchNet ? (await this.readEvents(tabId, {})).cursor : undefined;
     let records = new Map<string, NetRecord>();
     let lastActive = Date.now();
     while (Date.now() < deadline) {
@@ -657,8 +671,8 @@ export class RelayClient {
         active = true;
       }
       if (watchNet) {
-        const page = await this.readEvents(tabId, { since: netSince, filter: /^Network\./ });
-        netSince = page.nextSeq;
+        const page = await this.readEvents(tabId, { cursor: netCursor, filter: /^Network\./ });
+        netCursor = page.cursor;
         if (page.events.length > 0) active = true;
         collectNetRecords(page.events, records);
         if (inFlightCount(records) > 0) active = true; // still pending → not idle
@@ -717,17 +731,17 @@ export class RelayClient {
   async waitForResponse(
     tabId: number,
     urlRe: RegExp,
-    opts: { timeoutMs?: number; pollMs?: number; since?: number } = {},
+    opts: { timeoutMs?: number; pollMs?: number; cursor?: string } = {},
   ): Promise<CapturedResponse> {
     await this._requireNet(tabId);
     const timeoutMs = opts.timeoutMs ?? 10_000;
     const pollMs = opts.pollMs ?? 100;
     const deadline = Date.now() + timeoutMs;
-    let since = opts.since ?? 0;
+    let cursor = opts.cursor;
     const records = new Map<string, NetRecord>();
     while (Date.now() < deadline) {
-      const page = await this.readEvents(tabId, { since });
-      since = page.nextSeq;
+      const page = await this.readEvents(tabId, { cursor });
+      cursor = page.cursor;
       collectNetRecords(page.events, records);
       const hit = matchFinishedResponses(records, urlRe)[0];
       if (hit) return await this._fetchBody(tabId, hit);
@@ -744,21 +758,21 @@ export class RelayClient {
   async captureResponses(
     tabId: number,
     urlRe: RegExp,
-    opts: { settleMs?: number; timeoutMs?: number; pollMs?: number; since?: number } = {},
+    opts: { settleMs?: number; timeoutMs?: number; pollMs?: number; cursor?: string } = {},
   ): Promise<CapturedResponse[]> {
     await this._requireNet(tabId);
     const settleMs = opts.settleMs ?? 1_000;
     const timeoutMs = opts.timeoutMs ?? 15_000;
     const pollMs = opts.pollMs ?? 100;
     const deadline = Date.now() + timeoutMs;
-    let since = opts.since ?? 0;
+    let cursor = opts.cursor;
     const records = new Map<string, NetRecord>();
     const done = new Set<string>();
     const out: CapturedResponse[] = [];
     let lastHit = Date.now();
     while (Date.now() < deadline) {
-      const page = await this.readEvents(tabId, { since });
-      since = page.nextSeq;
+      const page = await this.readEvents(tabId, { cursor });
+      cursor = page.cursor;
       collectNetRecords(page.events, records);
       for (const rec of matchFinishedResponses(records, urlRe)) {
         if (done.has(rec.requestId)) continue;
@@ -794,8 +808,11 @@ export class RelayClient {
 
   private async _resolveTab(target: RegExp | number | TabInfo, openUrl?: string): Promise<TabInfo> {
     if (typeof target === "number") {
-      const found = (await this.tabs({ fresh: false })).find((t) => t.tabId === target);
-      return found ?? { tabId: target, url: "", title: "" };
+      const found =
+        (await this.tabs({ fresh: false })).find((t) => t.tabId === target) ??
+        (await this.tabs()).find((t) => t.tabId === target);
+      if (!found) throw new RelayError(`no tab ${target}`, "UNKNOWN_TAB", false, 404);
+      return found;
     }
     if (target instanceof RegExp) {
       return openUrl ? await this.findOrOpenTab(target, openUrl) : await this.findTab(target);

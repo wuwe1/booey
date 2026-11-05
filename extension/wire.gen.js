@@ -16,7 +16,9 @@ const matchesFilter = function matchesFilter(f, method) {
 
 /** @type {typeof import("../daemon/wire.ts").classifyChromeError} */
 const classifyChromeError = function classifyChromeError(api, message) {
-  if (message.startsWith("No tab with id")) return { kind: "no_tab", message };
+  // chrome.tabs says "No tab with id: N."; chrome.debugger says "No tab with given id N.".
+  if (message.startsWith("No tab with id") || message.startsWith("No tab with given id"))
+    return { kind: "no_tab", message };
   if (api === "attach" && message.includes("already attached"))
     return { kind: "debugger_busy", message };
   if (api === "send" && message.startsWith("Debugger is not attached"))

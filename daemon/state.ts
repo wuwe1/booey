@@ -1,0 +1,1037 @@
+// The daemon's state: Registry → Browser → Tab → Attachment. Each layer lives
+// exactly as long as the thing it models, and each piece of state has one owner.
+//
+//   Registry    every link, every browser by id, every tab by handle
+//   Browser     outlives its link (one WS): a same-id reconnect swaps the link
+//   Tab         outlives its attachment: handle, lane, refs, revision
+//   Attachment  exists only while the debugger is attached: subscription,
+//               domains, event log, out-of-process sessions
+//
+// What survives what:
+//
+//                    WS drop, SW alive   SW restart, session kept   debugger lost   daemon restart
+//   Tab + handle     kept                kept                       kept            new handles
+//   RefTable         kept (frames re-read on every reconnect and attach; a ref whose
+//                    document is still loaded works again)                          empty
+//   Attachment       kept                kept (filter re-pushed)    ended           adopted
+//   EventLog         kept, gap marked    kept, gap marked           next use: new gen  new boot
+//   in flight        failed, retriable on every link loss
+//
+// The extension reports its live debugger sessions in `hello.attached`, and
+// planReconcile (pure) turns that into keep / end / adopt. "Detached" is
+// exactly `tab.attachment = null`.
+
+import { randomBytes } from "node:crypto";
+import type { WebSocket } from "ws";
+import {
+  BROWSER_GRACE_MS,
+  CMD_TIMEOUT_MS,
+  compileFilter,
+  DIRTY_EVENT_METHODS,
+  domainsOf,
+  EVENT_CACHE_CAP,
+  expandEventSelectors,
+  MAX_INFLIGHT_PER_TAB,
+} from "./config.ts";
+import { BooeyError, fromExtErr } from "./errors.ts";
+import { EventLog } from "./events.ts";
+import { Link } from "./link.ts";
+import {
+  buildPageModel,
+  type CdpCall,
+  capturePage,
+  type FrameSession,
+  loadersOf,
+  type PageModel,
+} from "./page/capture.ts";
+import { parseRef, type RefIdentity, RefTable } from "./page/refs.ts";
+import { render } from "./page/render.ts";
+import { fingerprintOf, nodeRecords, type Snapshot } from "./page-model.ts";
+import { classify, type Lane, newLane, type Order } from "./sched.ts";
+import {
+  type ChromeTabId,
+  type CmdBody,
+  type EventStats,
+  type ExtErr,
+  type ExtPush,
+  type Hello,
+  type Outcome,
+  PROTOCOL_VERSION,
+  type WireAttached,
+  type CdpCall as WireCall,
+  type WireFilter,
+  type WireResults,
+  type WireTab,
+} from "./wire.ts";
+
+/** Daemon-issued tab handle: unique across browsers, stable for the tab's life. */
+export type TabHandle = `t${number}`;
+
+const HANDLE_RE = /^t\d+$/;
+
+/** Every fresh attachment: a background tab then takes input like a focused one. */
+const FOCUS_EMULATION: WireCall = {
+  method: "Emulation.setFocusEmulationEnabled",
+  params: { enabled: true },
+};
+
+/** Read with every attach and every reconnect: the documents refs are pinned to. */
+const FRAME_TREE: WireCall = { method: "Page.getFrameTree" };
+
+/**
+ * Flat auto-attach, so out-of-process iframes become addressable sessions.
+ * Pausing every new target until we release it would hold up page loads the
+ * caller never asked us to inspect, so `waitForDebuggerOnStart` is off.
+ */
+const AUTO_ATTACH: WireCall = {
+  method: "Target.setAutoAttach",
+  params: { autoAttach: true, flatten: true, waitForDebuggerOnStart: false },
+};
+
+// ---- HTTP shapes ----
+
+export interface TabInfo {
+  tabId: number;
+  handle: TabHandle;
+  url: string;
+  title: string;
+  status: WireTab["status"];
+}
+
+/** What /attach and /events/subscribe answer. */
+export interface Subscription {
+  events: string[];
+  enabled?: string[];
+  failed?: { domain: string; message: string }[];
+  sessions?: SessionInfo[];
+}
+
+/** One flat auto-attached target: an OOPIF or worker. Keyed on targetId. */
+export interface SessionInfo {
+  sessionId: string;
+  targetId: string;
+  type: string;
+  url: string;
+  openedAt: number;
+}
+
+export interface PageInfo {
+  tabId: number;
+  handle: TabHandle;
+  attached: boolean;
+  revision: number;
+  lastDirty: { method: string; ts: number } | null;
+  events: string[];
+  url: string;
+}
+
+export interface BrowserInfo {
+  id: string;
+  label: string;
+  attached: number[];
+  tabCount: number;
+  inflight: number;
+  subscriptions: Record<string, string[]>;
+  stats: { matchedEvents: number; filteredEvents: number; droppedEvents: number } | null;
+}
+
+export interface SnapshotOpts {
+  /** A ref (`e88`, `f1e33`): render only that element's subtree. */
+  scope?: string;
+  /** Character budget. */
+  max?: number;
+  all?: boolean;
+  interactive?: boolean;
+  /** Only nodes absent from the previous snapshot of their document. */
+  new?: boolean;
+}
+
+/** A capture, and the documents its refs are pinned to (see RefTable.pins). */
+export interface Captured {
+  model: PageModel;
+  pins: Map<string, string>;
+}
+
+export interface CallOpts {
+  order?: Order;
+  timeoutMs?: number;
+}
+
+// ---- reconcile (pure) ----
+
+export interface ReconcilePlan {
+  /** Attached on both sides: mark a log gap, re-install the filter, re-read the frames. */
+  keep: ChromeTabId[];
+  /** The daemon had it attached, the extension does not (its debugger session died). */
+  end: ChromeTabId[];
+  /** The extension holds a session the daemon has no attachment for (the daemon restarted). */
+  adopt: WireAttached[];
+}
+
+/**
+ * What `hello.attached` means for one browser's attachments.
+ * @param ours the tabs the daemon has an attachment on
+ * @param theirs the debugger sessions the extension reports
+ */
+export function planReconcile(
+  ours: ReadonlySet<ChromeTabId>,
+  theirs: readonly WireAttached[],
+): ReconcilePlan {
+  const reported = new Set(theirs.map((a) => a.tab));
+  return {
+    keep: [...ours].filter((tab) => reported.has(tab)),
+    end: [...ours].filter((tab) => !reported.has(tab)),
+    adopt: theirs.filter((a) => !ours.has(a.tab)),
+  };
+}
+
+/** A compiled filter back to the selectors it came from. */
+function selectorsOf(f: WireFilter): string[] {
+  return [...f.exact, ...f.wild.map((d) => `${d}.*`)].sort();
+}
+
+function budget(timeoutMs: number | undefined): number {
+  return timeoutMs != null && Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : CMD_TIMEOUT_MS;
+}
+
+/** The model index a scope ref names; 404 when that element is not on the page. */
+function scopeIndex(model: PageModel, ref: string): number {
+  const at = parseRef(ref);
+  if (!at)
+    throw new BooeyError(
+      "BAD_REQUEST",
+      `bad scope ${JSON.stringify(ref)}; expected a ref like e88 or f1e33`,
+    );
+  const i = model.nodes.findIndex((n) => n.frame === at.frame && n.node === at.node);
+  if (i < 0)
+    throw new BooeyError("NOT_FOUND", `scope ${ref} is not on the page; take a new snapshot`);
+  return i;
+}
+
+// ---- Attachment ----
+
+/** Everything that exists only while the debugger is attached. Dropped whole. */
+export interface Attachment {
+  /** The expanded selector list in force. One owner per tab, last writer wins. */
+  selectors: string[];
+  /** The CDP domains enabled on the tab's session. */
+  domains: Set<string>;
+  /** Its generation is the attachment's: a cursor never reads across a re-attach. */
+  readonly log: EventLog;
+  /**
+   * targetId → session. Keyed on targetId, not sessionId: the sessionId is
+   * reissued on reattach, the targetId keeps naming the same live frame. Neither
+   * survives a reload (the frame is replaced).
+   */
+  readonly sessions: Map<string, SessionInfo>;
+}
+
+// ---- Tab ----
+
+export class Tab {
+  readonly handle: TabHandle;
+  readonly browser: Browser;
+  readonly id: ChromeTabId;
+  /** Written only by the extension's tab lists and tabs.* answers. */
+  info: WireTab;
+  readonly lane: Lane = newLane();
+  /** Frames, ordinals, and the refs snapshots showed. Outlives attachments. */
+  readonly refs = new RefTable();
+  attachment: Attachment | null = null;
+  /** An attach in flight, shared by concurrent first users. */
+  private attaching: Promise<Subscription> | null = null;
+  /**
+   * Monotonic for the tab's life, bumped by every dirtying event and every gap in
+   * observation (detach, link drop). Never reset, so a baseline from before a gap
+   * cannot read "unchanged" after it. The v3 client's settled() reads it; U5
+   * replaces that with a daemon-side settle.
+   */
+  revision = 0;
+  lastDirty: { method: string; ts: number } | null = null;
+  /** Settles once the frame table was re-read after a reconnect; refs resolve after it. */
+  framesReady: Promise<void> = Promise.resolve();
+
+  constructor(browser: Browser, info: WireTab, handle: TabHandle) {
+    this.browser = browser;
+    this.id = info.tab;
+    this.info = info;
+    this.handle = handle;
+  }
+
+  get registry(): Registry {
+    return this.browser.registry;
+  }
+
+  view(): TabInfo {
+    const { url, title, status } = this.info;
+    return { tabId: this.id, handle: this.handle, url, title, status };
+  }
+
+  page(): PageInfo {
+    return {
+      tabId: this.id,
+      handle: this.handle,
+      attached: this.attachment !== null,
+      revision: this.revision,
+      lastDirty: this.lastDirty,
+      events: this.attachment?.selectors ?? [],
+      url: this.info.url,
+    };
+  }
+
+  // ---- attachment lifecycle ----
+
+  /** Attached, or attached now with the default subscription. Concurrent callers share one attach. */
+  async ensureAttached(): Promise<Attachment> {
+    if (this.attachment) return this.attachment;
+    await (this.attaching ?? this.open(expandEventSelectors(null), false));
+    if (!this.attachment)
+      throw new BooeyError("TAB_DETACHED", `tab ${this.id} was detached while attaching`);
+    return this.attachment;
+  }
+
+  /**
+   * Attach (if needed) and set the subscription the caller asked for. Without
+   * `events` or `sessions` an attached tab keeps the subscription it has.
+   * @param sessions also flat auto-attach, which implies the `targets` preset:
+   *   without those events the session pool cannot be kept.
+   */
+  async attach(events: unknown, sessions: boolean): Promise<Subscription> {
+    if (this.attaching) await this.attaching.catch(() => {});
+    const withTargets = sessions
+      ? [...((events as string[] | null) ?? expandEventSelectors(null)), "targets"]
+      : events;
+    const selectors = expandEventSelectors(withTargets);
+    const att = this.attachment;
+    if (att) {
+      if (events != null || sessions) return this.subscribe(att, selectors, sessions, false);
+      return { events: att.selectors };
+    }
+    return this.open(selectors, sessions);
+  }
+
+  /** A new attachment, marked before the wire attach goes out (see begin). */
+  private open(selectors: string[], sessions: boolean): Promise<Subscription> {
+    const att = this.begin(selectors, new Set());
+    const p: Promise<Subscription> = this.subscribe(att, selectors, sessions, true)
+      .catch((e) => {
+        if (this.attachment === att) this.attachment = null;
+        throw e;
+      })
+      .finally(() => {
+        if (this.attaching === p) this.attaching = null;
+      });
+    this.attaching = p;
+    return p;
+  }
+
+  /**
+   * Install a new attachment. It is in place before the wire attach goes out:
+   * the setup's own events (an auto-attached frame's Target.attachedToTarget)
+   * arrive ahead of its answer, and an event for an unattached tab is dropped.
+   */
+  private begin(selectors: string[], domains: Set<string>): Attachment {
+    const att: Attachment = {
+      selectors,
+      domains,
+      log: new EventLog(this.registry.newGen(), EVENT_CACHE_CAP),
+      sessions: new Map(),
+    };
+    this.refs.forgetFrames();
+    this.attachment = att;
+    return att;
+  }
+
+  /**
+   * One `attach` round trip: the extension attaches if it has not (idempotent),
+   * installs the compiled filter, and runs every setup call at once. The daemon
+   * owns the domains: the setup enables what the subscription now needs and
+   * disables what it no longer does. A refused enable is a typo'd domain, so it
+   * comes back in `failed` instead of failing the attach.
+   * @param fresh a new attachment: also focus emulation and the frame tree.
+   */
+  private async subscribe(
+    att: Attachment,
+    selectors: string[],
+    sessions: boolean,
+    fresh: boolean,
+  ): Promise<Subscription> {
+    const have = att.domains;
+    const want = domainsOf(selectors);
+    const enable = [...want].filter((d) => !have.has(d)).sort();
+    const disable = [...have].filter((d) => !want.has(d)).sort();
+    const tail = [
+      ...(fresh ? [FOCUS_EMULATION, FRAME_TREE] : []),
+      ...(sessions ? [AUTO_ATTACH] : []),
+    ];
+    const setup: WireCall[] = [
+      ...enable.map((d) => ({ method: `${d}.enable` })),
+      ...disable.map((d) => ({ method: `${d}.disable` })),
+      ...tail,
+    ];
+    const r = await this.browser.call({
+      type: "attach",
+      tab: this.id,
+      filter: compileFilter(selectors),
+      setup,
+    });
+    const now = new Set([...have].filter((d) => want.has(d)));
+    const failed: { domain: string; message: string }[] = [];
+    enable.forEach((d, i) => {
+      const o = r.setup[i];
+      if (o?.ok) now.add(d);
+      else failed.push({ domain: d, message: o ? o.err.message : "no answer" });
+    });
+    att.domains = now;
+    att.selectors = selectors;
+    for (const [i, call] of tail.entries()) {
+      const o = r.setup[enable.length + disable.length + i];
+      if (o?.ok && call === FRAME_TREE) this.refs.seed(loadersOf((o.result as any)?.frameTree, {}));
+      if (!o || o.ok) continue;
+      // Without auto-attach there are no sessions, so that one fails the call.
+      if (call === AUTO_ATTACH) throw fromExtErr(o.err, call.method);
+      this.log(`${call.method} on tab ${this.id}: ${o.err.message}`);
+    }
+    return {
+      events: selectors,
+      enabled: [...now].sort(),
+      failed,
+      ...(sessions ? { sessions: this.sessionList() } : {}),
+    };
+  }
+
+  async detach(): Promise<void> {
+    if (this.attaching) await this.attaching.catch(() => {});
+    if (!this.attachment) return;
+    try {
+      await this.browser.call({ type: "detach", tab: this.id });
+    } finally {
+      this.end();
+    }
+  }
+
+  /** The one way an attachment ends. Idempotent. */
+  end(): void {
+    if (!this.attachment) return;
+    this.attachment = null;
+    this.refs.forgetFrames();
+    this.revision++;
+  }
+
+  /** The browser took the debugger away: end, and fail this tab's commands now. */
+  detachedByBrowser(reason: string): void {
+    this.end();
+    this.browser.failLane(this.lane, "TAB_DETACHED", reason);
+  }
+
+  /**
+   * The link dropped and came back with the session alive. Events may have been
+   * lost meanwhile (a gap in the log, a bump of the revision), the filter may be
+   * gone (a service worker restart), and the frames may have navigated: one
+   * attach round trip re-installs the filter and re-reads every frame tree.
+   */
+  keepAcrossGap(): void {
+    const att = this.attachment;
+    if (!att) return;
+    att.log.gap();
+    this.revision++;
+    this.refs.forgetFrames();
+    const frames = [...att.sessions.values()].filter((s) => s.type === "iframe");
+    const setup = [FRAME_TREE, ...frames.map((s) => ({ ...FRAME_TREE, session: s.sessionId }))];
+    this.framesReady = this.browser
+      .call({ type: "attach", tab: this.id, filter: compileFilter(att.selectors), setup })
+      .then((r) =>
+        r.setup.forEach((o, i) => {
+          if (o.ok) this.refs.seed(loadersOf((o.result as any)?.frameTree, {}));
+          else if (i > 0) this.sessionGone(att, frames[i - 1]!.targetId);
+        }),
+      )
+      .catch((e) => this.log(`re-reading frames of tab ${this.id}: ${(e as Error).message}`));
+  }
+
+  /**
+   * The extension holds a session this daemon never attached (the daemon
+   * restarted). Take it over with a new generation. Its domains were enabled
+   * by whoever installed `filter`; a session with no filter gets the default.
+   */
+  adopt(filter: WireFilter | null): void {
+    const selectors = filter ? selectorsOf(filter) : expandEventSelectors(null);
+    const att = this.begin(selectors, filter ? domainsOf(selectors) : new Set());
+    const sessions = selectors.includes("Target.attachedToTarget");
+    this.framesReady = this.subscribe(att, selectors, sessions, true).then(
+      () => {},
+      (e) => {
+        if (this.attachment === att) this.attachment = null;
+        this.log(`adopting tab ${this.id}: ${(e as Error).message}`);
+      },
+    );
+  }
+
+  // ---- commands ----
+
+  /**
+   * One CDP command on the tab (or a frame's session). Attaches on first use.
+   * `not_attached` means the command never reached the page (the debugger went
+   * away unannounced), so it re-attaches and tries once more: a retry before
+   * dispatch, never after.
+   */
+  async cdp(
+    method: string,
+    params?: Record<string, unknown>,
+    opts: CallOpts & { sessionId?: string } = {},
+  ): Promise<unknown> {
+    const body: CmdBody<"cdp"> = {
+      type: "cdp",
+      tab: this.id,
+      method,
+      params: params ?? {},
+      ...(opts.sessionId ? { session: opts.sessionId } : {}),
+    };
+    for (let attempt = 0; ; attempt++) {
+      const att = await this.ensureAttached();
+      const o = await this.browser.request(body, opts);
+      if (o.ok) return o.result;
+      if (o.err.kind === "not_attached" && attempt === 0) {
+        if (this.attachment === att) this.end();
+        continue;
+      }
+      throw this.browser.failure(o.err, body);
+    }
+  }
+
+  /** Fire one command nobody waits on; a failure is logged, not thrown. */
+  private background(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    this.cdp(method, params, sessionId ? { sessionId } : {}).catch((e) =>
+      this.log(`${method} on tab ${this.id}: ${(e as Error).message}`),
+    );
+  }
+
+  /** CDP on this tab for page/*; Chrome's refusals throw (isCdpRefusal). */
+  cdpCall(): CdpCall {
+    return (method, params, sessionId) =>
+      this.cdp(method, params as Record<string, unknown>, sessionId ? { sessionId } : {});
+  }
+
+  /** Attached and the frame table current: what resolving a ref needs. */
+  async ready(): Promise<void> {
+    await this.ensureAttached();
+    await this.framesReady;
+  }
+
+  // ---- out-of-process sessions ----
+
+  sessionOf(targetId: string): string | null {
+    return this.attachment?.sessions.get(targetId)?.sessionId ?? null;
+  }
+
+  sessionList(): SessionInfo[] {
+    return [...(this.attachment?.sessions.values() ?? [])];
+  }
+
+  /** Turn on flat auto-attach. Idempotent; re-sending it repairs the pool after a reload. */
+  async enableSessions(): Promise<{ sessions: SessionInfo[] }> {
+    await this.cdp(AUTO_ATTACH.method, AUTO_ATTACH.params);
+    return { sessions: this.sessionList() };
+  }
+
+  private sessionGone(att: Attachment, targetId: string): void {
+    att.sessions.delete(targetId);
+    this.refs.frameGone(targetId);
+  }
+
+  /** The pool follows Target events, so it reflects the browser rather than a guess. */
+  private trackSession(att: Attachment, method: string, params: any): void {
+    if (!method.startsWith("Target.") || !params) return;
+    if (method === "Target.attachedToTarget") {
+      const info = params.targetInfo || {};
+      if (!params.sessionId || !info.targetId) return;
+      att.sessions.set(info.targetId, {
+        sessionId: params.sessionId,
+        targetId: info.targetId,
+        type: info.type || "",
+        url: info.url || "",
+        openedAt: Date.now(),
+      });
+      // Its frameNavigated events come only from its own session (measured), and
+      // a ref into it goes stale on them.
+      if (info.type === "iframe") this.background("Page.enable", {}, params.sessionId);
+      return;
+    }
+    if (method === "Target.detachedFromTarget") {
+      const targetId =
+        params.targetId ??
+        [...att.sessions.values()].find((x) => x.sessionId === params.sessionId)?.targetId;
+      if (targetId) this.sessionGone(att, targetId);
+      return;
+    }
+    if (method === "Target.targetInfoChanged") {
+      const info = params.targetInfo || {};
+      const existing = att.sessions.get(info.targetId);
+      if (existing) existing.url = info.url || existing.url;
+    }
+  }
+
+  // ---- events ----
+
+  onEvent(method: string, params: unknown, sessionId?: string): void {
+    // Per-tab state lives exactly as long as the attachment. An event can still be
+    // on the wire after a detach; it must not bring that state back.
+    const att = this.attachment;
+    if (!att) return;
+    const p = params as any;
+    this.trackSession(att, method, p);
+    if (method === "Page.frameNavigated" && p?.frame?.id && p.frame.loaderId)
+      this.refs.frameNavigated(p.frame.id, p.frame.loaderId);
+    const ts = Date.now();
+    att.log.push({ method, params, ts, ...(sessionId ? { sessionId } : {}) });
+    if (DIRTY_EVENT_METHODS.has(method)) {
+      this.revision++;
+      this.lastDirty = { method, ts };
+    }
+  }
+
+  // ---- page model ----
+
+  /**
+   * One capture per renderer (the tab, plus each out-of-process frame in the
+   * session pool), merged into a PageModel. The pins are read before the capture
+   * is sent.
+   */
+  async capture(): Promise<Captured> {
+    await this.ready();
+    const before = new Map(this.refs.frames);
+    const frames: FrameSession[] = [];
+    for (const s of this.sessionList()) {
+      if (s.type !== "iframe" && s.type !== "frame") continue; // workers have no DOM
+      frames.push({
+        frameId: s.targetId,
+        sessionId: s.sessionId,
+        ordinal: this.refs.ordinal(s.targetId),
+        url: s.url,
+      });
+    }
+    const input = await capturePage(this.cdpCall(), frames);
+    return { model: buildPageModel(input), pins: this.refs.pins(before, input.loaders ?? {}) };
+  }
+
+  /** Capture, render, and record the refs the text shows (page/refs.ts). */
+  async snapshot(opts: SnapshotOpts = {}): Promise<Snapshot> {
+    const { model, pins } = await this.capture();
+    const scope = opts.scope === undefined ? undefined : scopeIndex(model, opts.scope);
+    const r = render(model, {
+      ...(scope === undefined ? {} : { scope }),
+      ...(opts.max === undefined ? {} : { budget: opts.max }),
+      ...(opts.new ? { isNew: this.refs.isNewer(model, pins) } : {}),
+      all: opts.all === true,
+      interactive: opts.interactive === true,
+    });
+    const ids = new Map<number, RefIdentity>();
+    for (const rec of nodeRecords(model, new Set(r.shown)))
+      ids.set(rec.index, { elementHash: rec.elementHash, fingerprint: fingerprintOf(rec) });
+    this.refs.remember(model, pins, r.shown, ids);
+    this.refs.markSeen(model, pins);
+    return {
+      url: model.url,
+      title: model.title,
+      viewport: model.viewport,
+      frames: model.frames.map((f) => ({ ordinal: f.ordinal, url: f.url })),
+      text: r.text,
+      cut: r.cut,
+    };
+  }
+
+  private log(msg: string): void {
+    this.registry.log(`[${this.browser.name}] ${msg}`);
+  }
+}
+
+// ---- Browser ----
+
+export class Browser {
+  readonly id: string;
+  readonly registry: Registry;
+  label = "";
+  /** The live socket, or null while disconnected (state kept for BROWSER_GRACE_MS). */
+  link: Link | null = null;
+  /** In the order the extension last listed them. */
+  tabs = new Map<ChromeTabId, Tab>();
+  /** Browser-scoped commands (tabs.*). */
+  readonly lane: Lane = newLane();
+  stats: EventStats | null = null;
+  private grace: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(registry: Registry, id: string) {
+    this.registry = registry;
+    this.id = id;
+  }
+
+  get name(): string {
+    return this.label || this.id;
+  }
+
+  get connected(): boolean {
+    return this.link !== null && !this.link.closed;
+  }
+
+  // ---- commands ----
+
+  /**
+   * Queue a command on its lane and resolve with the extension's answer, either
+   * way. No answer (timeout, link gone, tab detached) rejects.
+   */
+  request<B extends CmdBody>(
+    body: B,
+    opts: CallOpts = {},
+  ): Promise<Outcome<WireResults[B["type"]]>> {
+    return new Promise((resolve, reject) => {
+      const sched = classify(body, opts.order);
+      const lane =
+        sched.scope === "browser"
+          ? this.lane
+          : this.tabs.get((body as { tab: ChromeTabId }).tab)?.lane;
+      if (!lane)
+        return reject(new BooeyError("UNKNOWN_TAB", `no tab ${(body as { tab: number }).tab}`));
+      lane.queue.push({
+        body,
+        exclusive: sched.order === "exclusive",
+        timeoutMs: budget(opts.timeoutMs),
+        resolve: resolve as (o: Outcome) => void,
+        reject,
+      });
+      this.pump(lane);
+    });
+  }
+
+  /** request(), with a refusal thrown as its daemon error. */
+  async call<B extends CmdBody>(body: B, opts: CallOpts = {}): Promise<WireResults[B["type"]]> {
+    const o = await this.request(body, opts);
+    if (o.ok) return o.result;
+    throw this.failure(o.err, body);
+  }
+
+  /** An extension error as a daemon error. A tab Chrome no longer has is forgotten here. */
+  failure(err: ExtErr, body: CmdBody): BooeyError {
+    if (err.kind === "no_tab" && "tab" in body) this.forget(body.tab, `tab ${body.tab} is gone`);
+    return fromExtErr(err, body.type === "cdp" ? body.method : body.type);
+  }
+
+  /** Dispatch down the live link, or fail the queue: there is nowhere to send it. */
+  pump(lane: Lane): void {
+    if (this.link && !this.link.closed) {
+      this.link.pump(lane, MAX_INFLIGHT_PER_TAB);
+      return;
+    }
+    for (const q of lane.queue.splice(0))
+      q.reject(new BooeyError("EXT_DISCONNECTED", `browser ${this.name} is disconnected`));
+  }
+
+  /** Fail a lane's queued and in-flight commands, leaving the other lanes running. */
+  failLane(lane: Lane, code: "TAB_DETACHED" | "UNKNOWN_TAB", reason: string): void {
+    for (const q of lane.queue.splice(0)) q.reject(new BooeyError(code, reason));
+    this.link?.failLane(lane, code, reason);
+  }
+
+  // ---- tabs ----
+
+  /** A tab by Chrome id. One unknown here may be moments old: the list is read again first. */
+  async tab(id: ChromeTabId): Promise<Tab> {
+    const known = this.tabs.get(id);
+    if (known) return known;
+    await this.listTabs(true);
+    const t = this.tabs.get(id);
+    if (!t) throw new BooeyError("UNKNOWN_TAB", `no tab ${id} in browser ${this.name}`);
+    return t;
+  }
+
+  /** Add or update one tab from what the extension reported. */
+  track(w: WireTab): Tab {
+    const t = this.tabs.get(w.tab);
+    if (t) {
+      t.info = w;
+      return t;
+    }
+    const tab = new Tab(this, w, this.registry.issueHandle());
+    this.tabs.set(w.tab, tab);
+    this.registry.handles.set(tab.handle, tab);
+    return tab;
+  }
+
+  /** A full tab list: tabs it lacks are closed. */
+  syncTabs(list: WireTab[]): void {
+    const listed = new Set(list.map((w) => w.tab));
+    for (const id of [...this.tabs.keys()])
+      if (!listed.has(id)) this.forget(id, `tab ${id} closed`);
+    const next = new Map<ChromeTabId, Tab>();
+    for (const w of list) next.set(w.tab, this.track(w));
+    this.tabs = next;
+  }
+
+  /** The tab is gone: its handle, its attachment, and its commands with it. */
+  forget(id: ChromeTabId, reason: string): void {
+    const tab = this.tabs.get(id);
+    if (!tab) return;
+    this.tabs.delete(id);
+    this.registry.handles.delete(tab.handle);
+    tab.end();
+    this.failLane(tab.lane, "UNKNOWN_TAB", reason);
+  }
+
+  /** @param fresh false: the list the extension last pushed, no round trip. */
+  async listTabs(fresh = true): Promise<TabInfo[]> {
+    if (fresh) this.syncTabs((await this.call({ type: "tabs.list" })).tabs);
+    return [...this.tabs.values()].map((t) => t.view());
+  }
+
+  /**
+   * Open a background tab. `active: false` is the point: Chrome foregrounds any
+   * tab a user gesture opens, which interrupts the person using the browser.
+   */
+  async openTab(url: string): Promise<{ tab: TabInfo }> {
+    const r = await this.call({ type: "tabs.open", url });
+    return { tab: this.track(r.tab).view() };
+  }
+
+  /**
+   * Forgets the tab on success instead of waiting for the extension's `detached`
+   * push. Chrome does not order that push against this answer, so a caller's
+   * next command could otherwise still find the tab attached.
+   */
+  async closeTab(tab: Tab): Promise<void> {
+    await this.call({ type: "tabs.close", tab: tab.id });
+    this.forget(tab.id, `tab ${tab.id} closed`);
+  }
+
+  /** `focus` also raises the window, which takes OS focus from the human. */
+  async activateTab(tab: Tab, focus: boolean): Promise<{ tab: TabInfo }> {
+    const r = await this.call({ type: "tabs.activate", tab: tab.id, focus });
+    return { tab: this.track(r.tab).view() };
+  }
+
+  // ---- link ----
+
+  /** A new link said hello (or the same link said it again, after a label edit). */
+  bind(link: Link, hello: Hello): void {
+    const old = this.link;
+    this.link = link;
+    link.browser = this;
+    this.label = typeof hello.label === "string" ? hello.label : "";
+    if (this.grace) clearTimeout(this.grace);
+    this.grace = null;
+    if (old && old !== link) {
+      this.registry.log(
+        `replacing stale link for browser ${this.id} (${this.label || "no label"})`,
+      );
+      old.close(4002, "replaced");
+    }
+    this.syncTabs(Array.isArray(hello.tabs) ? hello.tabs : []);
+    if (old !== link) this.reconcile(Array.isArray(hello.attached) ? hello.attached : []);
+  }
+
+  /** Apply what the extension's live debugger sessions say about our attachments. */
+  private reconcile(attached: WireAttached[]): void {
+    const ours = new Set([...this.tabs.values()].filter((t) => t.attachment).map((t) => t.id));
+    const plan = planReconcile(ours, attached);
+    for (const id of plan.keep) this.tabs.get(id)?.keepAcrossGap();
+    for (const id of plan.end) this.tabs.get(id)?.end();
+    for (const a of plan.adopt) this.tabs.get(a.tab)?.adopt(a.filter);
+    if (plan.keep.length + plan.end.length + plan.adopt.length > 0)
+      this.registry.log(
+        `[${this.name}] reconciled: keep ${plan.keep.length}, end ${plan.end.length}, adopt ${plan.adopt.length}`,
+      );
+  }
+
+  /** The link closed with no replacement. Keep the state a while; the browser may come back. */
+  linkLost(): void {
+    this.link = null;
+    this.pump(this.lane);
+    for (const t of this.tabs.values()) this.pump(t.lane);
+    this.grace = setTimeout(() => this.registry.drop(this), BROWSER_GRACE_MS);
+    this.grace.unref?.();
+  }
+
+  onPush(m: Exclude<ExtPush, Hello>): void {
+    switch (m.type) {
+      case "tabs":
+        this.syncTabs(Array.isArray(m.tabs) ? m.tabs : []);
+        return;
+      case "event":
+        this.tabs.get(m.tab)?.onEvent(m.method, m.params, m.session);
+        return;
+      case "detached":
+        this.registry.log(`[${this.name}] tab ${m.tab} detached: ${m.reason || "unknown"}`);
+        this.tabs.get(m.tab)?.detachedByBrowser(`tab ${m.tab} detached: ${m.reason || "unknown"}`);
+        return;
+      case "pong":
+        // matched/filtered is the subscription filter's whole justification; keep it visible.
+        if (m.stats && typeof m.stats === "object") this.stats = m.stats;
+        return;
+      default:
+        this.registry.log(`[${this.name}] unknown push type: ${(m as { type: string }).type}`);
+    }
+  }
+
+  info(): BrowserInfo {
+    const subscriptions = [...this.tabs.values()].flatMap((t) =>
+      t.attachment ? [[t.id, t.attachment.selectors] as const] : [],
+    );
+    return {
+      id: this.id,
+      label: this.label,
+      attached: subscriptions.map(([id]) => id),
+      tabCount: this.tabs.size,
+      inflight: this.link?.pending.size ?? 0,
+      subscriptions: Object.fromEntries(subscriptions),
+      stats: this.stats && {
+        matchedEvents: this.stats.matched,
+        filteredEvents: this.stats.filtered,
+        droppedEvents: this.stats.shed,
+      },
+    };
+  }
+
+  dispose(): void {
+    if (this.grace) clearTimeout(this.grace);
+  }
+}
+
+// ---- Registry ----
+
+export class Registry {
+  /** Random per daemon start; part of every event cursor. */
+  readonly boot = randomBytes(4).toString("hex");
+  readonly browsers = new Map<string, Browser>();
+  /** Every socket, helloed or not (the heartbeat iterates this). */
+  readonly links = new Set<Link>();
+  readonly handles = new Map<TabHandle, Tab>();
+  readonly log: (...a: unknown[]) => void;
+  private nextHandle = 1;
+  private nextGen = 1;
+
+  constructor(log: (...a: unknown[]) => void) {
+    this.log = log;
+  }
+
+  accept(ws: WebSocket): Link {
+    const link = new Link(ws, {
+      onPush: (l, m) => this.onPush(l, m),
+      onClose: (l) => this.onClose(l),
+      log: this.log,
+    });
+    this.links.add(link);
+    return link;
+  }
+
+  issueHandle(): TabHandle {
+    return `t${this.nextHandle++}`;
+  }
+
+  newGen(): number {
+    return this.nextGen++;
+  }
+
+  private onPush(link: Link, m: ExtPush): void {
+    if (m.type === "hello") {
+      this.onHello(link, m);
+      return;
+    }
+    const b = link.browser;
+    // A replaced link can still deliver a frame or two before it closes.
+    if (b && b.link === link) b.onPush(m);
+  }
+
+  /** A v7 extension's hello reaches here too (same `type`/`version`) and gets 4000. */
+  private onHello(link: Link, m: Hello): void {
+    if (m.version !== PROTOCOL_VERSION) {
+      this.log(`hello version mismatch: got ${m.version}, want ${PROTOCOL_VERSION}; closing`);
+      link.close(4000, "version mismatch");
+      return;
+    }
+    if (typeof m.browser !== "string" || !m.browser) {
+      this.log("hello missing browser id; closing");
+      link.close(4000, "missing id");
+      return;
+    }
+    let b = this.browsers.get(m.browser);
+    if (!b) {
+      b = new Browser(this, m.browser);
+      this.browsers.set(m.browser, b);
+    }
+    const again = b.link === link;
+    b.bind(link, m);
+    this.log(`[${b.name}] hello ok (${b.tabs.size} tabs)${again ? " [re-hello]" : ""}`);
+  }
+
+  private onClose(link: Link): void {
+    this.links.delete(link);
+    const b = link.browser;
+    if (b && b.link === link) b.linkLost();
+  }
+
+  /** A browser that stayed away past its grace period. */
+  drop(b: Browser): void {
+    if (b.connected || this.browsers.get(b.id) !== b) return;
+    this.browsers.delete(b.id);
+    for (const t of b.tabs.values()) this.handles.delete(t.handle);
+    this.log(`[${b.name}] dropped after ${BROWSER_GRACE_MS}ms disconnected`);
+  }
+
+  connected(): Browser[] {
+    return [...this.browsers.values()].filter((b) => b.connected);
+  }
+
+  /**
+   * Resolve a selector to one browser. Omitted: the one connected browser. By id
+   * or label, a disconnected browser still in its grace period counts: its
+   * commands then fail EXT_DISCONNECTED (retriable), not UNKNOWN_BROWSER.
+   * @throws 503 none / 404 unknown / 400 ambiguous
+   */
+  resolve(selector: string | null | undefined): Browser {
+    if (selector == null || selector === "") {
+      const ready = this.connected();
+      if (ready.length === 1) return ready[0]!;
+      if (ready.length === 0) throw new BooeyError("NO_BROWSER", "no browser connected");
+      const names = ready.map((b) => b.name).join(", ");
+      throw new BooeyError(
+        "AMBIGUOUS_BROWSER",
+        `${ready.length} browsers connected (${names}); specify browser=<id|label>`,
+      );
+    }
+    const byId = this.browsers.get(selector);
+    if (byId) return byId;
+    const byLabel = [...this.browsers.values()].filter((b) => b.label === selector);
+    if (byLabel.length === 1) return byLabel[0]!;
+    if (byLabel.length > 1)
+      throw new BooeyError(
+        "AMBIGUOUS_BROWSER",
+        `ambiguous label "${selector}" (${byLabel.length} matches); use the browser id`,
+      );
+    throw new BooeyError("UNKNOWN_BROWSER", `no browser matching "${selector}"`);
+  }
+
+  /**
+   * The HTTP parse boundary for a tab: a handle (`t7`, no browser needed) or a
+   * Chrome tab id in the selected browser.
+   */
+  async tab(selector: string | null | undefined, raw: unknown): Promise<Tab> {
+    if (typeof raw === "string" && HANDLE_RE.test(raw)) {
+      const t = this.handles.get(raw as TabHandle);
+      if (!t) throw new BooeyError("UNKNOWN_TAB", `no tab ${raw}; list tabs again`);
+      return t;
+    }
+    const n = typeof raw === "string" && raw !== "" ? Number(raw) : raw;
+    if (typeof n !== "number" || !Number.isInteger(n))
+      throw new BooeyError("BAD_REQUEST", "tabId must be a tab id or a handle like t7");
+    return this.resolve(selector).tab(n as ChromeTabId);
+  }
+
+  list(): BrowserInfo[] {
+    return this.connected().map((b) => b.info());
+  }
+
+  close(): void {
+    for (const link of this.links) link.close(1001, "daemon closing");
+    for (const b of this.browsers.values()) b.dispose();
+  }
+}

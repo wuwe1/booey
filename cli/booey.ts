@@ -358,18 +358,18 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async close() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     out(ensureOk(await post("/tabs/close", withBrowser({ tabId })), "close"));
   },
 
   async activate() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const body = withBrowser({ tabId, focus: flags.focus === true });
     out(ensureOk(await post("/tabs/activate", body), "activate").result.tab);
   },
 
   async attach() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const events = flags.events
       ? String(flags.events)
           .split(",")
@@ -386,7 +386,7 @@ const cmds: Record<string, () => Promise<void>> = {
 
   async events() {
     const sub = args[1];
-    const tabId = numArg(2, "tabId");
+    const tabId = tabArg(2);
     if (sub === "show") {
       out(ensureOk(await get(`/events/subscribe${browserQuery(`tabId=${tabId}`)}`), "events show"));
       return;
@@ -413,12 +413,12 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async detach() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     out(ensureOk(await post("/detach", withBrowser({ tabId })), "detach"));
   },
 
   async eval() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const expression = args[2];
     if (!expression) fail("eval: expected <js>");
     const r = await post(
@@ -450,7 +450,7 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async net() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const sub = args[2];
     if (sub === "list") {
       // Nothing is captured retroactively. With no Network subscription this
@@ -475,22 +475,25 @@ const cmds: Record<string, () => Promise<void>> = {
         }
       }
       const parts = [`tabId=${tabId}`, `filter=${encodeURIComponent("^Network\\.")}`];
-      if (flags.since) parts.push(`since=${encodeURIComponent(flags.since)}`);
+      if (flags.cursor) parts.push(`cursor=${encodeURIComponent(flags.cursor)}`);
       const body = ensureOk(await get(`/events${browserQuery(parts.join("&"))}`), "net list");
       // Filter whole requests by URL, after the events are folded together: the
       // event that carries the URL need not be the one that matched.
       const requests = aggregateRequests(body.events || []).filter(
         (r) => !urlRe || (r.url != null && urlRe.test(r.url)),
       );
-      if (body.truncated) {
+      if (body.reset)
         process.stderr.write(
-          `warning: the event ring overwrote ${body.dropped} events on tab ${tabId} before this pull — the list below has holes\n`,
+          `warning: --cursor is from another attachment of tab ${tabId}; this is everything held\n`,
         );
-      }
+      if (body.truncated)
+        process.stderr.write(
+          `warning: events on tab ${tabId} were lost before this pull; the list below has holes\n`,
+        );
       out(
         PRETTY
           ? requests
-          : { requests, nextSeq: body.nextSeq, dropped: body.dropped, truncated: body.truncated },
+          : { requests, cursor: body.cursor, truncated: body.truncated, reset: body.reset },
       );
       return;
     }
@@ -525,7 +528,7 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async screenshot() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const path = args[2] || `/tmp/booey-${Date.now()}.png`;
     const r = await post(
       "/send",
@@ -543,7 +546,7 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async nav() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const url = args[2];
     if (!url) fail("nav: expected <url>");
     const r = await post(
@@ -558,7 +561,7 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async reload() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     out(ensureOk(await post("/send", withBrowser({ tabId, method: "Page.reload" })), "reload"));
   },
 
@@ -571,7 +574,7 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async send() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const method = args[2];
     if (!method) fail("send: expected <Method>");
     let params = {};
@@ -589,7 +592,7 @@ const cmds: Record<string, () => Promise<void>> = {
   // ---- L2 page model ----
 
   async snapshot() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     const body: Record<string, unknown> = { tabId };
     if (args[2]) body.scope = args[2];
     if (flags.max !== undefined) body.max = Number(flags.max);
@@ -604,12 +607,12 @@ const cmds: Record<string, () => Promise<void>> = {
   },
 
   async page() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     out(ensureOk(await get(`/page${browserQuery(`tabId=${tabId}`)}`), "page"));
   },
 
   async sessions() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     out(
       ensureOk(await get(`/sessions${browserQuery(`tabId=${tabId}`)}`), "sessions").sessions || [],
     );
@@ -621,7 +624,7 @@ const cmds: Record<string, () => Promise<void>> = {
   // Batch (JSON):   booey act <tab> --json '[{"ref":"e12","method":"click"}]'
   // A ref works once a snapshot of the page as it is now has shown it.
   async act() {
-    const tabId = numArg(1, "tabId");
+    const tabId = tabArg(1);
     let actions: any[];
     if (flags.json) {
       try {
@@ -653,7 +656,7 @@ const cmds: Record<string, () => Promise<void>> = {
 
 /** CDP has no back/forward command; step through the tab's history list instead. */
 async function historyStep(ctx: string, delta: number): Promise<void> {
-  const tabId = numArg(1, "tabId");
+  const tabId = tabArg(1);
   const h = ensureOk(
     await post("/send", withBrowser({ tabId, method: "Page.getNavigationHistory" })),
     ctx,
@@ -668,9 +671,12 @@ async function historyStep(ctx: string, delta: number): Promise<void> {
   out(ensureOk(r, ctx));
 }
 
-function numArg(i: number, name: string): number {
-  const v = Number(args[i]);
-  if (!Number.isFinite(v)) fail(`expected <${name}> as 1st arg`);
+/** A Chrome tab id, or a daemon handle like `t7` (which needs no --browser). */
+function tabArg(i: number): number | string {
+  const raw = args[i] ?? "";
+  if (/^t\d+$/.test(raw)) return raw;
+  const v = Number(raw);
+  if (!raw || !Number.isFinite(v)) fail("expected <tabId> (a tab id or a handle like t7)");
   return v;
 }
 
@@ -731,9 +737,11 @@ DAEMON
 BROWSERS
   booey browsers                       # list connected browsers [{id, label, attached}]
 
-TABS / ATTACH        (add --browser <id|label> when >1 browser is connected)
+TABS / ATTACH        (add --browser <id|label> when >1 browser is connected; a <tabId>
+                      may be a handle like t7 instead, which needs no --browser. Commands
+                      that need the debugger attach on first use.)
   booey tabs
-  booey open <url>                     # new background tab; prints {tabId, url, title}
+  booey open <url>                     # new background tab; prints {tabId, handle, url, title, status}
   booey close <tabId>                  # also detaches it
   booey activate <tabId> [--focus]     # select it in its window; --focus also raises the window
   booey attach <tabId> [--events nav,net]     # default: nav (Page lifecycle)
@@ -744,7 +752,7 @@ TABS / ATTACH        (add --browser <id|label> when >1 browser is connected)
 
 INSPECT
   booey eval <tabId> <js> [--await]
-  booey net <tabId> list [--filter <url-re>] [--since <seq>]
+  booey net <tabId> list [--filter <url-re>] [--cursor <c>]
   booey net <tabId> body <requestId>
   booey net <tabId> clear
   booey screenshot <tabId> [<path>]

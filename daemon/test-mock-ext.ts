@@ -28,8 +28,20 @@
 //   Test.cover {on}       a div#cookie-banner over the add-cart button
 //   Test.clicks           what got a mouseReleased, and what text was inserted, since
 //                         the last call
-//   Test.devtools         the tab's next attach is refused the way Chrome refuses a tab
-//                         DevTools holds ("Another debugger is already attached")
+//   Test.devtools         the tab's next attach is refused: Chrome says "Another debugger
+//                         is already attached" and the probe finds the session is not ours
+//   Test.loseDebugger     Chrome drops the tab's debugger session and nothing says so (no
+//                         `detached`): the next command answers "Debugger is not attached"
+//   Test.reconnect {mode, navigate?, ms?}  never answers; drops the WS and says hello again
+//                         `ms` later (default 100). mode "ws": the service worker lived, so
+//                         sessions and filters are kept. "sw": the worker restarted, Chrome
+//                         kept the sessions, the startup probe found them (reported with
+//                         filter null) and no filter is installed. "sw-unprobed": as "sw" but
+//                         the probe missed them (hello lists none; the next attach adopts the
+//                         session Chrome still holds). "debugger": the sessions died too.
+//                         `navigate` swaps the main frame's document while the WS is down,
+//                         so no event announces it.
+//   Test.objects          how many DOM.resolveNode objects are alive (unreleased groups)
 // The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
 // errors (measured): quads and box models in viewport coordinates, a hit test in
 // document coordinates (viewport + scroll), scrollIntoViewIfNeeded scrolling the
@@ -38,6 +50,8 @@
 // Every `attach` (a subscription change is one) re-emits the fake event burst, so
 // a test can advance the /events cursor without detaching. tabs.* edit FAKE_TABS
 // for real, and tabs.close of an attached tab pushes `detached` after it answers.
+// Like Chrome, a command to a tab without our debugger session answers "Debugger
+// is not attached", and one to an unknown tab "No tab with given id N.".
 //
 // The wire is daemon/wire.ts: the command handlers are typed by WireHandlers,
 // so the mock cannot drift from the daemon. Errors go through the same
@@ -53,6 +67,7 @@ import {
 import {
   type CdpCall,
   type ChromeApi,
+  type ChromeTabId,
   type CmdType,
   classifyChromeError,
   type DaemonCmd,
@@ -69,18 +84,24 @@ const PORT = Number(process.argv[2] || 9229);
 const ID = process.argv[3] || `mock-${process.pid}`;
 const LABEL = process.argv[4] || "";
 
-const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ext`);
+const tid = (n: number) => n as ChromeTabId;
 
 const FAKE_TABS: WireTab[] = [
   {
-    tab: 1001,
+    tab: tid(1001),
     url: "https://seller.shopee.tw/portal/product/list",
     title: `${LABEL || ID} 賣場`,
+    status: "complete",
   },
-  { tab: 1002, url: "chrome://newtab/", title: "New Tab" },
+  { tab: tid(1002), url: "chrome://newtab/", title: "New Tab", status: "complete" },
 ];
 
+/** Chrome's side: the tabs this extension holds a debugger session on. Survives a worker restart. */
+const held = new Set<number>();
+/** The service worker's side: the sessions it knows about. Lost when the worker restarts. */
 const attached = new Set<number>();
+/** DOM.resolveNode objects alive, per object group. */
+const objects = new Map<string, number>();
 /** Tabs whose next attach Chrome refuses: DevTools holds them (Test.devtools). */
 const devtools = new Set<number>();
 /** Tabs whose next capture sees the page change mid-capture (Test.dirtyOnSnapshot). */
@@ -281,6 +302,8 @@ function domMethod(m: any): any {
     }
     case "DOM.resolveNode": {
       const n = live(id);
+      const group = String(m.params?.objectGroup ?? "");
+      objects.set(group, (objects.get(group) ?? 0) + 1);
       const tag = n === "detached" ? "button" : n.tag;
       return {
         object: {
@@ -334,7 +357,7 @@ function navigate(tabId: number, to: MockEl[]): void {
   if (subscribed(tabId, "Page.frameNavigated"))
     send({
       type: "event",
-      tab: tabId,
+      tab: tid(tabId),
       method: "Page.frameNavigated",
       params: {
         frame: {
@@ -431,18 +454,26 @@ function frameDoc(tabId: number) {
 
 let nextFakeTabId = 2001;
 const FRESH_ONLY_TAB: WireTab = {
-  tab: 1999,
+  tab: tid(1999),
   url: "mock://fresh-only",
   title: "only via tabs.list",
+  status: "complete",
 };
 /** tabId → the filter `attach` installed, run the way the real ext runs it. */
 const filters = new Map<number, WireFilter>();
 
-/** Throws Chrome's own message for an unknown id; it classifies as no_tab. */
+/** Throws chrome.tabs' own message for an unknown id; it classifies as no_tab. */
 function tabById(tabId: number): WireTab {
   const tab = FAKE_TABS.find((t) => t.tab === tabId);
   if (!tab) throw new Error(`No tab with id: ${tabId}.`);
   return tab;
+}
+
+/** chrome.debugger's own messages: an unknown tab, then a tab we hold no session on. */
+function debuggee(tabId: number): void {
+  if (!FAKE_TABS.some((t) => t.tab === tabId) && tabId !== FRESH_ONLY_TAB.tab)
+    throw new Error(`No tab with given id ${tabId}.`);
+  if (!held.has(tabId)) throw new Error(`Debugger is not attached to the tab with id: ${tabId}.`);
 }
 
 function subscribed(tabId: number, method: string): boolean {
@@ -450,13 +481,38 @@ function subscribed(tabId: number, method: string): boolean {
   return f !== undefined && matchesFilter(f, method);
 }
 
-ws.on("open", () => {
-  log("connected, sending hello");
-  send({ type: "hello", version: PROTOCOL_VERSION, browser: ID, label: LABEL, tabs: FAKE_TABS });
-});
+let ws: WebSocket;
+/** What happens while the WS is down (Test.reconnect); null: a close ends the process. */
+let reconnect: { lose: () => void; ms: number } | null = null;
 
+function connect(): void {
+  ws = new WebSocket(`ws://127.0.0.1:${PORT}/ext`);
+  ws.on("open", () => {
+    log("connected, sending hello");
+    send({
+      type: "hello",
+      version: PROTOCOL_VERSION,
+      browser: ID,
+      label: LABEL,
+      tabs: FAKE_TABS,
+      attached: [...attached].map((tab) => ({ tab: tid(tab), filter: filters.get(tab) ?? null })),
+    });
+  });
+  ws.on("message", (data) => onMessage(data.toString("utf8")));
+  ws.on("close", (code, reason) => {
+    log(`closed code=${code} reason=${reason || "(none)"}`);
+    const plan = reconnect;
+    reconnect = null;
+    if (!plan) process.exit(0);
+    plan.lose();
+    setTimeout(connect, plan.ms);
+  });
+  ws.on("error", (e) => log("error:", e.message));
+}
+
+/** Like the extension's sendToDaemon: nothing goes out while the socket is down. */
 function send(msg: ExtMsg): void {
-  ws.send(JSON.stringify(msg));
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
 // Emits the same three Network events plus one Page event, each only if the
@@ -465,7 +521,7 @@ function send(msg: ExtMsg): void {
 function pushFakeEvents(tabId: number): void {
   setTimeout(() => {
     const emit = (method: string, params: any) => {
-      if (subscribed(tabId, method)) send({ type: "event", tab: tabId, method, params });
+      if (subscribed(tabId, method)) send({ type: "event", tab: tid(tabId), method, params });
     };
     emit("Page.loadEventFired", { timestamp: Date.now() / 1000 });
     emit("Network.requestWillBeSent", {
@@ -539,7 +595,38 @@ function resultFor(m: any): any {
 /** The `result` payload (or a promise of it); null answers nothing. */
 function runCdp(tab: number, call: CdpCall): any {
   const m: any = { tabId: tab, method: call.method, params: call.params, sessionId: call.session };
+  debuggee(tab);
   if (m.method === "Test.noReply") return null;
+  if (m.method === "Test.loseDebugger") {
+    held.delete(tab);
+    attached.delete(tab);
+    filters.delete(tab);
+    return {};
+  }
+  if (m.method === "Test.objects")
+    return { live: [...objects.values()].reduce((a, b) => a + b, 0) };
+  if (m.method === "Runtime.releaseObjectGroup") {
+    objects.delete(String(m.params?.objectGroup ?? ""));
+    return {};
+  }
+  if (m.method === "Test.reconnect") {
+    const mode = String(m.params?.mode ?? "ws");
+    const to = m.params?.navigate;
+    reconnect = {
+      ms: typeof m.params?.ms === "number" ? m.params.ms : 100,
+      lose: () => {
+        if (mode !== "ws") filters.clear();
+        if (mode === "sw-unprobed") attached.clear();
+        if (mode === "debugger") {
+          held.clear();
+          attached.clear();
+        }
+        if (to) navigate(tab, PAGES[to] ?? page);
+      },
+    };
+    setTimeout(() => ws.close(1001, "test reconnect"), 10);
+    return null;
+  }
   // Chrome has no Target.enable — Target events come from setAutoAttach. The
   // real browser answers -32601, so the double must too, or the daemon's
   // NO_ENABLE_DOMAINS skip has nothing holding it in place.
@@ -716,15 +803,22 @@ const COMMANDS: WireHandlers = {
   "tabs.list": async () => ({ tabs: [...FAKE_TABS, FRESH_ONLY_TAB] }),
   "tabs.open": async (m) => {
     // Actually add it, so a caller polling /tabs for the new tab converges.
-    const tab = { tab: nextFakeTabId++, url: m.url, title: `mock ${m.url}` };
+    const tab: WireTab = {
+      tab: tid(nextFakeTabId++),
+      url: m.url,
+      title: `mock ${m.url}`,
+      status: "complete",
+    };
     FAKE_TABS.push(tab);
     send({ type: "tabs", tabs: FAKE_TABS });
     return { tab };
   },
   "tabs.close": async (m) => {
     FAKE_TABS.splice(FAKE_TABS.indexOf(tabById(m.tab)), 1);
-    send({ type: "tabs", tabs: FAKE_TABS });
-    if (attached.delete(m.tab)) {
+    // The extension pushes the tab list debounced (150ms) after the answer.
+    setTimeout(() => send({ type: "tabs", tabs: FAKE_TABS }), 150);
+    if (held.delete(m.tab)) {
+      attached.delete(m.tab);
       filters.delete(m.tab);
       // Chrome does not order onDetach against the tabs.remove answer. Pushing
       // `detached` after the answer is the worst case for the daemon, so the
@@ -737,13 +831,23 @@ const COMMANDS: WireHandlers = {
   attach: async (m) => {
     if (devtools.delete(m.tab))
       throw new Error(`Another debugger is already attached to the tab with id: ${m.tab}.`);
-    attached.add(m.tab);
+    if (!attached.has(m.tab)) {
+      // A session Chrome still holds (the worker restarted) is adopted, as the
+      // extension does after its probe; anything else is a new chrome.debugger.attach.
+      if (!held.has(m.tab)) {
+        if (!FAKE_TABS.some((t) => t.tab === m.tab) && m.tab !== FRESH_ONLY_TAB.tab)
+          throw new Error(`No tab with given id ${m.tab}.`);
+        held.add(m.tab);
+      }
+      attached.add(m.tab);
+    }
     filters.set(m.tab, m.filter);
     const setup = await Promise.all(m.setup.map((call) => outcomeOf(m.tab, call)));
     pushFakeEvents(m.tab); // a fresh burst per subscription change, so tests can advance the cursor
     return { setup };
   },
   detach: async (m) => {
+    held.delete(m.tab);
     attached.delete(m.tab);
     filters.delete(m.tab);
     return {};
@@ -761,10 +865,10 @@ const API: Record<CmdType, ChromeApi> = {
   "tabs.activate": "tabs",
 };
 
-ws.on("message", (data) => {
+function onMessage(raw: string): void {
   let m: DaemonCmd | { type: "ping" };
   try {
-    m = JSON.parse(data.toString("utf8"));
+    m = JSON.parse(raw);
   } catch {
     return;
   }
@@ -791,13 +895,9 @@ ws.on("message", (data) => {
         err: classifyChromeError(API[cmd.type], String((e as Error)?.message || e)),
       }),
   );
-});
+}
 
-ws.on("close", (code, reason) => {
-  log(`closed code=${code} reason=${reason || "(none)"}`);
-  process.exit(0);
-});
-ws.on("error", (e) => log("error:", e.message));
+connect();
 
 function log(...args: any[]): void {
   console.error(`[mock-ext ${LABEL || ID}]`, ...args);

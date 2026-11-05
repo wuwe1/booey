@@ -11,17 +11,19 @@
 //   // ... talk to 127.0.0.1:9224 over HTTP (e.g. via RelayClient) ...
 //   await d.close();
 //
-// The HTTP layer is a thin router: resolve the target browser via the registry,
-// delegate to its ExtConn, and turn a thrown BooeyError into its status and body
-// (errors.ts). Every failure is non-2xx; a success is 200.
+// The HTTP layer is a thin router: resolve the target tab (a handle, or a tab id
+// in the selected browser) through the registry, delegate to it, and turn a
+// thrown BooeyError into its status and body (errors.ts). Every failure is
+// non-2xx; a success is 200. A command that needs the debugger attaches on first
+// use; there is no attach-before-send step.
 
 import http from "node:http";
 import { WebSocketServer } from "ws";
 import { type ActTab, act } from "./act.ts";
 import { ACTIONABLE_MS, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS } from "./config.ts";
 import { BooeyError } from "./errors.ts";
-import { ExtConn, type SnapshotOpts } from "./ext-conn.ts";
-import { ExtRegistry } from "./registry.ts";
+import { parseCursor } from "./events.ts";
+import { type Browser, Registry, type SnapshotOpts, type Tab } from "./state.ts";
 import { DEFAULT_PORT, PROTOCOL_VERSION } from "./wire.ts";
 
 export interface DaemonOptions {
@@ -40,7 +42,7 @@ export interface DaemonOptions {
 }
 
 export interface Daemon {
-  registry: ExtRegistry;
+  registry: Registry;
   httpServer: http.Server;
   wss: WebSocketServer;
   port: number;
@@ -60,7 +62,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   const port = opts.port ?? DEFAULT_PORT;
   const host = opts.host ?? "127.0.0.1";
   const log = opts.log ?? defaultLog;
-  const registry = new ExtRegistry({ log });
+  const registry = new Registry(log);
 
   // ---- http helpers ----
 
@@ -86,12 +88,6 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     res.end(JSON.stringify(body));
   }
 
-  function num(v: string | null): number {
-    const n = Number(v);
-    if (!Number.isFinite(n)) throw new BooeyError("BAD_REQUEST", "tabId must be a number");
-    return n;
-  }
-
   /** The body fields of `POST /snapshot` that shape the text. */
   function snapshotOpts(body: any): SnapshotOpts {
     const o: SnapshotOpts = {};
@@ -115,42 +111,40 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
    * `POST /tabs/<op>`: chrome.tabs operations, keyed by the path's last segment.
    * Each answers its HTTP result body.
    */
-  const TAB_OPS = new Map<string, (conn: ExtConn, body: any) => Promise<object>>([
+  const TAB_OPS = new Map<string, (body: any) => Promise<object>>([
     [
       "open",
-      async (conn, body) => {
+      async (body) => {
         const openUrl = String(body.url || "");
         if (!openUrl) throw new BooeyError("BAD_REQUEST", "missing url");
-        return { ok: true, result: await conn.openTab(openUrl) };
+        return { ok: true, result: await registry.resolve(body.browser).openTab(openUrl) };
       },
     ],
     [
       "close",
-      async (conn, body) => {
-        await conn.closeTab(num(body.tabId));
+      async (body) => {
+        const tab = await registry.tab(body.browser, body.tabId);
+        await tab.browser.closeTab(tab);
         return { ok: true };
       },
     ],
     [
       "activate",
-      async (conn, body) => ({
-        ok: true,
-        result: await conn.activateTab(num(body.tabId), body.focus === true),
-      }),
+      async (body) => {
+        const tab = await registry.tab(body.browser, body.tabId);
+        return { ok: true, result: await tab.browser.activateTab(tab, body.focus === true) };
+      },
     ],
   ]);
 
-  /** One tab's view for L3 (daemon/act.ts): the few ExtConn operations it uses. */
-  function actTab(conn: ExtConn, tabId: number): ActTab {
+  /** One tab's view for L3 (daemon/act.ts): the few Tab operations it uses. */
+  function actTab(tab: Tab): ActTab {
     return {
-      tabId,
-      attached: () => conn.attachedTabs.has(tabId),
-      cdp: conn.cdpCall(tabId),
-      get refs() {
-        return conn.refTable(tabId);
-      },
-      sessionOf: (targetId) => conn.sessionOf(tabId, targetId),
-      capture: () => conn.capturePage(tabId),
+      ready: () => tab.ready(),
+      cdp: tab.cdpCall(),
+      refs: tab.refs,
+      sessionOf: (targetId) => tab.sessionOf(targetId),
+      capture: () => tab.capture(),
       actionableMs: ACTIONABLE_MS,
     };
   }
@@ -184,23 +178,22 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       return;
     }
 
-    // GET endpoints take the browser selector from the query string.
+    // GET endpoints take the browser selector and the tab from the query string.
+    const q = url.searchParams;
+    const tabQ = () => registry.tab(q.get("browser"), q.get("tabId"));
     if (method === "GET" && path === "/tabs") {
-      const conn = registry.resolve(url.searchParams.get("browser"));
+      const b: Browser = registry.resolve(q.get("browser"));
       // fresh=0 reads the list the ext pushes on every tab change instead of
-      // asking it again. Saves a round-trip on a hot path (find-the-tab runs before
-      // basically everything), at the cost of being up to one debounce interval
-      // stale — which for "is the site already open" is fine.
-      const fresh = url.searchParams.get("fresh") !== "0";
-      return sendJson(res, 200, { tabs: await conn.listTabs(fresh) });
+      // asking it again: one fewer round trip on the hot find-the-tab path, at the
+      // cost of being up to one debounce interval stale.
+      return sendJson(res, 200, { tabs: await b.listTabs(q.get("fresh") !== "0") });
     }
     if (method === "GET" && path === "/events") {
-      const conn = registry.resolve(url.searchParams.get("browser"));
-      const tabId = num(url.searchParams.get("tabId"));
-      const filter = url.searchParams.get("filter");
-      const sinceRaw = url.searchParams.get("since");
-      const since = sinceRaw == null || sinceRaw === "" ? 0 : num(sinceRaw);
-      let re = null;
+      const tab = await tabQ();
+      const filter = q.get("filter");
+      const raw = q.get("cursor");
+      const cursor = raw ? parseCursor(raw) : null;
+      let re: RegExp | undefined;
       if (filter) {
         try {
           re = new RegExp(filter);
@@ -208,55 +201,42 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
           throw new BooeyError("BAD_REQUEST", `invalid filter regex: ${(e as Error).message}`);
         }
       }
-      return sendJson(res, 200, conn.readEvents(tabId, { since, filterRe: re }));
+      const att = await tab.ensureAttached();
+      return sendJson(res, 200, att.log.read(registry.boot, cursor, re));
     }
     if (method === "GET" && path === "/sessions") {
-      const conn = registry.resolve(url.searchParams.get("browser"));
-      const tabId = num(url.searchParams.get("tabId"));
-      return sendJson(res, 200, { tabId, sessions: conn.sessionList(tabId) });
+      const tab = await tabQ();
+      return sendJson(res, 200, { tabId: tab.id, sessions: tab.sessionList() });
     }
-    if (method === "GET" && path === "/page") {
-      const conn = registry.resolve(url.searchParams.get("browser"));
-      return sendJson(res, 200, conn.page(num(url.searchParams.get("tabId"))));
-    }
+    if (method === "GET" && path === "/page") return sendJson(res, 200, (await tabQ()).page());
     if (method === "GET" && path === "/events/subscribe") {
-      const conn = registry.resolve(url.searchParams.get("browser"));
-      const tabId = num(url.searchParams.get("tabId"));
-      return sendJson(res, 200, { tabId, events: conn.subscription(tabId) });
+      const tab = await tabQ();
+      return sendJson(res, 200, { tabId: tab.id, events: tab.attachment?.selectors ?? [] });
     }
 
-    // POST endpoints take the browser selector from the body.
+    // POST endpoints take the browser selector and the tab from the body.
     if (method === "POST") {
       const body = await readBody(req);
+      const tabOp = path.startsWith("/tabs/") ? TAB_OPS.get(path.slice("/tabs/".length)) : null;
+      if (tabOp) return sendJson(res, 200, await tabOp(body));
+      const tabB = () => registry.tab(body.browser, body.tabId);
       if (path === "/attach") {
-        const conn = registry.resolve(body.browser);
-        const result = await conn.attach(
-          num(body.tabId),
-          body.events ?? null,
-          body.sessions === true,
-        );
+        const result = await (await tabB()).attach(body.events ?? null, body.sessions === true);
         return sendJson(res, 200, { ok: true, result });
       }
-      if (path === "/sessions/enable") {
-        const conn = registry.resolve(body.browser);
-        return sendJson(res, 200, { ok: true, result: await conn.enableSessions(num(body.tabId)) });
-      }
-      const tabOp = path.startsWith("/tabs/") ? TAB_OPS.get(path.slice("/tabs/".length)) : null;
-      if (tabOp) return sendJson(res, 200, await tabOp(registry.resolve(body.browser), body));
+      if (path === "/sessions/enable")
+        return sendJson(res, 200, { ok: true, result: await (await tabB()).enableSessions() });
       if (path === "/events/subscribe") {
-        const conn = registry.resolve(body.browser);
         if (!Array.isArray(body.events))
           throw new BooeyError("BAD_REQUEST", "events must be an array");
-        const result = await conn.setEvents(num(body.tabId), body.events);
+        const result = await (await tabB()).attach(body.events, false);
         return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/detach") {
-        const conn = registry.resolve(body.browser);
-        await conn.detach(num(body.tabId));
+        await (await tabB()).detach();
         return sendJson(res, 200, { ok: true });
       }
       if (path === "/send") {
-        const conn = registry.resolve(body.browser);
         const cdpMethod = String(body.method || "");
         if (!cdpMethod) throw new BooeyError("BAD_REQUEST", "missing method");
         // `ordered` overrides the classification in sched.ts: force a read to take
@@ -271,7 +251,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         const sessionId = typeof body.sessionId === "string" ? body.sessionId : undefined;
         // A page exception from Runtime.evaluate stays a success: Chrome answered,
         // with exceptionDetails in the result. A CDP error is a 422 CDP_ERROR.
-        const result = await conn.sendCdp(num(body.tabId), cdpMethod, body.params, {
+        const result = await (await tabB()).cdp(cdpMethod, body.params, {
           ...(order ? { order } : {}),
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
           ...(sessionId ? { sessionId } : {}),
@@ -279,19 +259,17 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
         return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/events/clear") {
-        const conn = registry.resolve(body.browser);
-        conn.clearEvents(num(body.tabId));
+        (await tabB()).attachment?.log.clear();
         return sendJson(res, 200, { ok: true });
       }
       if (path === "/snapshot") {
-        const conn = registry.resolve(body.browser);
-        const result = await conn.snapshot(num(body.tabId), snapshotOpts(body));
+        const result = await (await tabB()).snapshot(snapshotOpts(body));
         return sendJson(res, 200, { ok: true, result });
       }
       if (path === "/act") {
-        const tab = actTab(registry.resolve(body.browser), num(body.tabId));
         if (!Array.isArray(body.actions))
           throw new BooeyError("BAD_REQUEST", "actions must be an array");
+        const tab = actTab(await tabB());
         return sendJson(res, 200, { ok: true, result: { results: await act(tab, body.actions) } });
       }
     }
@@ -325,12 +303,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       ws.close(4001, "local only");
       return;
     }
-    const conn = new ExtConn(ws, {
-      onHello: (c) => registry.onHello(c),
-      onClose: (c) => registry.remove(c),
-      log,
-    });
-    registry.add(conn);
+    registry.accept(ws);
     log("ext connected (awaiting hello)");
   });
 
@@ -338,14 +311,14 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
   // keeps an embedding host process alive.
   const heartbeat = setInterval(() => {
     const now = Date.now();
-    for (const conn of registry.conns) {
-      if (now - conn.lastSeen > NO_DATA_TIMEOUT_MS) {
-        log(`[${conn.name}] silent > ${NO_DATA_TIMEOUT_MS / 1000}s, closing`);
-        conn.close(4003, "silent");
+    for (const link of registry.links) {
+      if (now - link.lastSeen > NO_DATA_TIMEOUT_MS) {
+        log(`[${link.name}] silent > ${NO_DATA_TIMEOUT_MS / 1000}s, closing`);
+        link.close(4003, "silent");
         continue;
       }
       try {
-        conn.send({ type: "ping" });
+        link.send({ type: "ping" });
       } catch {
         /* will be cleaned up on close */
       }
@@ -355,13 +328,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
 
   async function close(): Promise<void> {
     clearInterval(heartbeat);
-    for (const conn of registry.conns) {
-      try {
-        conn.close(1001, "daemon closing");
-      } catch {
-        /* already gone */
-      }
-    }
+    registry.close();
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     const closed = new Promise<void>((resolve) => httpServer.close(() => resolve()));
     // server.close() only stops accepting and then waits for existing sockets to

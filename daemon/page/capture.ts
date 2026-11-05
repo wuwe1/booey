@@ -149,7 +149,7 @@ export interface CaptureInput {
 export type CdpCall = (method: string, params: object, sessionId?: string) => Promise<any>;
 
 /** frameId → loaderId over a Page.getFrameTree answer (in-process child frames included). */
-function loadersOf(tree: any, into: Record<string, string>): Record<string, string> {
+export function loadersOf(tree: any, into: Record<string, string>): Record<string, string> {
   const f = tree?.frame;
   if (f?.id && f.loaderId) into[f.id] = f.loaderId;
   for (const c of tree?.childFrames ?? []) loadersOf(c, into);

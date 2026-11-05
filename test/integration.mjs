@@ -110,7 +110,7 @@ try {
   chkc("has shopee-A", JSON.stringify(browsers), "shopee-A");
   chkc("has shopee-B", JSON.stringify(browsers), "shopee-B");
 
-  // addressing (eval via /send requires attach first)
+  // addressing
   await jpost("/attach", { browser: "shopee-A", tabId: 1001, events: ["net"] });
   await jpost("/attach", { browser: "shopee-B", tabId: 1002 });
   const evalReq = (tabId, browser) =>
@@ -141,22 +141,65 @@ try {
       .status,
     404,
   );
+  const firstUse = await jpost("/send", {
+    browser: "shopee-B",
+    tabId: 1001,
+    method: "Page.reload",
+    params: {},
+  });
+  chk("a command on a tab nobody attached attaches it on first use", firstUse.status, 200);
   chk(
-    "not-attached status 409",
-    (await jpost("/send", { browser: "shopee-B", tabId: 1001, method: "Page.reload", params: {} }))
-      .status,
-    409,
+    "...with the default subscription",
+    (await jget("/page?browser=shopee-B&tabId=1001")).body.events.includes("Page.loadEventFired"),
+    true,
   );
 
   // tabs per browser
   chkc("tabs A", JSON.stringify((await jget("/tabs?browser=shopee-A")).body.tabs), "shopee-A");
   chkc("tabs B", JSON.stringify((await jget("/tabs?browser=shopee-B")).body.tabs), "shopee-B");
 
+  // tab handles: daemon-issued, unique across browsers, enough to name a tab alone
+  const listA = (await jget("/tabs?browser=shopee-A")).body.tabs;
+  const listB = (await jget("/tabs?browser=shopee-B")).body.tabs;
+  chk(
+    "every listed tab carries a handle and a status",
+    [...listA, ...listB].every((t) => /^t\d+$/.test(t.handle) && t.status === "complete"),
+    true,
+  );
+  chk(
+    "handles are unique across browsers",
+    new Set([...listA, ...listB].map((t) => t.handle)).size,
+    listA.length + listB.length,
+  );
+  const handleB = listB.find((t) => t.tabId === 1001).handle;
+  chkc(
+    "a handle names its tab with no browser selector, with two browsers connected",
+    (await jpost("/send", { tabId: handleB, method: "Runtime.evaluate", params: {} })).body.result
+      ?.result?.value,
+    "shopee-B (mock)",
+  );
+  chk(
+    "...and the same handle again later",
+    (await jget("/tabs?browser=shopee-B")).body.tabs.find((t) => t.tabId === 1001).handle,
+    handleB,
+  );
+  chk(
+    "an unknown handle is 404 UNKNOWN_TAB",
+    (await jpost("/send", { tabId: "t9999", method: "Runtime.evaluate" })).body.code,
+    "UNKNOWN_TAB",
+  );
+
   // event cache isolation
   await wait(350); // mock pushes events 200ms after attach
   const evA = (await jget("/events?browser=shopee-A&tabId=1001")).body;
   chkc("A has REQ-001", JSON.stringify(evA.events), "REQ-001");
-  chk("B 1001 empty", (await jget("/events?browser=shopee-B&tabId=1001")).body.events.length, 0);
+  chk(
+    "B's tab 1001 holds none of A's events",
+    JSON.stringify((await jget("/events?browser=shopee-B&tabId=1001")).body.events).includes(
+      "REQ-001",
+    ),
+    false,
+  );
 
   // ---- v4: event subscriptions ----
 
@@ -207,19 +250,24 @@ try {
   chkc("unknown domain reported as failed", JSON.stringify(badDom.body.result?.failed), "Bogus");
 
   // Cursor: a second burst is readable incrementally, without re-reading the first.
-  chk("first pull nextSeq", evA.nextSeq, 3);
+  chk(
+    "a cursor names the boot, the attachment, and the last seq",
+    /^\w+\.\d+\.3$/.test(evA.cursor),
+    true,
+  );
   await jpost("/events/subscribe", { browser: "shopee-A", tabId: 1001, events: ["net"] });
   await wait(350);
-  const inc = (await jget(`/events?browser=shopee-A&tabId=1001&since=${evA.nextSeq}`)).body;
-  chk("since cursor returns only the new events", inc.events.length, 3);
-  chk("since cursor starts at seq 4", inc.events[0].seq, 4);
-  chk("incremental pull is not truncated", inc.truncated, false);
+  const inc = (await jget(`/events?browser=shopee-A&tabId=1001&cursor=${evA.cursor}`)).body;
+  chk("a cursor returns only the new events", inc.events.length, 3);
+  chk("...starting at seq 4", inc.events[0].seq, 4);
+  chk("an incremental pull is not truncated", inc.truncated, false);
+  chk("...nor reset", inc.reset, false);
 
-  // Same buffer read from 0: cap is 4, six events were pushed, so it has holes
+  // The same log read whole: cap is 4, six events were pushed, so it has holes
   // and says so instead of quietly returning a short list.
   const full = (await jget("/events?browser=shopee-A&tabId=1001")).body;
-  chk("full pull reports truncation", full.truncated, true);
-  chk("full pull reports how many were lost", full.dropped, 2);
+  chk("a whole read of an overwritten ring reports truncation", full.truncated, true);
+  chk("...holding the newest four", full.events.map((e) => e.seq).join(), "3,4,5,6");
 
   // Subscription state survives being asked for.
   chkc(
@@ -241,16 +289,18 @@ try {
     netList("--filter", "no-such-api").requests.length,
     0,
   );
-  const held = (await jget("/events?browser=shopee-A&tabId=1001")).body.events;
-  const sent = held.findLast((e) => e.method === "Network.requestWillBeSent");
+  const held = (await jget("/events?browser=shopee-A&tabId=1001")).body;
+  const sent = held.events.findLast((e) => e.method === "Network.requestWillBeSent");
+  const afterSent = `${held.cursor.split(".").slice(0, 2).join(".")}.${sent.seq}`;
   chk(
     "CLI net list takes the URL from the response when requestWillBeSent is not in view",
-    netList("--since", String(sent.seq)).requests[0]?.url,
+    netList("--cursor", afterSent).requests[0]?.url,
     "https://seller.shopee.tw/api/v3/opt/mpsku/list/v2/get_product_extensive_info",
   );
 
   // An event that lands for a tab nobody attached (a late one, after a detach)
   // must not bring that tab's state back.
+  await jget("/tabs?browser=shopee-A"); // the daemon knows tab 1999 (only tabs.list has it)
   for (const ev of [
     {
       method: "Target.attachedToTarget",
@@ -265,43 +315,57 @@ try {
       params: { tabId: 1999, ...ev },
     });
   await wait(100);
+  const stray = (await jget("/page?browser=shopee-A&tabId=1999")).body;
   chk(
-    "stray event for an unattached tab is not cached",
-    (await jget("/events?browser=shopee-A&tabId=1999")).body.events.length,
-    0,
+    "a stray event does not attach the tab or move its revision",
+    `${stray.attached} ${stray.revision}`,
+    "false 0",
   );
   chk(
-    "...does not open a session pool",
+    "...nor open a session pool",
     (await jget("/sessions?browser=shopee-A&tabId=1999")).body.sessions.length,
     0,
   );
   chk(
-    "...does not move a revision",
-    (await jget("/page?browser=shopee-A&tabId=1999")).body.revision,
-    0,
+    "a tab the browser does not have is 404 UNKNOWN_TAB, not a zero-filled answer",
+    `${(await jget("/page?browser=shopee-A&tabId=4242")).status} ${(await jget("/events?browser=shopee-A&tabId=4242")).body.code}`,
+    "404 UNKNOWN_TAB",
   );
 
-  // A cursor must stay honest across a reattach, which replaces the ring.
+  // A cursor must stay honest across a reattach, which starts a new log.
   const evB = (q) => jget(`/events?browser=shopee-B&tabId=1002${q}`).then((r) => r.body);
   await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1002, events: ["nav"] });
   await wait(350);
   const beforeReset = await evB("");
-  chk("two bursts held before the reset", beforeReset.nextSeq, 2);
+  chk("two bursts held before the re-attach", beforeReset.events.length, 2);
   await jpost("/detach", { browser: "shopee-B", tabId: 1002 });
   await jpost("/attach", { browser: "shopee-B", tabId: 1002 });
+  await jpost("/events/subscribe", { browser: "shopee-B", tabId: 1002, events: ["nav"] });
   await wait(350);
-  const caughtUp = await evB(`&since=${beforeReset.nextSeq}`);
-  chk("a caught-up cursor sees the post-reattach event", caughtUp.events.length, 1);
-  chk("...not reported as a loss", caughtUp.truncated, false);
+  // The new log holds as many events as the old cursor had read, so only the
+  // generation tells the two apart.
+  const caughtUp = await evB(`&cursor=${beforeReset.cursor}`);
+  chk("a cursor from before a re-attach reads reset, never silence", caughtUp.reset, true);
+  chk("...and gets everything the new attachment holds", caughtUp.events.length, 2);
   chk(
-    "a cursor with unread events before the reattach is told they are gone",
-    (await evB(`&since=${beforeReset.nextSeq - 1}`)).truncated,
+    "...whose own cursor reads on without a reset",
+    (await evB(`&cursor=${caughtUp.cursor}`)).reset,
+    false,
+  );
+  chk(
+    "a cursor from another daemon boot reads reset",
+    (await evB(`&cursor=${caughtUp.cursor.replace(/^\w+/, "otherboot")}`)).reset,
     true,
   );
   chk(
-    "a cursor from another timeline (ahead of nextSeq) reads as truncated",
-    (await evB("&since=100")).truncated,
+    "a cursor ahead of the log was never issued: reset",
+    (await evB(`&cursor=${caughtUp.cursor.replace(/\d+$/, "100")}`)).reset,
     true,
+  );
+  chk(
+    "a malformed cursor is 400",
+    (await jget("/events?browser=shopee-B&tabId=1002&cursor=x")).status,
+    400,
   );
 
   // concurrency
@@ -423,8 +487,8 @@ try {
   );
   chk(
     "...and the tab is not left half-attached",
-    (await sendA(1002, "Runtime.evaluate", {})).body.code,
-    "TAB_NOT_ATTACHED",
+    (await jget("/page?browser=shopee-A&tabId=1002")).body.attached,
+    false,
   );
   const freshSessions = await jpost("/attach", {
     browser: "shopee-A",
@@ -592,6 +656,22 @@ try {
     '200 ["你好"]',
   );
 
+  chk(
+    "each action releases the page objects it resolved",
+    (await sendA(1002, "Test.objects", {})).body.result.live,
+    0,
+  );
+
+  // The debugger went away and nothing said so: the command never reached the
+  // page, so the daemon re-attaches and sends it once more.
+  await sendA(1002, "Test.loseDebugger", {});
+  const healedSend = await sendA(1002, "Runtime.evaluate", { expression: "x" });
+  chk(
+    "a command that finds the debugger gone re-attaches and runs once",
+    `${healedSend.status} ${healedSend.body.result?.result?.value}`,
+    "200 shopee-A (mock)",
+  );
+
   // ---- v7: tab operations ----
   const tabIdsA = async () => (await jget("/tabs?browser=shopee-A")).body.tabs.map((t) => t.tabId);
   const opened = await jpost("/tabs/open", { browser: "shopee-A", url: "https://example.com/new" });
@@ -608,27 +688,31 @@ try {
   const closed = await jpost("/tabs/close", { browser: "shopee-A", tabId: newTab.tabId });
   chk("tabs/close does not queue behind the tab's wedged command", msSince(t) < 250, true);
   chk("tabs/close answers {ok:true}", JSON.stringify(closed.body), '{"ok":true}');
+  const browserA = (await jget("/browsers")).body.browsers.find((b) => b.label === "shopee-A");
+  chk(
+    "a closed tab leaves the attached list at once, before the ext's detached push",
+    browserA.attached.includes(newTab.tabId),
+    false,
+  );
   const afterClose = await sendA(newTab.tabId, "Runtime.evaluate", {});
   chk(
-    "send right after close is 409 TAB_NOT_ATTACHED, before the ext's detached push",
+    "send right after close is 404 UNKNOWN_TAB",
     `${afterClose.status} ${afterClose.body.code}`,
-    "409 TAB_NOT_ATTACHED",
+    "404 UNKNOWN_TAB",
   );
-  const browserA = (await jget("/browsers")).body.browsers.find((b) => b.label === "shopee-A");
-  chk("closed tab leaves the attached list", browserA.attached.includes(newTab.tabId), false);
   const wedgedR = await wedged;
   chk(
-    "closing fails the tab's in-flight command as detached",
+    "closing fails the tab's in-flight command: the tab is gone",
     `${wedgedR.status} ${wedgedR.body.code}`,
-    "409 TAB_DETACHED",
+    "404 UNKNOWN_TAB",
   );
   chk("closed tab leaves /tabs", (await tabIdsA()).includes(newTab.tabId), false);
   for (const op of ["close", "activate"]) {
     const r = await jpost(`/tabs/${op}`, { browser: "shopee-A", tabId: 4242 });
     chk(
-      `tabs/${op} of an unknown id is 404 TAB_NOT_FOUND`,
+      `tabs/${op} of an unknown id is 404 UNKNOWN_TAB`,
       `${r.status} ${r.body.code} ${r.body.retriable}`,
-      "404 TAB_NOT_FOUND false",
+      "404 UNKNOWN_TAB false",
     );
   }
   chk(
@@ -678,6 +762,118 @@ try {
     "CLI forward goes to the next history entry",
     cli("forward", "1001", "--browser", "shopee-A"),
     '"sawEntryId":13',
+  );
+
+  // ---- reconnect: the Browser outlives its link, the Tab its attachment ----
+  const page1001 = () => jget("/page?browser=shopee-A&tabId=1001").then((r) => r.body);
+  const readA = (cursor) =>
+    jget(`/events?browser=shopee-A&tabId=1001${cursor ? `&cursor=${cursor}` : ""}`).then(
+      (r) => r.body,
+    );
+  /** Drop browser A's link (the mock says hello again) and wait for it to be back. */
+  async function reconnectA(params) {
+    const r = await sendA(1001, "Test.reconnect", params);
+    const back = await pollUntil(async () => {
+      const bs = (await jget("/browsers")).body.browsers;
+      return bs.some((b) => b.label === "shopee-A");
+    });
+    await wait(300); // the reconcile's attach round trip, and the burst it re-emits
+    return { r, back };
+  }
+  await sendA(1001, "Test.page", { name: "base" });
+  await jpost("/attach", { browser: "shopee-A", tabId: 1001, events: ["net"] });
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
+  await clicksA();
+  await wait(300);
+  let mark = await readA();
+
+  const gone1 = await reconnectA({ mode: "ws", ms: 400 });
+  chk(
+    "the command in flight when the link drops fails retriable",
+    `${gone1.r.status} ${gone1.r.body.code} ${gone1.r.body.retriable}`,
+    "503 EXT_DISCONNECTED true",
+  );
+  chk("the browser comes back under the same id", !!gone1.back, true);
+  const kept = await readA(mark.cursor);
+  chk("WS drop with the worker alive keeps the attachment", (await page1001()).attached, true);
+  chk("...and the cursor's attachment: no reset", kept.reset, false);
+  chk("...and reports the gap as truncated, never as silence", kept.truncated, true);
+  chk("...the events after the gap arrive", JSON.stringify(kept.events).includes("REQ-001"), true);
+  chk("...reading on from there is whole again", (await readA(kept.cursor)).truncated, false);
+  const keptRef = await act(1001, [{ ref: "e4", method: "click" }]);
+  chk(
+    "...and the refs: a ref from before the drop clicks its element",
+    `${keptRef.status} ${JSON.stringify(await clicksA())}`,
+    '200 ["add-cart"]',
+  );
+
+  const during = sendA(1001, "Test.reconnect", { mode: "ws", ms: 500 });
+  await wait(100);
+  const whileAway = await sendA(1001, "Runtime.evaluate", {});
+  chk(
+    "while the link is down the browser is still known: 503 EXT_DISCONNECTED, not 404",
+    `${whileAway.status} ${whileAway.body.code}`,
+    "503 EXT_DISCONNECTED",
+  );
+  await during;
+  await pollUntil(async () =>
+    (await jget("/browsers")).body.browsers.some((b) => b.label === "shopee-A"),
+  );
+  await wait(300);
+
+  mark = await readA();
+  await reconnectA({ mode: "ws", navigate: "base" });
+  const navRef = await act(1001, [{ ref: "e4", method: "click" }]);
+  chk(
+    "a navigation while the link was down: the ref is STALE_REF, though the node id is reused",
+    `${navRef.status} ${navRef.body.code} ${JSON.stringify(await clicksA())}`,
+    "409 STALE_REF []",
+  );
+  await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
+
+  mark = await readA();
+  await reconnectA({ mode: "sw" });
+  const afterSw = await readA(mark.cursor);
+  chk(
+    "a worker restart that kept the session: the attachment and its cursor stay",
+    `${(await page1001()).attached} ${afterSw.reset} ${afterSw.truncated}`,
+    "true false true",
+  );
+  chk(
+    "...the filter is installed again, so events flow",
+    JSON.stringify(afterSw.events).includes("REQ-001"),
+    true,
+  );
+  const swAttach = await jpost("/attach", { browser: "shopee-A", tabId: 1001, events: ["net"] });
+  chk("...and attaching it again is no DEBUGGER_BUSY", swAttach.status, 200);
+
+  mark = await readA();
+  await reconnectA({ mode: "sw-unprobed" });
+  chk(
+    "a worker restart that lost track of the session ends the attachment",
+    (await page1001()).attached,
+    false,
+  );
+  const reattached = await act(1001, [{ ref: "e4", method: "click" }]);
+  chk(
+    "...the next use re-attaches (adopting the session Chrome kept), and a ref of the same document still clicks",
+    `${reattached.status} ${JSON.stringify(await clicksA())}`,
+    '200 ["add-cart"]',
+  );
+  chk(
+    "...its log is a new generation: the old cursor reads reset",
+    (await readA(mark.cursor)).reset,
+    true,
+  );
+
+  mark = await readA();
+  await reconnectA({ mode: "debugger" });
+  chk("the debugger died with the worker: the attachment ends", (await page1001()).attached, false);
+  const reborn = await readA(mark.cursor);
+  chk(
+    "...and the next read attaches afresh: reset, never silence",
+    `${reborn.reset} ${(await page1001()).attached}`,
+    "true true",
   );
 
   // same-id reconnect keeps identity (kicks stale, updates label)

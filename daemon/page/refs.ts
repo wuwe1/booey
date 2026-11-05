@@ -98,11 +98,29 @@ export class RefTable {
    */
   pins(before: ReadonlyMap<string, string>, loaders: Record<string, string>): Map<string, string> {
     const pins = new Map(before);
-    for (const [frameId, loaderId] of Object.entries(loaders)) {
+    for (const [frameId, loaderId] of Object.entries(loaders))
       if (!pins.has(frameId)) pins.set(frameId, loaderId);
-      if (!this.frames.has(frameId)) this.frames.set(frameId, loaderId);
-    }
+    this.seed(loaders);
     return pins;
+  }
+
+  /**
+   * Fill in frames from a Page.getFrameTree answer. An entry an event wrote is
+   * never replaced: the answer can reach the daemon after a newer navigation.
+   */
+  seed(loaders: Record<string, string>): void {
+    for (const [frameId, loaderId] of Object.entries(loaders))
+      if (!this.frames.has(frameId)) this.frames.set(frameId, loaderId);
+  }
+
+  /**
+   * Nothing observed the frames for a while (detached, or the link dropped), so
+   * no entry can be trusted. Every ref reads STALE_REF until its frame is read
+   * again; one whose document is still loaded then works again, because
+   * backendNodeIds outlive a debugger session (measured on real Chromium).
+   */
+  forgetFrames(): void {
+    this.frames.clear();
   }
 
   /** Record what a snapshot showed, pinned per document (see pins()). */

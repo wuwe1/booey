@@ -13,9 +13,8 @@ export const ERRORS = {
   AMBIGUOUS_BROWSER: { http: 400, retriable: false }, // selector omitted with >1, or matched several
   NOT_FOUND: { http: 404, retriable: false }, //         unknown path; a snapshot scope not on the page
   UNKNOWN_BROWSER: { http: 404, retriable: false },
-  TAB_NOT_FOUND: { http: 404, retriable: false }, //     no tab with that id
+  UNKNOWN_TAB: { http: 404, retriable: false }, //       no tab with that id or handle (or it closed)
   UNKNOWN_REF: { http: 404, retriable: false }, //       malformed, or never shown for this tab
-  TAB_NOT_ATTACHED: { http: 409, retriable: false }, //  /send or subscribe before /attach
   TAB_DETACHED: { http: 409, retriable: true }, //       debugger taken away mid-command
   STALE_REF: { http: 409, retriable: false }, //         its document is gone, or its node is
   NOT_INTERACTABLE: { http: 409, retriable: true }, //   no box / covered (the message names the cover)
@@ -23,8 +22,7 @@ export const ERRORS = {
   CDP_ERROR: { http: 422, retriable: false }, //         Chrome refused the command
   INTERNAL: { http: 500, retriable: false },
   NO_BROWSER: { http: 503, retriable: true },
-  EXT_NOT_READY: { http: 503, retriable: true }, //      connected, no hello yet
-  EXT_DISCONNECTED: { http: 503, retriable: true }, //   the browser went away mid-command
+  EXT_DISCONNECTED: { http: 503, retriable: true }, //   the browser's link is down (it may come back)
   TIMEOUT: { http: 504, retriable: true }, //            a command got no answer in its budget
 } as const satisfies Record<string, { http: number; retriable: boolean }>;
 
@@ -70,7 +68,7 @@ export function isCdpRefusal(e: unknown): e is BooeyError {
 }
 
 const BY_KIND: Record<ExtErr["kind"], ErrorCode> = {
-  no_tab: "TAB_NOT_FOUND",
+  no_tab: "UNKNOWN_TAB",
   not_attached: "TAB_DETACHED",
   debugger_busy: "DEBUGGER_BUSY",
   no_session: "CDP_ERROR",

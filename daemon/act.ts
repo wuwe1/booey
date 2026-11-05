@@ -12,16 +12,16 @@
 
 import { ACTION_METHODS, type ActionDraft, type ActionResult } from "./actions.ts";
 import { BooeyError } from "./errors.ts";
-import type { Captured } from "./ext-conn.ts";
 import type { CdpCall } from "./page/capture.ts";
 import * as input from "./page/input.ts";
 import { type RefIdentity, type RefTable, type ResolvedRef, refOf } from "./page/refs.ts";
 import { fingerprintOf, fuzzyRelocate, nodeRecords } from "./page-model.ts";
+import type { Captured } from "./state.ts";
 
 /** What L3 needs from one tab. */
 export interface ActTab {
-  tabId: number;
-  attached(): boolean;
+  /** Attached (on first use) and the frame table current, so refs can resolve. */
+  ready(): Promise<void>;
   cdp: CdpCall;
   refs: RefTable;
   sessionOf(targetId: string): string | null;
@@ -49,7 +49,7 @@ export async function act(tab: ActTab, drafts: ActionDraft[]): Promise<ActionRes
   );
   if (unnamed)
     throw new BooeyError("BAD_REQUEST", `${unnamed.method} needs a ref (or a cached elementHash)`);
-  if (!tab.attached()) throw new BooeyError("TAB_NOT_ATTACHED", `tab ${tab.tabId} not attached`);
+  await tab.ready();
   const results: ActionResult[] = [];
   let skip: string | null = null;
   for (const d of drafts) {
@@ -117,26 +117,58 @@ async function relocate(
   return { el, healed: score === null ? null : { score, id } };
 }
 
-function perform(tab: ActTab, d: ActionDraft, el: ResolvedRef | null): Promise<void> {
+let nextGroup = 1;
+
+/**
+ * Each action's remote objects (DOM.resolveNode) go in a group of their own,
+ * released when the action ends: Chrome holds them until then. A group per
+ * action, so one action's release never pulls objects out from under another
+ * action running on the same tab.
+ */
+async function perform(tab: ActTab, d: ActionDraft, el: ResolvedRef | null): Promise<void> {
+  const objectGroup = `booey-${nextGroup++}`;
+  const used = new Set<string | undefined>();
+  const cdp: CdpCall = (method, params, sessionId) => {
+    if (method !== "DOM.resolveNode") return tab.cdp(method, params, sessionId);
+    used.add(sessionId);
+    return tab.cdp(method, { ...params, objectGroup }, sessionId);
+  };
+  try {
+    await dispatch(cdp, tab.actionableMs, d, el);
+  } finally {
+    await Promise.all(
+      [...used].map((s) =>
+        tab.cdp("Runtime.releaseObjectGroup", { objectGroup }, s).catch(() => {}),
+      ),
+    );
+  }
+}
+
+function dispatch(
+  cdp: CdpCall,
+  waitMs: number,
+  d: ActionDraft,
+  el: ResolvedRef | null,
+): Promise<void> {
   const arg = d.args?.[0] ?? "";
-  const wait = { waitMs: tab.actionableMs };
+  const wait = { waitMs };
   switch (d.method) {
     case "click":
-      return input.click(tab.cdp, el!, wait);
+      return input.click(cdp, el!, wait);
     case "doubleClick":
-      return input.click(tab.cdp, el!, { ...wait, double: true });
+      return input.click(cdp, el!, { ...wait, double: true });
     case "hover":
-      return input.hover(tab.cdp, el!, wait);
+      return input.hover(cdp, el!, wait);
     case "fill":
-      return input.fill(tab.cdp, el!, arg);
+      return input.fill(cdp, el!, arg);
     case "type":
-      return input.typeText(tab.cdp, el, arg);
+      return input.typeText(cdp, el, arg);
     case "press":
       if (!arg) throw new BooeyError("BAD_REQUEST", 'press needs a key, e.g. args: ["Enter"]');
-      return input.press(tab.cdp, el, arg);
+      return input.press(cdp, el, arg);
     case "scrollTo":
-      return input.scrollTo(tab.cdp, el!);
+      return input.scrollTo(cdp, el!);
     case "selectOption":
-      return input.selectOption(tab.cdp, el!, arg);
+      return input.selectOption(cdp, el!, arg);
   }
 }

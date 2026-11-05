@@ -30,6 +30,13 @@ export const HEARTBEAT_MS = 25_000; // daemon→ext ping cadence (keeps MV3 SW a
 export const NO_DATA_TIMEOUT_MS = 60_000; // close a conn that goes silent this long
 export const EVENT_CACHE_CAP = envNum("BOOEY_EVENT_CACHE_CAP", 1000); // per-(browser,tab) ring capacity
 export const MAX_INFLIGHT_PER_TAB = 8; // cap on concurrent unordered commands per tab
+/**
+ * How long a disconnected browser's state (tabs, handles, attachments, refs,
+ * event logs) waits for the same browser id to reconnect. An MV3 service worker
+ * that died is woken by an alarm (30s floor) and then backs off, so this covers
+ * a full restart with room to spare.
+ */
+export const BROWSER_GRACE_MS = envNum("BOOEY_BROWSER_GRACE_MS", 120_000);
 /** How long /act waits for an element to get a box and come uncovered before NOT_INTERACTABLE. */
 export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
 
@@ -78,7 +85,7 @@ export const EVENT_PRESETS: Record<string, string[]> = {
 /**
  * Events that mean "whatever you knew about this page's structure may be stale".
  *
- * Each one bumps the tab's revision (see ExtConn). A caller compares the
+ * Each one bumps the tab's revision (see Tab in state.ts). A caller compares the
  * revision before and after an action; different means the page moved under it.
  *
  * Fidelity scales with the subscription: `nav` (the default) catches navigation

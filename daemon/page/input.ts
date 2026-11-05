@@ -18,6 +18,9 @@
 // offset), so each hit test adds its session's Page.getLayoutMetrics scroll. A
 // detached node still answers getContentQuads (with no quads) and resolveNode,
 // while scrollIntoViewIfNeeded refuses it.
+//
+// The remote objects DOM.resolveNode makes here go in the group the caller's
+// `cdp` puts them in (act.ts gives each action one and releases it after).
 
 import { BooeyError, isCdpRefusal } from "../errors.ts";
 import type { CdpCall } from "./capture.ts";
@@ -43,7 +46,6 @@ export const PAGE_FN = {
 } as const;
 
 const RETRY_GAP_MS = 100;
-const OBJECT_GROUP = "booey";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -59,11 +61,7 @@ function stale(el: ResolvedRef) {
 async function diagnose(cdp: CdpCall, el: ResolvedRef): Promise<Error> {
   const s = el.session ?? undefined;
   try {
-    const { object } = await cdp(
-      "DOM.resolveNode",
-      { backendNodeId: el.node, objectGroup: OBJECT_GROUP },
-      s,
-    );
+    const { object } = await cdp("DOM.resolveNode", { backendNodeId: el.node }, s);
     const r = await cdp(
       "Runtime.callFunctionOn",
       { objectId: object.objectId, functionDeclaration: PAGE_FN.isConnected, returnByValue: true },
@@ -87,11 +85,7 @@ async function onNode(cdp: CdpCall, el: ResolvedRef, method: string, params: obj
 }
 
 async function objectOf(cdp: CdpCall, backendNodeId: number, session?: string): Promise<string> {
-  const { object } = await cdp(
-    "DOM.resolveNode",
-    { backendNodeId, objectGroup: OBJECT_GROUP },
-    session,
-  );
+  const { object } = await cdp("DOM.resolveNode", { backendNodeId }, session);
   return object.objectId;
 }
 

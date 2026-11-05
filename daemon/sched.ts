@@ -1,4 +1,4 @@
-// How each wire command is scheduled, as data. ExtConn reads only classify().
+// How each wire command is scheduled, as data, and the lanes that hold them.
 //
 //   scope "tab"      the tab's lane: ordered against that tab's other commands
 //   scope "browser"  the browser's lane: chrome.tabs work, never behind a tab
@@ -8,7 +8,8 @@
 // A CDP command is exclusive unless CDP_READS lists it, so the default is the
 // safe one. Do not add a shared or global queue across lanes.
 
-import type { CmdBody, CmdType } from "./wire.ts";
+import type { BooeyError } from "./errors.ts";
+import type { CmdBody, CmdType, Outcome } from "./wire.ts";
 
 export type Order = "exclusive" | "shared";
 export type LaneScope = "tab" | "browser";
@@ -79,4 +80,30 @@ export function classify(cmd: CmdBody, order?: Order): Sched {
   const entry = WIRE_SCHED[cmd.type] as Sched | ((c: CmdBody) => Sched);
   const s = typeof entry === "function" ? entry(cmd) : entry;
   return order ? { scope: s.scope, order } : s;
+}
+
+/** A command waiting for its lane. */
+export interface Queued {
+  body: CmdBody;
+  exclusive: boolean;
+  timeoutMs: number;
+  /** The extension answered (either way). */
+  resolve: (o: Outcome) => void;
+  /** No answer: timeout, link gone, tab detached. */
+  reject: (e: BooeyError) => void;
+}
+
+/**
+ * One queue per tab (on the Tab) and one per browser (on the Browser). A lane
+ * outlives any one link: a reconnect swaps the link under it. The counters move
+ * only in Link.dispatch and Link.settle.
+ */
+export interface Lane {
+  queue: Queued[];
+  inflight: number;
+  exclusive: boolean;
+}
+
+export function newLane(): Lane {
+  return { queue: [], inflight: 0, exclusive: false };
 }

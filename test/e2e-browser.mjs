@@ -266,6 +266,106 @@ try {
   );
   ok("...and clicks nothing", (await clicked()).length === 0, JSON.stringify(await clicked()));
 
+  // backendNodeIds outlive a debugger session (measured): after a detach the next
+  // action re-attaches on first use, and a ref of the same document still works.
+  const keepHtml =
+    '<title>booey-keep</title><button id=k onclick="this.dataset.clicked=1">Keep</button>';
+  await page.goto(`data:text/html,${encodeURIComponent(keepHtml)}`);
+  await until(async () => (await relay.tabs()).some((t) => String(t.title).includes("booey-keep")));
+  const [refK] = refOf((await relay.snapshot(l3.tabId)).text, "button", "Keep");
+  await relay.detach(l3.tabId);
+  ok("detached", (await relay.page(l3.tabId)).attached === false);
+  await relay.act(l3.tabId, [{ ref: refK, method: "click" }]);
+  ok(
+    "after a detach, an action re-attaches on first use and a ref of the same document still clicks",
+    JSON.stringify(await clicked()) === '["Keep"]',
+    JSON.stringify(await clicked()),
+  );
+  await unclick();
+
+  const extWorker = () => ctx.serviceWorkers().find((w) => w.url().endsWith("/background.js"));
+  // Chrome says "Another debugger is already attached" when this extension
+  // already holds the tab's session. A session the worker does not know about
+  // (attached behind its back here) is probed and taken back, not refused.
+  const other = await relay.openTab(
+    `data:text/html,${encodeURIComponent("<title>booey-own</title>")}`,
+  );
+  const direct = await extWorker().evaluate(
+    (id) =>
+      new Promise((r) =>
+        chrome.debugger.attach({ tabId: id }, "1.3", () =>
+          r(chrome.runtime.lastError?.message ?? "ok"),
+        ),
+      ),
+    other.tabId,
+  );
+  ok("a session attached behind the worker's back", direct === "ok", direct);
+  const adopted = await codeOf(relay.attach(other.tabId));
+  ok(
+    "attaching that tab takes our own session back: no DEBUGGER_BUSY",
+    adopted === "resolved",
+    adopted,
+  );
+  await relay.closeTab(other.tabId);
+
+  // A service worker restart: Chrome keeps the extension's debugger sessions
+  // (measured), the new worker finds them by probing and reports them in hello,
+  // and the daemon keeps the attachment, its cursor, and its refs.
+  await relay.attach(l3.tabId, { events: ["nav"] });
+  const [refK2] = refOf((await relay.snapshot(l3.tabId)).text, "button", "Keep");
+  const beforeStop = await relay.readEvents(l3.tabId);
+  const browserState = [...daemon.registry.browsers.values()][0];
+  const oldLink = browserState.link;
+  await extWorker().evaluate(() => {
+    globalThis.beforeRestart = true;
+  });
+  const sw = await ctx.newCDPSession(page);
+  const versions = new Map();
+  sw.on("ServiceWorker.workerVersionUpdated", (e) => {
+    for (const v of e.versions) versions.set(v.versionId, v);
+  });
+  await sw.send("ServiceWorker.enable");
+  const running = await until(async () =>
+    [...versions.values()].find(
+      (v) => v.scriptURL.endsWith("/background.js") && v.runningStatus === "running",
+    ),
+  );
+  await sw.send("ServiceWorker.stopWorker", { versionId: running.versionId });
+  const relinked = await until(async () => browserState.link !== oldLink && browserState.connected);
+  ok("the restarted worker reconnects under the same browser id", !!relinked);
+  const fresh = await extWorker().evaluate(
+    (id) => [globalThis.beforeRestart === undefined, attachedTabs.has(id)],
+    l3.tabId,
+  );
+  ok(
+    "the worker really restarted, and found our session again by probing",
+    JSON.stringify(fresh) === "[true,true]",
+    JSON.stringify(fresh),
+  );
+  ok("...and the daemon kept the attachment", (await relay.page(l3.tabId)).attached === true);
+  const afterRestart = await relay.readEvents(l3.tabId, { cursor: beforeStop.cursor });
+  ok(
+    "...whose cursor reads on: no reset, the gap reported as truncated",
+    afterRestart.reset === false && afterRestart.truncated === true,
+    JSON.stringify(afterRestart),
+  );
+  const evalAfter = await codeOf(relay.eval(l3.tabId, "document.title"));
+  ok("...commands run on the kept session: no DEBUGGER_BUSY", evalAfter === "resolved", evalAfter);
+  await relay.act(l3.tabId, [{ ref: refK2, method: "click" }]);
+  ok(
+    "...and a ref from before the restart still clicks",
+    JSON.stringify(await clicked()) === '["Keep"]',
+    JSON.stringify(await clicked()),
+  );
+  const mark = await relay.readEvents(l3.tabId);
+  await relay.send(l3.tabId, "Page.reload");
+  const flowing = await until(async () =>
+    (await relay.readEvents(l3.tabId, { cursor: mark.cursor })).events.some(
+      (e) => e.method === "Page.loadEventFired",
+    ),
+  );
+  ok("...and its events flow again (the filter was installed anew)", !!flowing);
+
   // A background tab (chrome.tabs.create active:false) takes the click too.
   // Under Playwright the tab reads visibilityState "visible" whatever booey does
   // (measured: Playwright's own focus emulation on every page), so "background"
@@ -277,8 +377,10 @@ try {
     (await relay.tabs()).some((t) => t.tabId === bg.tabId && String(t.title).includes("booey-bg")),
   );
   await relay.attach(bg.tabId);
-  const worker = ctx.serviceWorkers().find((w) => w.url().endsWith("/background.js"));
-  const active = await worker?.evaluate(async (id) => (await chrome.tabs.get(id)).active, bg.tabId);
+  const active = await extWorker()?.evaluate(
+    async (id) => (await chrome.tabs.get(id)).active,
+    bg.tabId,
+  );
   ok("the opened tab is not its window's active tab", active === false, String(active));
   const [goRef] = refOf((await relay.snapshot(bg.tabId)).text, "button", "Go");
   await relay.act(bg.tabId, [{ ref: goRef, method: "click" }]);
