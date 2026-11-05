@@ -55,6 +55,7 @@ import {
   type Lease,
   newLane,
   type Order,
+  type Queued,
 } from "./sched.ts";
 import {
   type ChromeTabId,
@@ -180,6 +181,8 @@ export interface CallOpts {
   timeoutMs?: number;
   /** The run this command belongs to (sched.ts leases). */
   lease?: Lease;
+  /** Aborted: the caller stopped waiting, so the command leaves its lane (queued or in flight). */
+  signal?: AbortSignal;
 }
 
 // ---- reconcile (pure) ----
@@ -730,14 +733,27 @@ export class Browser {
           : this.tabs.get((body as { tab: ChromeTabId }).tab)?.lane;
       if (!lane)
         return reject(new BooeyError("UNKNOWN_TAB", `no tab ${(body as { tab: number }).tab}`));
-      lane.queue.push({
+      const q: Queued = {
         body,
         exclusive: sched.order === "exclusive",
         lease: opts.lease ?? null,
         timeoutMs: budget(opts.timeoutMs),
+        ...(opts.signal ? { signal: opts.signal } : {}),
         resolve: resolve as (o: Outcome) => void,
         reject,
-      });
+      };
+      opts.signal?.addEventListener(
+        "abort",
+        () => {
+          const at = lane.queue.indexOf(q);
+          if (at < 0) return;
+          lane.queue.splice(at, 1);
+          clearTimeout(q.busy);
+          reject(new BooeyError("TIMEOUT", "abandoned before it was sent"));
+        },
+        { once: true },
+      );
+      lane.queue.push(q);
       this.pump(lane);
     });
   }

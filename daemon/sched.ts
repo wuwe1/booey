@@ -135,6 +135,8 @@ export interface Queued {
   /** Started when a lease first holds it back; fires TAB_BUSY. */
   busy?: ReturnType<typeof setTimeout>;
   timeoutMs: number;
+  /** Its caller stopped waiting: dropped from the queue, or retired in flight (Link). */
+  signal?: AbortSignal;
   /** The extension answered (either way). */
   resolve: (o: Outcome) => void;
   /** No answer: timeout, link gone, tab detached. */

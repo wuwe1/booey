@@ -345,13 +345,15 @@ const REARM = Symbol("rearm");
  * was destroyed" just before the commit event (measured after a script set
  * location.href): a main-frame commit re-arms it in the new document either
  * way. `check` runs on every event and may throw (a ref that went stale).
- * Whether the condition held in time.
+ * Each call gets a signal that aborts once its round is over, so a call Chrome
+ * will never answer stops holding the tab's lane. Whether the condition held in
+ * time.
  */
 async function pageWait(
   tab: Tab,
   att: Attachment,
   deadline: number,
-  arm: (left: number) => Promise<unknown>,
+  arm: (left: number, signal: AbortSignal) => Promise<unknown>,
   check: () => void = () => {},
 ): Promise<boolean> {
   const watch = watchOf(tab, att);
@@ -362,7 +364,7 @@ async function pageWait(
     const started = watch().starts;
     const stop = { done: false };
     const quit = new AbortController();
-    const call = arm(left);
+    const call = arm(left, quit.signal);
     call.catch(() => {});
     try {
       const v = await Promise.race([
@@ -468,8 +470,8 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
   async text(ctx, { text }, o) {
     const tab = use(ctx);
     const att = await tab.ensureAttached();
-    const ok = await pageWait(tab, att, o.deadline, (left) =>
-      evalWait(tab, ctx.lease, textWaitExpr(text, false, left + 1000), left),
+    const ok = await pageWait(tab, att, o.deadline, (left, signal) =>
+      evalWait(tab, ctx.lease, textWaitExpr(text, false, left + 1000), left, signal),
     );
     if (!ok) throw timedOut(`${q(text)} did not appear in ${o.timeout}ms`);
     const ms = Date.now() - o.t0;
@@ -478,8 +480,8 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
   async gone(ctx, { gone }, o) {
     const tab = use(ctx);
     const att = await tab.ensureAttached();
-    const ok = await pageWait(tab, att, o.deadline, (left) =>
-      evalWait(tab, ctx.lease, textWaitExpr(gone, true, left + 1000), left),
+    const ok = await pageWait(tab, att, o.deadline, (left, signal) =>
+      evalWait(tab, ctx.lease, textWaitExpr(gone, true, left + 1000), left, signal),
     );
     if (!ok) throw timedOut(`${q(gone)} was still on the page after ${o.timeout}ms`);
     const ms = Date.now() - o.t0;
@@ -494,13 +496,14 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
       tab,
       att,
       o.deadline,
-      (left) => {
+      (left, signal) => {
         const el = resolve();
         const cdp: CdpCall = (method, params, sessionId) =>
           tab.cdp(method, params as Record<string, unknown>, {
             lease: ctx.lease,
             order: "shared",
             timeoutMs: left,
+            signal,
             ...(sessionId ? { sessionId } : {}),
           });
         return withGroup(cdp, (c) =>
@@ -516,11 +519,17 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
 };
 
 /** A page-side wait's evaluate: shared, by value, with the time left as its budget. */
-async function evalWait(tab: Tab, lease: Ctx["lease"], expression: string, left: number) {
+async function evalWait(
+  tab: Tab,
+  lease: Ctx["lease"],
+  expression: string,
+  left: number,
+  signal: AbortSignal,
+) {
   const r = (await tab.cdp(
     "Runtime.evaluate",
     { expression, awaitPromise: true, returnByValue: true },
-    { lease, order: "shared", timeoutMs: left },
+    { lease, order: "shared", timeoutMs: left, signal },
   )) as { result?: { value?: unknown }; exceptionDetails?: unknown };
   return r?.exceptionDetails ? undefined : r?.result?.value;
 }

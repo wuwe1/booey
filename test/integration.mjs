@@ -919,6 +919,15 @@ try {
     "200 true",
   );
   await sendA(1001, "Test.navigate", { name: "base" });
+  later = wait(150).then(() => sendA(1001, "Test.navigate", { name: "form" }, { ordered: false }));
+  const slot = await timed(run("wait --text 提交 --timeout 3000\ncdp Test.received"));
+  await later;
+  chk(
+    `a re-armed wait lets go of the old document's call: the next exclusive step runs at once (${slot.ms}ms; its budget was 3000)`,
+    `${slot.r.status} ${slot.ms < 800}`,
+    "200 true",
+  );
+  await sendA(1001, "Test.navigate", { name: "base" });
   later = wait(150).then(() =>
     sendA(1001, "Test.navigate", { name: "form", fromPage: true }, { ordered: false }),
   );

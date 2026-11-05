@@ -20,6 +20,7 @@ interface Pending {
   lane: Lane;
   exclusive: boolean;
   timer: ReturnType<typeof setTimeout>;
+  unlisten: () => void;
   resolve: Queued["resolve"];
   reject: Queued["reject"];
 }
@@ -74,10 +75,16 @@ export class Link {
         ),
       q.timeoutMs,
     );
+    // A caller that gives up frees the lane now: an exclusive command queued
+    // behind this one must not wait out a budget nobody is waiting on.
+    const abandon = () =>
+      this.settle(id, (p) => p.reject(new BooeyError("TIMEOUT", `${what}: abandoned`)));
+    q.signal?.addEventListener("abort", abandon, { once: true });
     this.pending.set(id, {
       lane,
       exclusive: q.exclusive,
       timer,
+      unlisten: () => q.signal?.removeEventListener("abort", abandon),
       resolve: q.resolve,
       reject: q.reject,
     });
@@ -100,6 +107,7 @@ export class Link {
     if (!p) return false;
     this.pending.delete(id);
     clearTimeout(p.timer);
+    p.unlisten();
     p.lane.inflight--;
     if (p.exclusive) p.lane.exclusive = false;
     finish(p);
