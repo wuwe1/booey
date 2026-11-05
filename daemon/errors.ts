@@ -10,7 +10,9 @@ import type { ExtErr } from "./wire.ts";
 
 export const ERRORS = {
   BAD_REQUEST: { http: 400, retriable: false }, //       malformed body, selector, regex, action
+  BAD_SCRIPT: { http: 400, retriable: false }, //        /run: parse or static check failed; nothing ran
   AMBIGUOUS_BROWSER: { http: 400, retriable: false }, // selector omitted with >1, or matched several
+  AMBIGUOUS_TAB: { http: 400, retriable: false }, //     `tab /re/` matched several tabs
   NOT_FOUND: { http: 404, retriable: false }, //         unknown path; a snapshot scope not on the page
   UNKNOWN_BROWSER: { http: 404, retriable: false },
   UNKNOWN_TAB: { http: 404, retriable: false }, //       no tab with that id or handle (or it closed)
@@ -18,9 +20,13 @@ export const ERRORS = {
   TAB_DETACHED: { http: 409, retriable: true }, //       debugger taken away mid-command
   STALE_REF: { http: 409, retriable: false }, //         its document is gone, or its node is
   NOT_INTERACTABLE: { http: 409, retriable: true }, //   no box / covered (the message names the cover)
+  TAB_BUSY: { http: 409, retriable: true }, //           another run holds the tab (sched.ts lease)
   DEBUGGER_BUSY: { http: 409, retriable: false }, //     another debugger (DevTools) holds the tab
+  NO_DIALOG: { http: 409, retriable: false }, //         `dialog` with no JS dialog open
   CDP_ERROR: { http: 422, retriable: false }, //         Chrome refused the command
+  PAGE_ERROR: { http: 422, retriable: false }, //        `eval` threw in the page
   INTERNAL: { http: 500, retriable: false },
+  NAV_FAILED: { http: 502, retriable: true }, //         goto / open: Chrome answered net::ERR_*
   NO_BROWSER: { http: 503, retriable: true },
   EXT_DISCONNECTED: { http: 503, retriable: true }, //   the browser's link is down (it may come back)
   TIMEOUT: { http: 504, retriable: true }, //            a command got no answer in its budget
@@ -35,12 +41,16 @@ export interface ErrorBody {
   retriable: boolean;
   /** /act: the actions that ran before the one that failed. */
   results?: unknown[];
+  /** BAD_SCRIPT: every problem found, with where. */
+  errors?: { line: number; col: number; message: string }[];
 }
 
 export class BooeyError extends Error {
   readonly code: ErrorCode;
   /** /act sets it to what ran before the failure; it rides the error body. */
   results?: unknown[];
+  /** BAD_SCRIPT sets it; it rides the error body. */
+  errors?: ErrorBody["errors"];
   constructor(code: ErrorCode, message: string) {
     super(message);
     this.name = "BooeyError";
@@ -58,6 +68,7 @@ export class BooeyError extends Error {
       code: this.code,
       retriable: this.retriable,
       ...(this.results ? { results: this.results } : {}),
+      ...(this.errors ? { errors: this.errors } : {}),
     };
   }
 }

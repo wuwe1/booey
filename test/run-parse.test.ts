@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { COMMAND_SPECS } from "../daemon/run/commands.ts";
+import { checkTabs, formatStep, helpText, parseScript, parseSteps } from "../daemon/run/parse.ts";
+
+function steps(src: string) {
+  const r = parseScript(src);
+  if ("errors" in r) assert.fail(`${src}: ${JSON.stringify(r.errors)}`);
+  return r;
+}
+
+function errors(src: string) {
+  const r = parseScript(src);
+  if (!("errors" in r)) assert.fail(`${src} parsed: ${JSON.stringify(r.steps)}`);
+  return r.errors;
+}
+
+test("every command's examples round-trip: script → steps → script, and steps → JSON → steps", () => {
+  for (const [cmd, spec] of Object.entries(COMMAND_SPECS)) {
+    assert.ok(spec.examples.length > 0, `${cmd} has an example`);
+    for (const line of spec.examples) {
+      const [step] = steps(line).steps;
+      assert.equal(step!.cmd, cmd, line);
+      assert.equal(formatStep(step!), line, `${cmd}: text round trip`);
+      const viaJson = parseSteps([JSON.parse(JSON.stringify(step))]);
+      assert.ok(!("errors" in viaJson), `${line}: ${JSON.stringify(viaJson)}`);
+      assert.deepEqual(viaJson.steps, [step], `${cmd}: JSON round trip`);
+    }
+  }
+});
+
+test("steps carry the shapes the executor reads", () => {
+  const r = steps(
+    [
+      "tab /shop\\.example/ --open https://shop.example/",
+      "click e5 --no-settle",
+      "fill f1e9 x --settle 900",
+      "get attr e5 href",
+      "dialog dismiss",
+      "scroll down",
+      "wait --idle",
+      "events +console -dom",
+      'cdp Page.navigate {"url": "https://a.example/#x"}',
+    ].join("\n"),
+  );
+  assert.deepEqual(r.steps, [
+    { cmd: "tab", url: "shop\\.example", open: "https://shop.example/" },
+    { cmd: "click", ref: "e5", settle: false },
+    { cmd: "fill", ref: "f1e9", text: "x", settle: 900 },
+    { cmd: "get", what: "attr", ref: "e5", name: "href" },
+    { cmd: "dialog", accept: false },
+    { cmd: "scroll", dir: "down" },
+    { cmd: "wait", cond: { idle: true } },
+    { cmd: "events", add: ["console"], remove: ["dom"] },
+    { cmd: "cdp", method: "Page.navigate", params: { url: "https://a.example/#x" } },
+  ]);
+  assert.deepEqual(r.lines, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+});
+
+test('quotes group, escape \\" and \\\\, and format back the same', () => {
+  const src = 'fill e40 "say \\"hi\\" \\\\ ok"';
+  const [step] = steps(src).steps;
+  assert.deepEqual(step, { cmd: "fill", ref: "e40", text: 'say "hi" \\ ok' });
+  assert.equal(formatStep(step!), src);
+  assert.deepEqual(steps('fill e1 "--submit"').steps[0], {
+    cmd: "fill",
+    ref: "e1",
+    text: "--submit",
+  });
+  assert.equal(formatStep({ cmd: "fill", ref: "e1", text: "--x" }), 'fill e1 "--x"');
+  assert.equal(formatStep({ cmd: "find", text: "" }), 'find ""');
+});
+
+test("comments and blank lines are skipped; a # inside a token or in eval stays", () => {
+  const r = steps(
+    [
+      "# open the cart",
+      "",
+      "goto https://shop.example/#cart   # trailing comment",
+      '  eval location.hash === "#cart" # not a comment',
+    ].join("\n"),
+  );
+  assert.deepEqual(r.steps, [
+    { cmd: "goto", url: "https://shop.example/#cart" },
+    { cmd: "eval", js: 'location.hash === "#cart" # not a comment' },
+  ]);
+  assert.deepEqual(r.lines, [3, 4]);
+});
+
+test("flags may come before eval's JS; -i is --interactive", () => {
+  assert.deepEqual(steps("eval --max 10 a --max b").steps[0], {
+    cmd: "eval",
+    js: "a --max b",
+    max: 10,
+  });
+  assert.deepEqual(steps("snap -i").steps[0], { cmd: "snap", interactive: true });
+});
+
+test("parse errors carry line and column, every one of them, and nothing else is returned", () => {
+  const errs = errors(
+    [
+      "# header",
+      "frobnicate e5",
+      "click e5 --dubble",
+      "click 5",
+      'fill e1 "open',
+      "get attr e5",
+      "click",
+      "wait --text Added",
+      "press Hyper+X",
+      "snap",
+    ].join("\n"),
+  );
+  const at = errs.map((e) => `${e.line}:${e.col}`);
+  assert.deepEqual(at, ["2:1", "3:10", "4:7", "5:9", "6:5", "7:6", "8:6", "9:7"]);
+  assert.match(errs[0]!.message, /unknown command "frobnicate"; commands: browsers/);
+  assert.match(errs[1]!.message, /click has no flag --dubble; flags: --double --right --settle/);
+  assert.match(errs[2]!.message, /want a ref like e52/);
+  assert.match(errs[3]!.message, /unterminated quote/);
+  assert.match(errs[4]!.message, /get attr needs <ref> <name>/);
+  assert.match(errs[5]!.message, /click needs <ref>/);
+  assert.match(errs[6]!.message, /wait --text is not available yet/);
+  assert.match(errs[7]!.message, /unknown modifier "Hyper"/);
+});
+
+test("more problems: too many args, a flag without its value, both settle flags", () => {
+  const errs = errors("click e1 e2\nsnap --max\nclick e1 --settle 5 --no-settle\nopen");
+  assert.deepEqual(
+    errs.map((e) => [e.line, e.col]),
+    [
+      [1, 10],
+      [2, 6],
+      [3, 1],
+      [4, 5],
+    ],
+  );
+  assert.match(errors("")[0]!.message, /no commands/);
+});
+
+test("JSON steps are checked by the same table", () => {
+  const r = parseSteps([
+    { cmd: "click", ref: "e1", dubble: true },
+    { cmd: "click", ref: 5 },
+    { cmd: "nope" },
+    { cmd: "get", what: "attr", ref: "e1" },
+    { cmd: "eval", js: "1\n+1" },
+  ]);
+  assert.ok("errors" in r);
+  assert.deepEqual(
+    r.errors.map((e) => e.line),
+    [1, 2, 3, 4],
+  );
+  assert.match(r.errors[0]!.message, /step 1: click has no field "dubble"/);
+  assert.match(r.errors[1]!.message, /ref: want a ref/);
+  const ok = parseSteps([
+    { cmd: "eval", js: "1\n+1" },
+    { cmd: "snap", all: false },
+  ]);
+  assert.ok(!("errors" in ok));
+  assert.deepEqual(ok.steps, [{ cmd: "eval", js: "1\n+1" }, { cmd: "snap" }]);
+});
+
+test("a tab-scoped step needs a current tab from -t, open, or tab", () => {
+  const run = (src: string, startsWithTab = false) => {
+    const r = steps(src);
+    return checkTabs(r.steps, r.lines, startsWithTab).map((e) => `${e.line}:${e.message}`);
+  };
+  assert.deepEqual(run("tabs\nclick e1"), [
+    "2:click needs a current tab: pass -t <handle>, or open / tab first",
+  ]);
+  assert.deepEqual(run("click e1", true), []);
+  assert.deepEqual(run("open https://a.example/\nsnap\nclose\nsnap\nclose t3"), [
+    "4:snap needs a current tab: pass -t <handle>, or open / tab first",
+  ]);
+  assert.deepEqual(run("tab t4\nsnap"), []);
+});
+
+test("help lists every command with its usage", () => {
+  const help = helpText();
+  for (const spec of Object.values(COMMAND_SPECS)) assert.ok(help.includes(spec.usage), spec.usage);
+});
