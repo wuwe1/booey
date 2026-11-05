@@ -62,7 +62,7 @@ label or by id.
 
 ```sh
 # from the repo (no registry account needed — the package builds on install)
-npm install github:wuwe1/booey#v1.0.0
+npm install github:wuwe1/booey#v4.0.0
 # or, once published
 npm install @wuwe1/booey
 ```
@@ -145,6 +145,31 @@ npx booey open https://example.com/ -b shopee-A   # a background tab; prints its
 npx booey activate t4                          # select it in its window (--focus raises the window)
 npx booey close t4
 ```
+
+An agent's loop is: open or pick a tab, `snap` to read it, act on a ref, and read
+the receipt. A script runs top to bottom and stops at the first failed step.
+
+```sh
+npx booey run -b shopee-A $'open https://shop.example/\nsnap -i'
+```
+
+```
+✓ open https://shop.example/  t4  loaded 212ms
+✓ snap --interactive  1280x720 y=0/2400
+  [banner e9]
+   e14 link "Home"
+   e15 link "Cart (0)"
+  [main e88]
+   e40 searchbox "Search" =""
+   e52 button "Add to cart"
+   e61 button "Add to cart"
+-- t4 shopee-A https://shop.example/ "Demo Shop"
+```
+
+A ref (`e52`) is Chrome's own node id, pinned to the document that showed it: the
+same element keeps its ref in every `snap` of that page, two identical buttons
+have two refs, and a ref from before a navigation fails `STALE_REF` instead of
+clicking a neighbour. `booey run --help` lists every command.
 
 `-t` names the tab (or `BOOEY_TAB`); `-b` names the browser for `open`, `tabs`
 and `tab /re/` (or `BOOEY_BROWSER`; optional when one browser is connected).
