@@ -94,8 +94,14 @@ async function objectOf(cdp: CdpCall, backendNodeId: number, session?: string): 
   return object.objectId;
 }
 
-/** Run a PAGE_FN on the element; returns its by-value result. */
-export async function callOn(cdp: CdpCall, el: ResolvedRef, fn: string, args: unknown[] = []) {
+/** Run a page function on the element; returns its by-value result. `extra` joins the call's params. */
+export async function callOn(
+  cdp: CdpCall,
+  el: ResolvedRef,
+  fn: string,
+  args: unknown[] = [],
+  extra: object = {},
+) {
   const s = el.session ?? undefined;
   let objectId: string;
   try {
@@ -111,6 +117,7 @@ export async function callOn(cdp: CdpCall, el: ResolvedRef, fn: string, args: un
       functionDeclaration: fn,
       arguments: args.map((value) => ({ value })),
       returnByValue: true,
+      ...extra,
     },
     s,
   );

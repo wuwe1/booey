@@ -159,7 +159,7 @@ after the action (null when unknown or when the action navigated).
 window may have begun before the call: the tab is watched from the attach on,
 and the attach reads the page's resource timing, so a page whose last request
 ended before the attach is idle at once (unless the timing buffer is full). A
-wait that runs out is 504 `TIMEOUT`.
+wait that runs out is 504 `WAIT_TIMEOUT`.
 
 These are browser-process events, so a throttled background tab does not stall
 them.
@@ -460,10 +460,39 @@ scripts.
 **Commands** (this daemon): `browsers`, `tabs`, `tab`, `open`, `close`, `goto`,
 `back`, `forward`, `reload`, `snap`, `find`, `get text|value|html|attr|url|title`,
 `click`, `hover`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `scroll`,
-`dialog accept|dismiss`, `wait <ms>`, `wait --idle`, `eval`, `shot`, `events
-+sel -sel`, `cdp`, `detach`. The other waits (`--text`, `--gone`, `--url`,
-`--response`, `wait <ref>`) are `BAD_SCRIPT` ("not available yet"). Every input
-and navigation step settles (see Settle) unless `--no-settle`.
+`dialog accept|dismiss`, `wait`, `eval`, `shot`, `events +sel -sel`, `cdp`,
+`detach`. Every input and navigation step settles (see Settle) unless
+`--no-settle`.
+
+**Waits.** `wait` takes exactly one condition and a budget (`--timeout ms`,
+default 10000). A condition not reached in time is 504 `WAIT_TIMEOUT`
+(retriable), with what it waited for in the message. Nothing polls.
+
+| condition | holds when | how |
+|---|---|---|
+| `wait <ms>` | that much time passed | a timer |
+| `wait --idle` | no load in progress and no request in flight for 100ms (see Settle) | events |
+| `wait --url re` | the main frame's URL matches (at once if it already does) | events |
+| `wait --response re [--max N]` | a response to a request that started after the previous step began (after the wait began, when it is the first step) finished, its URL matching; the result carries the record and its body (cut to `--max`, default 4000) | events |
+| `wait --text s` | the main frame's `document.body.innerText` contains `s` (case-sensitive) | page |
+| `wait --gone s` | it no longer does (at once if it never did) | page |
+| `wait <ref>` | the ref's element is attached, has a non-empty box, and is not `visibility:hidden` | page |
+
+`url` and `response` take a regex source (no slashes needed: `/cart` matches a
+URL that contains `/cart`). "Text" is rendered text: `display:none` and
+`visibility:hidden` text does not count, and text inside iframes and shadow roots
+is not seen. A `<ref>` wait works in any frame, an out-of-process one included.
+
+The event waits re-check on every event of the attachment. A page wait is one
+`Runtime.evaluate` (for `<ref>`, `Runtime.callFunctionOn` on the element) with
+`awaitPromise`, run shared: a MutationObserver in the page resolves it, and the
+call's budget is the deadline. Chrome never answers that call once its document
+is gone (measured: a navigation leaves it pending until the budget runs out), so
+when the main frame commits a new document the daemon sends it again in the new
+one. A `<ref>` wait whose element's document navigated is `STALE_REF`. A JS
+dialog that opens during a page wait ends it with `DIALOG_OPEN`. Since the page
+wait's call is in flight for the whole wait, another caller's exclusive command
+on that tab waits behind it, as it would behind the run's lease.
 
 **Failure.** The run stops at the first failed step; later steps are `skipped`.
 The response then has the failed step's status, and the body is the error
@@ -936,6 +965,7 @@ cannot disagree.
 | `NO_BROWSER` | 503 | nothing connected | ✓ |
 | `EXT_DISCONNECTED` | 503 | the browser's link is down (mid-command, or while it reconnects) | ✓ |
 | `TIMEOUT` | 504 | no answer within the command budget | ✓ |
+| `WAIT_TIMEOUT` | 504 | `/run` `wait`: the condition was not reached within `--timeout` | ✓ |
 
 `CDP_ERROR` replaces v7's `DEBUGGER_ERROR`, which was a 200 with `ok:false`. That
 made a refusal look like a success to any caller that checked only the status.
@@ -1047,6 +1077,7 @@ booey/
 │   ├── page/refs.ts      # RefTable: refs pinned to the shown document; UNKNOWN_REF / STALE_REF
 │   ├── page/input.ts     # node-addressed input: quads, OOPIF offset, hit test, keys
 │   ├── page/settle.ts    # PageWatch (load, navigations, requests, dialog) + settleAfter / waitIdle
+│   ├── page/wait.ts      # wait conditions: page-side WAIT_FN (text, element shown), `until` on events, response match
 │   ├── page-model.ts     # PageModel → NodeRecord (tagPath, elementHash) for the heal; fuzzy relocate
 │   ├── actions.ts        # the closed action vocabulary + action/result types
 │   ├── act.ts            # /act: resolve ref or heal a cached identity, then page/input.ts

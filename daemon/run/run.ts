@@ -135,6 +135,7 @@ export async function runRequest(
     current: start,
     touched: new Set(start ? [start] : []),
     signal: abort.signal,
+    since: Date.now(),
   };
   const overtime = new Promise<never>((_, reject) => {
     const timer = setTimeout(() => {
@@ -149,6 +150,7 @@ export async function runRequest(
   const done = new Map<number, Done>();
   let failed: ErrorBody | null = null;
   let tab: TabSummary | null = null;
+  let prevStart: number | null = null;
   try {
     for (const [i, step] of steps.entries()) {
       const at = { i, line: lines[i]!, cmd: step.cmd };
@@ -157,6 +159,8 @@ export async function runRequest(
         continue;
       }
       const t0 = Date.now();
+      ctx.since = prevStart ?? t0;
+      prevStart = t0;
       try {
         const run = EXEC[step.cmd] as (c: Ctx, s: Step) => Promise<Done>;
         const d = await Promise.race([run(ctx, step), overtime]);

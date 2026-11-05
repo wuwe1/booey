@@ -667,7 +667,7 @@ export class RelayClient {
     const step = r.steps[0];
     if (step && "ok" in step && step.ok)
       return { quiet: true, ms: (step.result as { ms: number }).ms };
-    if (step && "ok" in step && step.error.code === "TIMEOUT")
+    if (step && "ok" in step && step.error.code === "WAIT_TIMEOUT")
       return { quiet: false, ms: Date.now() - t0 };
     const err =
       step && "error" in step

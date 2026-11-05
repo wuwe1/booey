@@ -39,6 +39,8 @@ test("steps carry the shapes the executor reads", () => {
       "dialog dismiss",
       "scroll down",
       "wait --idle",
+      "wait e5 --timeout 300",
+      "wait --response api/cart --max 50",
       "events +console -dom",
       'cdp Page.navigate {"url": "https://a.example/#x"}',
     ].join("\n"),
@@ -51,10 +53,12 @@ test("steps carry the shapes the executor reads", () => {
     { cmd: "dialog", accept: false },
     { cmd: "scroll", dir: "down" },
     { cmd: "wait", cond: { idle: true } },
+    { cmd: "wait", cond: { ref: "e5" }, timeout: 300 },
+    { cmd: "wait", cond: { response: "api/cart" }, max: 50 },
     { cmd: "events", add: ["console"], remove: ["dom"] },
     { cmd: "cdp", method: "Page.navigate", params: { url: "https://a.example/#x" } },
   ]);
-  assert.deepEqual(r.lines, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(r.lines, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 });
 
 test('quotes group, escape \\" and \\\\, and format back the same', () => {
@@ -106,20 +110,20 @@ test("parse errors carry line and column, every one of them, and nothing else is
       'fill e1 "open',
       "get attr e5",
       "click",
-      "wait --text Added",
+      "wait --text Added --url x",
       "press Hyper+X",
       "snap",
     ].join("\n"),
   );
   const at = errs.map((e) => `${e.line}:${e.col}`);
-  assert.deepEqual(at, ["2:1", "3:10", "4:7", "5:9", "6:5", "7:6", "8:6", "9:7"]);
+  assert.deepEqual(at, ["2:1", "3:10", "4:7", "5:9", "6:5", "7:6", "8:19", "9:7"]);
   assert.match(errs[0]!.message, /unknown command "frobnicate"; commands: browsers/);
   assert.match(errs[1]!.message, /click has no flag --dubble; flags: --double --right --settle/);
   assert.match(errs[2]!.message, /want a ref like e52/);
   assert.match(errs[3]!.message, /unterminated quote/);
   assert.match(errs[4]!.message, /get attr needs <ref> <name>/);
   assert.match(errs[5]!.message, /click needs <ref>/);
-  assert.match(errs[6]!.message, /wait --text is not available yet/);
+  assert.match(errs[6]!.message, /wait takes one condition, got text and url/);
   assert.match(errs[7]!.message, /unknown modifier "Hyper"/);
 });
 
@@ -178,4 +182,42 @@ test("a tab-scoped step needs a current tab from -t, open, or tab", () => {
 test("help lists every command with its usage", () => {
   const help = helpText();
   for (const spec of Object.values(COMMAND_SPECS)) assert.ok(help.includes(spec.usage), spec.usage);
+});
+
+test("wait takes exactly one condition; regexes are checked; --max goes with --response", () => {
+  const errs = errors(
+    [
+      "wait",
+      "wait --url (",
+      "wait --idle --max 5",
+      "wait 5s",
+      'wait --text ""',
+      "wait e5 --gone x",
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    errs.map((e) => e.line),
+    [1, 2, 3, 4, 5, 6],
+  );
+  assert.match(errs[0]!.message, /wait needs <ms>, <ref>, --text/);
+  assert.match(errs[1]!.message, /bad regex \(/);
+  assert.match(errs[2]!.message, /--max goes with --response/);
+  assert.match(errs[3]!.message, /want a number of ms or a ref like e52, got 5s/);
+  assert.match(errs[4]!.message, /wait --text needs a value/);
+  assert.match(errs[5]!.message, /wait takes one condition, got target and gone/);
+  const viaJson = parseSteps([
+    { cmd: "wait", cond: {} },
+    { cmd: "wait", cond: { text: "a", gone: "b" } },
+    { cmd: "wait", cond: { selector: ".x" } },
+    { cmd: "wait", cond: { url: "[" } },
+  ]);
+  assert.ok("errors" in viaJson);
+  assert.deepEqual(
+    viaJson.errors.map((e) => e.line),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(parseSteps([{ cmd: "wait", cond: { gone: "Loading" } }]), {
+    steps: [{ cmd: "wait", cond: { gone: "Loading" } }],
+    lines: [1],
+  });
 });

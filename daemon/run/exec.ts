@@ -11,11 +11,13 @@ import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ACTIONABLE_MS, expandSelector, READ_MAX, SETTLE, WAIT_TIMEOUT_MS } from "../config.ts";
-import { BooeyError, type ErrorBody } from "../errors.ts";
+import { BooeyError, type ErrorBody, isCdpRefusal } from "../errors.ts";
+import type { NetRecord } from "../events.ts";
 import type { CdpCall } from "../page/capture.ts";
 import * as input from "../page/input.ts";
 import type { ResolvedRef } from "../page/refs.ts";
 import {
+  dialogOpenError,
   type Mark,
   PAGE_EXPR,
   type PageWatch,
@@ -24,9 +26,10 @@ import {
   waitIdle,
   waitLoad,
 } from "../page/settle.ts";
+import { responseMiss, responseSince, textWaitExpr, until, WAIT_FN } from "../page/wait.ts";
 import type { Lease, Order } from "../sched.ts";
-import type { Registry, Tab, TabHandle } from "../state.ts";
-import type { SettleFlags, StepCmd, StepOf, TabSummary } from "./ast.ts";
+import type { Attachment, Registry, Tab, TabHandle } from "../state.ts";
+import type { SettleFlags, StepCmd, StepOf, TabSummary, WaitCond } from "./ast.ts";
 
 export interface Ctx {
   registry: Registry;
@@ -37,6 +40,8 @@ export interface Ctx {
   /** Every tab the run used: the lease is let go on each when it ends. */
   touched: Set<Tab>;
   signal: AbortSignal;
+  /** When the previous step began (this one's start for the first): `wait --response` looks from here. */
+  since: number;
 }
 
 /** One step's outcome: the structured result, and what the transcript prints for it. */
@@ -267,6 +272,244 @@ async function scrollPage(cdp: CdpCall, dir: "up" | "down", px: number | undefin
   });
 }
 
+// ---- waits ----
+
+/** A response body as a step reports it: cut to `max`, the cut said. */
+interface Body {
+  body: string | null;
+  base64: boolean;
+  cut: boolean;
+  json?: unknown;
+  /** Why there is no body (Chrome evicted it, or the request had none). */
+  error?: string;
+}
+
+async function bodyOf(tab: Tab, lease: Ctx["lease"], rec: NetRecord, max: number): Promise<Body> {
+  try {
+    const r = (await tab.cdp(
+      "Network.getResponseBody",
+      { requestId: rec.requestId },
+      { lease, order: "shared", ...(rec.sessionId ? { sessionId: rec.sessionId } : {}) },
+    )) as { body?: string; base64Encoded?: boolean };
+    const raw = String(r?.body ?? "");
+    const base64 = r?.base64Encoded === true;
+    const { text, cut } = capped(raw, max);
+    let json: unknown;
+    if (!base64 && !cut)
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        /* not JSON */
+      }
+    return { body: text, base64, cut, ...(json === undefined ? {} : { json }) };
+  } catch (e) {
+    if (!isCdpRefusal(e)) throw e;
+    return { body: null, base64: false, cut: false, error: e.message };
+  }
+}
+
+/** How a body reads in the transcript. */
+function bodyText(b: Body, requestId: string): string {
+  if (b.body === null) return `(no body: ${b.error})`;
+  if (b.base64)
+    return `(binary body, ${b.body.length} base64 chars; net body ${requestId} --max N)`;
+  return b.body;
+}
+
+/** The tab's page watch, read fresh (a gap replaces it), while this attachment lasts. */
+function watchOf(tab: Tab, att: Attachment): () => PageWatch {
+  return () => {
+    if (tab.attachment !== att)
+      throw new BooeyError("TAB_DETACHED", `tab ${tab.handle} was detached during the wait`);
+    return att.watch;
+  };
+}
+
+const REARM = Symbol("rearm");
+
+/**
+ * One page-side wait: `arm(left)` sends the page's promise with the time left
+ * as its call budget. Chrome never answers that call once its document is gone
+ * (measured: a navigation leaves it pending until the budget), so a main-frame
+ * commit re-arms it in the new document. `check` runs on every event and may
+ * throw (a ref that went stale). Whether the condition held in time.
+ */
+async function pageWait(
+  ctx: Ctx,
+  tab: Tab,
+  att: Attachment,
+  deadline: number,
+  arm: (left: number) => Promise<unknown>,
+  check: () => void = () => {},
+): Promise<boolean> {
+  const watch = watchOf(tab, att);
+  for (;;) {
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    const seen = watch().commits;
+    const stop = { done: false };
+    const quit = new AbortController();
+    const call = arm(left);
+    call.catch(() => {});
+    try {
+      const v = await Promise.race([
+        call.then((r) => {
+          if (typeof r === "boolean") return r;
+          throw new BooeyError("PAGE_ERROR", "the page broke the wait (no true/false came back)");
+        }),
+        dialogOpens(watch(), stop).then(() => {
+          const d = watch().dialog;
+          if (d) throw dialogOpenError("wait", d);
+          return false;
+        }),
+        until(
+          watch,
+          (w) => {
+            check();
+            return w.commits !== seen ? REARM : null;
+          },
+          deadline,
+          quit.signal,
+        ).then((x) => x ?? false),
+      ]);
+      if (v !== REARM) return v;
+    } catch (e) {
+      if (e instanceof BooeyError && e.code === "TIMEOUT") return false;
+      throw e;
+    } finally {
+      stop.done = true;
+      quit.abort();
+    }
+  }
+}
+
+type WaitKind = WaitCond extends infer C ? (C extends unknown ? keyof C : never) : never;
+type CondOf<K extends WaitKind> = Extract<WaitCond, Record<K, unknown>>;
+interface WaitOpts {
+  t0: number;
+  deadline: number;
+  timeout: number;
+  max: number;
+}
+type Wait<K extends WaitKind> = (ctx: Ctx, cond: CondOf<K>, o: WaitOpts) => Promise<Done>;
+
+const timedOut = (message: string) => new BooeyError("WAIT_TIMEOUT", message);
+
+/** One function per condition (total over WaitCond). */
+const WAITS: { [K in WaitKind]: Wait<K> } = {
+  async ms(ctx, { ms }, o) {
+    await sleep(ms, ctx.signal);
+    return { result: { ms: Date.now() - o.t0 }, note: `${Date.now() - o.t0}ms` };
+  },
+  async idle(ctx, _cond, o) {
+    const tab = use(ctx);
+    const att = await tab.ensureAttached();
+    const r = await waitIdle(att.watch, { quietMs: SETTLE.quietMs, capMs: o.timeout }, ctx.signal);
+    if (!r.quiet) {
+      const busy = att.watch.loading ? "the page is still loading" : "requests are still in flight";
+      throw timedOut(`not idle after ${o.timeout}ms: ${busy}`);
+    }
+    return { result: { ms: r.ms }, note: `idle ${r.ms}ms` };
+  },
+  async url(ctx, { url }, o) {
+    const tab = use(ctx);
+    const att = await tab.ensureAttached();
+    const re = new RegExp(url);
+    const hit = await until(
+      watchOf(tab, att),
+      (w) => (re.test(w.url) ? w.url : null),
+      o.deadline,
+      ctx.signal,
+    );
+    if (hit === null)
+      throw timedOut(`the URL did not match /${url}/ in ${o.timeout}ms; it is ${att.watch.url}`);
+    const ms = Date.now() - o.t0;
+    return { result: { ms, url: hit }, note: `${hit}  ${ms}ms` };
+  },
+  async response(ctx, { response }, o) {
+    const tab = use(ctx);
+    const att = await tab.ensureAttached();
+    const re = new RegExp(response);
+    const since = ctx.since;
+    const rec = await until(
+      watchOf(tab, att),
+      (w) => responseSince(w, re, since),
+      o.deadline,
+      ctx.signal,
+    );
+    if (!rec)
+      throw timedOut(
+        `no response matching /${response}/ in ${o.timeout}ms${responseMiss(att.watch, re, since)}`,
+      );
+    const body = await bodyOf(tab, ctx.lease, rec, o.max);
+    const ms = Date.now() - o.t0;
+    return {
+      result: { ms, response: { ...rec, ...body } },
+      note: `${rec.status ?? "-"} ${rec.method} ${rec.url}  ${ms}ms`,
+      body: bodyText(body, rec.requestId),
+    };
+  },
+  async text(ctx, { text }, o) {
+    const tab = use(ctx);
+    const att = await tab.ensureAttached();
+    const ok = await pageWait(ctx, tab, att, o.deadline, (left) =>
+      evalWait(tab, ctx.lease, textWaitExpr(text, false, left + 1000), left),
+    );
+    if (!ok) throw timedOut(`${q(text)} did not appear in ${o.timeout}ms`);
+    const ms = Date.now() - o.t0;
+    return { result: { ms }, note: `appeared ${ms}ms` };
+  },
+  async gone(ctx, { gone }, o) {
+    const tab = use(ctx);
+    const att = await tab.ensureAttached();
+    const ok = await pageWait(ctx, tab, att, o.deadline, (left) =>
+      evalWait(tab, ctx.lease, textWaitExpr(gone, true, left + 1000), left),
+    );
+    if (!ok) throw timedOut(`${q(gone)} was still on the page after ${o.timeout}ms`);
+    const ms = Date.now() - o.t0;
+    return { result: { ms }, note: `gone ${ms}ms` };
+  },
+  async ref(ctx, { ref }, o) {
+    const tab = use(ctx);
+    await tab.ready();
+    const att = tab.attachment!;
+    const resolve = () => tab.refs.resolve(ref, (t) => tab.sessionOf(t));
+    const ok = await pageWait(
+      ctx,
+      tab,
+      att,
+      o.deadline,
+      (left) => {
+        const el = resolve();
+        const cdp: CdpCall = (method, params, sessionId) =>
+          tab.cdp(method, params as Record<string, unknown>, {
+            lease: ctx.lease,
+            order: "shared",
+            timeoutMs: left,
+            ...(sessionId ? { sessionId } : {}),
+          });
+        return withGroup(cdp, (c) =>
+          input.callOn(c, el, WAIT_FN.shown, [left + 1000], { awaitPromise: true }),
+        );
+      },
+      () => void resolve(),
+    );
+    if (!ok) throw timedOut(`${ref} did not become visible in ${o.timeout}ms`);
+    const ms = Date.now() - o.t0;
+    return { result: { ms }, note: `visible ${ms}ms` };
+  },
+};
+
+/** A page-side wait's evaluate: shared, by value, with the time left as its budget. */
+async function evalWait(tab: Tab, lease: Ctx["lease"], expression: string, left: number) {
+  const r = (await tab.cdp(
+    "Runtime.evaluate",
+    { expression, awaitPromise: true, returnByValue: true },
+    { lease, order: "shared", timeoutMs: left },
+  )) as { result?: { value?: unknown }; exceptionDetails?: unknown };
+  return r?.exceptionDetails ? undefined : r?.result?.value;
+}
+
 // ---- tabs ----
 
 async function openTab(
@@ -457,21 +700,17 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
       result: { type: open.type, message: open.message, ...(done.result as object) },
     };
   },
-  async wait(ctx, s) {
+  wait(ctx, s) {
     const t0 = Date.now();
-    if ("ms" in s.cond) {
-      await sleep(s.cond.ms, ctx.signal);
-      return { result: { ms: Date.now() - t0 }, note: `${Date.now() - t0}ms` };
-    }
-    const tab = use(ctx);
-    const att = await tab.ensureAttached();
-    const capMs = s.timeout ?? WAIT_TIMEOUT_MS;
-    const r = await waitIdle(att.watch, { quietMs: SETTLE.quietMs, capMs }, ctx.signal);
-    if (!r.quiet) {
-      const busy = att.watch.loading ? "the page is still loading" : "requests are still in flight";
-      throw new BooeyError("TIMEOUT", `not idle after ${capMs}ms: ${busy}`);
-    }
-    return { result: { ms: r.ms }, note: `idle ${r.ms}ms` };
+    const timeout = s.timeout ?? WAIT_TIMEOUT_MS;
+    const kind = Object.keys(s.cond)[0] as WaitKind;
+    const run = WAITS[kind] as Wait<WaitKind>;
+    return run(ctx, s.cond as never, {
+      t0,
+      deadline: t0 + timeout,
+      timeout,
+      max: s.max ?? READ_MAX,
+    });
   },
   async eval(ctx, s) {
     const tab = use(ctx);

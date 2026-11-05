@@ -9,8 +9,15 @@ import type { TabHandle } from "../state.ts";
 /** An action's settle: a cap in ms, or false for `--no-settle`. Absent: the default cap. */
 export type SettleFlags = { settle?: number | false };
 
-/** `wait`'s condition. U6 adds text / gone / url / ref / response. */
-export type WaitCond = { ms: number } | { idle: true };
+/** `wait`'s condition: exactly one. `url` and `response` are regex sources. */
+export type WaitCond =
+  | { ms: number }
+  | { idle: true }
+  | { text: string }
+  | { gone: string }
+  | { url: string }
+  | { ref: Ref }
+  | { response: string };
 
 export type Step =
   | { cmd: "browsers" }
@@ -41,7 +48,7 @@ export type Step =
   | ({ cmd: "uncheck"; ref: Ref } & SettleFlags)
   | ({ cmd: "scroll"; ref?: Ref; dir?: "up" | "down"; px?: number } & SettleFlags)
   | ({ cmd: "dialog"; accept: boolean; text?: string } & SettleFlags)
-  | { cmd: "wait"; cond: WaitCond; timeout?: number }
+  | { cmd: "wait"; cond: WaitCond; timeout?: number; max?: number }
   | { cmd: "eval"; js: string; max?: number }
   | { cmd: "shot"; ref?: Ref; full?: boolean; out?: string }
   | { cmd: "events"; add?: string[]; remove?: string[] }

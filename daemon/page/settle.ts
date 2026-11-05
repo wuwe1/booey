@@ -11,6 +11,7 @@
 // may have begun before the call (the daemon has watched the tab since attach),
 // the way Playwright's networkidle resolves at once when already reached.
 
+import { BooeyError } from "../errors.ts";
 import { NetTracker, Pulse } from "../events.ts";
 
 /**
@@ -38,6 +39,15 @@ export interface Dialog {
   type: string;
   message: string;
   url: string;
+}
+
+/** What blocks `what` while `d` is open, said so the caller knows how to unblock it. */
+export function dialogOpenError(what: string, d: Dialog): BooeyError {
+  const msg = d.message.length > 200 ? `${d.message.slice(0, 200)}…` : d.message;
+  return new BooeyError(
+    "DIALOG_OPEN",
+    `${what}: a JS ${d.type} ${JSON.stringify(msg)} blocks the page; answer it with dialog accept|dismiss`,
+  );
 }
 
 /** Counters a settle compares against, taken before the action is dispatched. */
@@ -89,6 +99,8 @@ export class PageWatch {
   starts = 0;
   commits = 0;
   sameDoc = 0;
+  /** Main-frame DOMContentLoaded events: a page-side wait re-arms in a new document after one. */
+  contentLoaded = 0;
   url = "";
   dialog: Dialog | null = null;
 
@@ -146,6 +158,9 @@ export class PageWatch {
         if (!this.isMain(p.frameId)) return;
         this.url = p.url ?? this.url;
         this.sameDoc++;
+        return;
+      case "Page.domContentEventFired":
+        this.contentLoaded++;
         return;
       case "Page.loadEventFired":
         this.loading = false;

@@ -80,8 +80,18 @@ function regexSource(raw: string, at: string): string {
 
 const isRef = (s: unknown): s is Ref => typeof s === "string" && /^(?:f\d+)?e\d+$/.test(s);
 
-/** U6 brings these; until then they are named, not silently unknown. */
-const LATER_WAITS = ["text", "gone", "url", "response"] as const;
+/** `wait --x value` conditions; `url` and `response` take a regex source. */
+const WAIT_FLAGS = ["text", "gone", "url", "response"] as const;
+const WAIT_REGEX = new Set(["url", "response"]);
+
+function regexFlag(src: string, at: string): string {
+  try {
+    new RegExp(src);
+  } catch (e) {
+    throw new SpecError(`bad regex ${src}: ${(e as Error).message}`, at);
+  }
+  return src;
+}
 
 export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
   browsers: {
@@ -318,34 +328,65 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     toRaw: ({ cmd: _, accept, ...rest }) => ({ action: accept ? "accept" : "dismiss", ...rest }),
   },
   wait: {
-    usage: "wait <ms> | wait --idle [--timeout ms]",
-    summary: "wait a fixed time, or until no load and no request for 100ms",
-    examples: ["wait 500", "wait --idle --timeout 3000"],
-    args: [{ name: "ms", kind: "string", optional: true }],
+    usage:
+      "wait <ms> | wait <ref> | wait --text s | --gone s | --url re | --response re [--max N] | --idle  [--timeout ms]",
+    summary:
+      "wait for one condition (default timeout 10s): a fixed time, a ref visible, body text shown or gone, the URL, a response, or no load and no request for 100ms",
+    examples: [
+      "wait 500",
+      "wait e52",
+      'wait --text "Added to cart"',
+      "wait --gone Loading --timeout 3000",
+      "wait --url /cart",
+      "wait --response /api/cart --max 1000",
+      "wait --idle --timeout 3000",
+    ],
+    args: [{ name: "target", kind: "string", optional: true }],
     flags: {
       idle: "bool",
+      ...Object.fromEntries(WAIT_FLAGS.map((k) => [k, "string" as const])),
       timeout: "int",
-      ...Object.fromEntries(LATER_WAITS.map((k) => [k, "string" as const])),
+      max: "int",
     },
+    needsTab: (s) => !("ms" in s.cond),
     toStep: (raw) => {
-      for (const k of LATER_WAITS)
-        if (raw[k] !== undefined)
-          throw new SpecError(`wait --${k} is not available yet; use wait <ms> or wait --idle`, k);
-      const timeout = raw.timeout === undefined ? {} : { timeout: raw.timeout as number };
-      if (raw.ms !== undefined) {
-        if (raw.idle) throw new SpecError("wait takes <ms> or --idle, not both", "ms");
-        if (isRef(raw.ms)) throw new SpecError("wait <ref> is not available yet", "ms");
-        if (!/^\d+$/.test(String(raw.ms)))
-          throw new SpecError(`want a number of ms, got ${String(raw.ms)}`, "ms");
-        return { cond: { ms: Number(raw.ms) }, ...timeout };
+      const given = [
+        ...(raw.target === undefined ? [] : ["target"]),
+        ...(raw.idle ? ["idle"] : []),
+        ...WAIT_FLAGS.filter((k) => raw[k] !== undefined),
+      ];
+      if (given.length !== 1)
+        throw new SpecError(
+          given.length
+            ? `wait takes one condition, got ${given.join(" and ")}`
+            : "wait needs <ms>, <ref>, --text, --gone, --url, --response or --idle",
+          given[1] ?? "target",
+        );
+      const k = given[0]!;
+      if (raw.max !== undefined && k !== "response")
+        throw new SpecError("--max goes with --response (it caps the body)", "max");
+      const rest = {
+        ...(raw.timeout === undefined ? {} : { timeout: raw.timeout as number }),
+        ...(raw.max === undefined ? {} : { max: raw.max as number }),
+      };
+      if (k === "idle") return { cond: { idle: true }, ...rest };
+      if (k !== "target") {
+        const v = String(raw[k]);
+        if (!v) throw new SpecError(`wait --${k} needs a value`, k);
+        const cond = { [k]: WAIT_REGEX.has(k) ? regexFlag(v, k) : v } as StepOf<"wait">["cond"];
+        return { cond, ...rest };
       }
-      if (!raw.idle) throw new SpecError("wait needs <ms> or --idle", "ms");
-      return { cond: { idle: true }, ...timeout };
+      const t = String(raw.target);
+      if (isRef(t)) return { cond: { ref: t }, ...rest };
+      if (!/^\d+$/.test(t))
+        throw new SpecError(`want a number of ms or a ref like e52, got ${t}`, "target");
+      return { cond: { ms: Number(t) }, ...rest };
     },
-    toRaw: (s) => ({
-      ...("ms" in s.cond ? { ms: String(s.cond.ms) } : { idle: true }),
-      timeout: s.timeout,
-    }),
+    toRaw: ({ cmd: _, cond, ...rest }) => {
+      if ("ms" in cond) return { target: String(cond.ms), ...rest };
+      if ("ref" in cond) return { target: cond.ref, ...rest };
+      return { ...cond, ...rest };
+    },
   },
   eval: {
     usage: "eval [--max N] <js>",

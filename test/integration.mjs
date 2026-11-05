@@ -872,6 +872,124 @@ try {
   );
   chk("...the refused click never landed", JSON.stringify(await clicksA()), "[]");
 
+  // wait: each condition is decided by events, or by one page-side observer.
+  const timed = async (p) => {
+    const t = Date.now();
+    const r = await p;
+    return { r, ms: Date.now() - t };
+  };
+  // ordered:false, so it is not queued behind the wait's own page-side call.
+  const pageLater = (name, ms) =>
+    wait(ms).then(() => sendA(1001, "Test.page", { name }, { ordered: false }));
+  let later = pageLater("shifted", 200);
+  const appeared = await timed(run("wait --text 限时优惠"));
+  await later;
+  chk(
+    `wait --text resolves when the text appears (${appeared.ms}ms; it appeared at 200ms)`,
+    `${appeared.r.status} ${appeared.ms >= 180 && appeared.ms < 450}`,
+    "200 true",
+  );
+  chkc("...and says so", appeared.r.body.text, "✓ wait --text 限时优惠  appeared");
+  later = pageLater("base", 150);
+  const goneR = await timed(run("wait --gone 限时优惠"));
+  await later;
+  chk(
+    `wait --gone resolves when the text leaves (${goneR.ms}ms; it left at 150ms)`,
+    `${goneR.r.status} ${goneR.ms >= 130 && goneR.ms < 400}`,
+    "200 true",
+  );
+  const never = await timed(run("wait --text 永远不会出现 --timeout 300\nget title"));
+  chk(
+    `wait --text that never appears: 504 WAIT_TIMEOUT, retriable, at its timeout (${never.ms}ms)`,
+    `${never.r.status} ${never.r.body.code} ${never.r.body.retriable} ${never.ms >= 280 && never.ms < 800}`,
+    "504 WAIT_TIMEOUT true true",
+  );
+  chkc(
+    "...naming what it waited for",
+    never.r.body.error,
+    '"永远不会出现" did not appear in 300ms',
+  );
+  chk("...and the step after it is skipped", never.r.body.steps?.[1]?.skipped, true);
+  later = wait(150).then(() => sendA(1001, "Test.navigate", { name: "form" }, { ordered: false }));
+  const rearmed = await timed(run("wait --text 提交 --timeout 2000"));
+  await later;
+  chk(
+    `wait --text re-arms in the new document after a navigation (${rearmed.ms}ms; the old one never answers)`,
+    `${rearmed.r.status} ${rearmed.ms >= 130 && rearmed.ms < 600}`,
+    "200 true",
+  );
+  await sendA(1001, "Test.navigate", { name: "base" });
+
+  chk(
+    "wait --url resolves at once when the URL already matches",
+    (await run("wait --url seller\\.shopee")).status,
+    200,
+  );
+  const noUrl = await run("wait --url /nowhere/ --timeout 200");
+  chk(
+    "wait --url that never matches: 504 WAIT_TIMEOUT",
+    `${noUrl.status} ${noUrl.body.code}`,
+    "504 WAIT_TIMEOUT",
+  );
+  chkc("...saying where the page is", noUrl.body.error, "it is https://seller.shopee.tw/");
+
+  await sendA(1001, "Test.page", { name: "twins" });
+  await run("snap");
+  await sendA(1001, "Test.page", { name: "base" });
+  later = pageLater("twins", 150);
+  const back = await timed(run("wait e7"));
+  await later;
+  chk(
+    `wait <ref> resolves when its node is in the page again (${back.ms}ms; back at 150ms)`,
+    `${back.r.status} ${back.ms >= 130 && back.ms < 400}`,
+    "200 true",
+  );
+  chkc("...and says visible", back.r.body.text, "✓ wait e7  visible");
+  await sendA(1001, "Test.navigate", { name: "base" });
+  const staleWait = await run("wait e7 --timeout 300");
+  chk(
+    "wait <ref> after its document navigated: STALE_REF, not a timeout",
+    staleWait.body.code,
+    "STALE_REF",
+  );
+
+  await sendA(1001, "Test.page", { name: "settle" });
+  await run("snap");
+  const resp = await run("click e12 --no-settle\nwait --response /api/mock/");
+  chk("wait --response finds the response to a request the step before started", resp.status, 200);
+  chkc(
+    "...naming it",
+    resp.body.text,
+    "✓ wait --response /api/mock/  200 GET https://seller.shopee.tw/api/mock/",
+  );
+  chk("...with its body, parsed", resp.body.steps?.[1]?.result?.response?.json?.code, 0);
+  later = wait(150).then(() =>
+    sendA(1001, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: 168,
+      y: 178,
+      button: "left",
+      clickCount: 1,
+    }),
+  );
+  const lateResp = await timed(run("wait --response /api/mock/ --timeout 2000"));
+  await later;
+  chk(
+    `wait --response as a first step waits for a new one (${lateResp.ms}ms; click at 150ms, 80ms fetch)`,
+    `${lateResp.r.status} ${lateResp.ms >= 210 && lateResp.ms < 500}`,
+    "200 true",
+  );
+  const noResp = await run("wait --response /api/none/ --timeout 300");
+  chk(
+    "wait --response with none: 504 WAIT_TIMEOUT",
+    `${noResp.status} ${noResp.body.code}`,
+    "504 WAIT_TIMEOUT",
+  );
+  await wait(150);
+  await sendA(1001, "Test.page", { name: "base" });
+  await run("snap");
+  await clicksA();
+
   const tabs = await jpost("/run", {
     browser: "shopee-A",
     script: "tab /seller\\.shopee/\nget title",

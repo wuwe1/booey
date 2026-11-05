@@ -31,6 +31,7 @@ export const ERRORS = {
   NO_BROWSER: { http: 503, retriable: true },
   EXT_DISCONNECTED: { http: 503, retriable: true }, //   the browser's link is down (it may come back)
   TIMEOUT: { http: 504, retriable: true }, //            a command got no answer in its budget
+  WAIT_TIMEOUT: { http: 504, retriable: true }, //       a `wait` condition was not reached in time
 } as const satisfies Record<string, { http: number; retriable: boolean }>;
 
 export type ErrorCode = keyof typeof ERRORS;

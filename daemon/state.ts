@@ -46,7 +46,7 @@ import {
 } from "./page/capture.ts";
 import { parseRef, type RefIdentity, RefTable } from "./page/refs.ts";
 import { findLines, render } from "./page/render.ts";
-import { PAGE_EXPR, PageWatch } from "./page/settle.ts";
+import { dialogOpenError, PAGE_EXPR, PageWatch } from "./page/settle.ts";
 import { fingerprintOf, nodeRecords, type Snapshot } from "./page-model.ts";
 import {
   ANSWERS_DURING_DIALOG,
@@ -519,14 +519,7 @@ export class Tab {
     for (let attempt = 0; ; attempt++) {
       const att = await this.ensureAttached();
       const dialog = opts.sessionId ? null : att.watch.dialog;
-      if (dialog && !ANSWERS_DURING_DIALOG.has(method)) {
-        const msg =
-          dialog.message.length > 200 ? `${dialog.message.slice(0, 200)}…` : dialog.message;
-        throw new BooeyError(
-          "DIALOG_OPEN",
-          `${method}: a JS ${dialog.type} ${JSON.stringify(msg)} blocks the page; answer it with dialog accept|dismiss`,
-        );
-      }
+      if (dialog && !ANSWERS_DURING_DIALOG.has(method)) throw dialogOpenError(method, dialog);
       const o = await this.browser.request(body, opts);
       if (o.ok) return o.result;
       if (o.err.kind === "not_attached" && attempt === 0) {

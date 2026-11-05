@@ -84,6 +84,8 @@ daemon/
   run/run.ts       POST /run: parse, lease, run, transcript (✓ ✗ - lines + trailer)
   page/settle.ts   PageWatch (load state, navigations, requests, dialog from base
                    events) + settleAfter / waitIdle / waitLoad; PAGE_EXPR
+  page/wait.ts     wait conditions: page-side WAIT_FN (text, element shown), `until`
+                   on the page watch's pulse, response matching
   create.ts        createDaemon(): the embeddable daemon (router + WS + heartbeat)
   server.ts        standalone entry; port/signals/exit over createDaemon
   test-mock-ext.ts protocol test double; pass id/label to simulate a browser
@@ -178,6 +180,17 @@ dist/               build output, gitignored, publish only
   dialog ends the dispatch and the settle at once. `wait --idle` counts its quiet
   window from the page's own resource timing when that says the page was quiet
   before the attach; nothing polls.
+- **Condition waits never poll** (`page/wait.ts`, the `WAITS` table in
+  `run/exec.ts`, total over `WaitCond`). `--url` and `--response` re-check on
+  the page watch's pulse. `--text`, `--gone` and `<ref>` are one page-side
+  MutationObserver promise (`WAIT_FN`, sent by identity so the mock answers
+  it), awaited by one shared call whose budget is the deadline. Chrome never
+  answers that call once its document is gone (measured), so a main-frame
+  commit re-arms it; do not wait for an error that never comes. `--response`
+  looks at requests that started after the previous step began, so `click` then
+  `wait --response` works even when the click's settle already saw it finish.
+  A condition not met in time is 504 `WAIT_TIMEOUT`; `TIMEOUT` stays "a command
+  got no answer".
 - **Tab operations use `chrome.tabs`, not the debugger.** `POST /tabs/<op>`
   (open, close, activate) routes through the `TAB_OPS` table in
   `daemon/create.ts`. Add an op there, as a command in `wire.ts`, and as a handler
@@ -396,7 +409,10 @@ the base subscription (always on; extras added and removed; the old presets
 table; `PAGE_ERROR` vs raw `cdp`; a failed step's status, transcript, skipped
 lines and trailer; settle receipts `quiet`, `+2 req`, `dom changed`,
 `navigated →` with the next step `STALE_REF`; the lease; `DIALOG_OPEN` at once
-for get, eval, cdp and click while a dialog is open, then `dialog dismiss`; `tab /re/` and
+for get, eval, cdp and click while a dialog is open, then `dialog dismiss`;
+`wait --text` / `--gone` / `<ref>` resolving when the mock's page changes,
+`--text` re-arming across a navigation, `WAIT_TIMEOUT` with its message,
+`--url`, a stale `<ref>`, `--response` after a click and as a first step; `tab /re/` and
 `AMBIGUOUS_TAB`; open and close; `events +x -x`), the CLI round-trip (`booey run`
 exits 1 on a failed step, 2 on `BAD_SCRIPT`), and same-id reconnect.
 
@@ -441,7 +457,11 @@ the `exceptionDetails` check in `eval` fails the `PAGE_ERROR` checks; no
 out the 500ms timeout); an `act` that counts an already-open dialog as "the
 click opened one" fails "a click (it never lands, so it is no ✓)"; a
 `readEvents` that re-reads on a 100ms interval instead of the log's pulse fails
-"long-poll: answered <= 20ms after the event landed" (about 50ms each). Keep them that way. An assertion that passes under the bug it names is worse than none.
+"long-poll: answered <= 20ms after the event landed" (about 50ms each); no
+re-arm on a main-frame commit fails "wait --text re-arms in the new document"
+(it times out at 2000ms); `wait --response` looking from the attach instead of
+the previous step fails "as a first step waits for a new one" (answered at 1ms
+with an old response). Keep them that way. An assertion that passes under the bug it names is worse than none.
 
 Mock-ext test hooks: a method with a numeric `params.ms` answers after that
 delay, but it does not change what it answers. So a test can time a real method

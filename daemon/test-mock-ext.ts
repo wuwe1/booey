@@ -45,6 +45,9 @@
 //                         Like Chrome, the tab's own session then answers only BROWSER_SIDE
 //                         methods; the rest get their answer once the dialog closes
 //                         (Page.handleJavaScriptDialog, or a navigate/reload, which dismiss it)
+// A page-side wait (WAIT_FN.text by its evaluate, WAIT_FN.shown by callFunctionOn) answers
+// at once when its condition holds on the button model, else when Test.page / insertTwin /
+// cover makes it hold, or false at its backstop; a navigation leaves it unanswered.
 //   Test.objects          how many DOM.resolveNode objects are alive (unreleased groups)
 //   Test.received         how many commands arrived since the last Test.received (itself not counted)
 // The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
@@ -64,6 +67,7 @@
 import WebSocket from "ws";
 import { PAGE_FN } from "./page/input.ts";
 import { PAGE_EXPR } from "./page/settle.ts";
+import { WAIT_FN } from "./page/wait.ts";
 import {
   captureSnapshotOf,
   layoutMetricsOf,
@@ -210,6 +214,49 @@ let mutations = 0;
 let nextRequest = 1;
 /** Commands that arrived since the last Test.received. */
 let received = 0;
+/**
+ * Page-side waits (WAIT_FN) parked until the page model changes. A navigation
+ * leaves them unanswered and their backstop never fires: Chrome never answers
+ * an awaitPromise call whose document is gone (measured).
+ */
+interface PageWaitEntry {
+  tab: number;
+  test: () => boolean;
+  answer: (v: boolean) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+let pageWaits: PageWaitEntry[] = [];
+const boolResult = (value: boolean) => ({ result: { type: "boolean", value } });
+
+function parkWait(tab: number, test: () => boolean, backstop: number): any {
+  if (test()) return boolResult(true);
+  return new Promise((resolve) => {
+    const entry: PageWaitEntry = {
+      tab,
+      test,
+      answer: (v) => resolve(boolResult(v)),
+      timer: setTimeout(() => {
+        pageWaits = pageWaits.filter((x) => x !== entry);
+        entry.answer(false);
+      }, backstop),
+    };
+    pageWaits.push(entry);
+  });
+}
+
+/** The page model changed: answer the waits whose condition now holds. */
+function recheckWaits(): void {
+  pageWaits = pageWaits.filter((w) => {
+    if (!w.test()) return true;
+    clearTimeout(w.timer);
+    w.answer(true);
+    return false;
+  });
+}
+
+/** The main frame's rendered text (its buttons, and the cover when it is up). */
+const bodyText = () => [...page.map((el) => el.name), ...(covered ? [COVER.name] : [])].join("\n");
+
 /** An open JS dialog and the commands waiting for it to close (Test.dialog). */
 let dialog: { tab: number; parked: Array<() => void> } | null = null;
 /** What Chrome answers while a dialog is open (measured; everything else waits). */
@@ -407,6 +454,13 @@ function domMethod(m: any): any {
         return { result: { type: "boolean", value } };
       }
       if (fn === PAGE_FN.selectAll) return { result: { type: "undefined" } };
+      if (fn === WAIT_FN.shown) {
+        const shown = () => {
+          const n = look(self);
+          return n !== null && n !== "detached";
+        };
+        return parkWait(m.tabId, shown, Number(m.params.arguments?.[0]?.value ?? 0));
+      }
       const el = page.find((e) => e.backend === self);
       if (fn === PAGE_FN.text) return { result: { type: "string", value: el?.name ?? "" } };
       if (fn === PAGE_FN.attr) {
@@ -435,6 +489,8 @@ function emit(tabId: number, method: string, params: object): void {
  * loading a little later). The commit is pushed before this returns.
  */
 function navigate(tabId: number, to: MockEl[]): void {
+  for (const w of pageWaits.filter((x) => x.tab === tabId)) clearTimeout(w.timer);
+  pageWaits = pageWaits.filter((x) => x.tab !== tabId);
   loaderId = `LOADER-${++loaderSeq}`;
   page = to;
   mutations = 0;
@@ -652,6 +708,11 @@ function resultFor(m: any): any {
         return { result: { type: "object", value: ["complete", 5000] } };
       if (expr === PAGE_EXPR.arm || expr === PAGE_EXPR.read)
         return { result: { type: "number", value: mutations } };
+      const textWait = `(${WAIT_FN.text})(`;
+      if (expr.startsWith(textWait)) {
+        const [want, gone, backstop] = JSON.parse(`[${expr.slice(textWait.length, -1)}]`);
+        return parkWait(m.tabId, () => bodyText().includes(want) !== gone, backstop);
+      }
       if (expr === PAGE_EXPR.where) {
         const t = tabById(m.tabId);
         return { result: { type: "object", value: [t.url, t.title] } };
@@ -852,6 +913,7 @@ function runCdp(tab: number, call: CdpCall): any {
     for (const el of next) detached.delete(el.backend);
     page = next;
     scrollY = 0;
+    recheckWaits();
     return {};
   }
   if (m.method === "Test.navigate") {
@@ -867,10 +929,12 @@ function runCdp(tab: number, call: CdpCall): any {
       rect: [el.rect[0], el.rect[1] + 40, el.rect[2], el.rect[3]],
     });
     page = [...page.slice(0, k), { ...at, backend: nextBackend++ }, ...page.slice(k).map(shift)];
+    recheckWaits();
     return { backend: nextBackend - 1 };
   }
   if (m.method === "Test.cover") {
     covered = m.params?.on !== false;
+    recheckWaits();
     return {};
   }
   if (m.method === "Test.clicks") {
@@ -901,7 +965,13 @@ function runCdp(tab: number, call: CdpCall): any {
         type: "Fetch",
         loaderId,
       });
-      setTimeout(() => emit(tab, "Network.loadingFinished", { requestId }), FETCH_MS);
+      setTimeout(() => {
+        emit(tab, "Network.responseReceived", {
+          requestId,
+          response: { url, status: 200, mimeType: "application/json" },
+        });
+        emit(tab, "Network.loadingFinished", { requestId });
+      }, FETCH_MS);
     }
   }
   if (m.method === "Page.navigate") {

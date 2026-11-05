@@ -531,6 +531,71 @@ try {
       alerted.status === 200 && al[2]?.endsWith('"alerted"'),
       alerted.body.text,
     );
+    // Condition waits on a real page: one MutationObserver promise in the page.
+    await runReq({ tab: shopTab, script: `goto ${site}/shop.html` });
+    const later = await runReq({
+      tab: shopTab,
+      script: `eval setTimeout(() => document.body.insertAdjacentHTML("beforeend", "<p id=late>late text</p>"), 300), 1\nwait --text "late text"`,
+    });
+    ok(
+      "run: wait --text resolves when the text appears (300ms later)",
+      later.status === 200 && later.body.steps?.[1]?.result?.ms >= 250,
+      later.body.text,
+    );
+    const gone = await runReq({
+      tab: shopTab,
+      script: `eval setTimeout(() => document.getElementById("late").remove(), 200), 1\nwait --gone "late text"`,
+    });
+    ok(
+      "run: wait --gone resolves when it leaves (200ms later)",
+      gone.status === 200 && gone.body.steps?.[1]?.result?.ms >= 150,
+      gone.body.text,
+    );
+    const hidden = await runReq({
+      tab: shopTab,
+      script: `eval document.body.insertAdjacentHTML("beforeend", "<p style=display:none>secret words</p>"), 1\nwait --text "secret words" --timeout 400`,
+    });
+    ok(
+      "run: hidden text never appears (innerText), and the wait is 504 WAIT_TIMEOUT",
+      hidden.status === 504 && hidden.body.code === "WAIT_TIMEOUT",
+      `${hidden.status} ${hidden.body.text}`,
+    );
+    const across = await runReq({
+      tab: shopTab,
+      script: `eval setTimeout(() => { location.href = "/nav.html" }, 200), 1\nwait --text "To the shop" --timeout 3000`,
+    });
+    ok(
+      "run: wait --text re-arms in the next document after a navigation",
+      across.status === 200 && across.body.steps?.[1]?.result?.ms < 2000,
+      across.body.text,
+    );
+    const back = await runReq({ tab: shopTab, script: `goto ${site}/shop.html\nsnap` });
+    const cartRef = refIn(back.body.steps?.[1]?.result?.text ?? "", /(e\d+) button "Add to cart"/);
+    const shown = await runReq({
+      tab: shopTab,
+      script: `eval (() => { const b = [...document.querySelectorAll("button")].find((x) => x.textContent === "Add to cart"); b.style.visibility = "hidden"; setTimeout(() => { b.style.visibility = "" }, 250); return 1 })()\nwait ${cartRef}`,
+    });
+    ok(
+      "run: wait <ref> resolves when its element becomes visible again",
+      shown.status === 200 && shown.body.steps?.[1]?.result?.ms >= 200,
+      shown.body.text,
+    );
+    const snapAgain = await runReq({ tab: shopTab, script: "snap" });
+    const loadRef = refIn(
+      snapAgain.body.steps?.[0]?.result?.text ?? "",
+      /(e\d+) button "Load reviews"/,
+    );
+    const resp = await runReq({
+      tab: shopTab,
+      script: `click ${loadRef} --no-settle\nwait --response /api/reviews\nwait --idle`,
+    });
+    const r = resp.body.steps?.[1]?.result?.response;
+    ok(
+      "run: wait --response gets the response a click started, body parsed",
+      resp.status === 200 && r?.status === 200 && Array.isArray(r?.json?.reviews),
+      resp.body.text,
+    );
+
     const t1 = Date.now();
     const idle = await runReq({ tab: shopTab, script: "wait --idle" });
     ok(
@@ -540,8 +605,8 @@ try {
     );
     const poll = await runReq({ script: `open ${site}/poll.html\nwait --idle --timeout 700` });
     ok(
-      "run: a page that keeps fetching is never idle (504 TIMEOUT)",
-      poll.status === 504 && poll.body.code === "TIMEOUT",
+      "run: a page that keeps fetching is never idle (504 WAIT_TIMEOUT)",
+      poll.status === 504 && poll.body.code === "WAIT_TIMEOUT",
       `${poll.status} ${poll.body.text}`,
     );
     await runReq({ tab: poll.body.tab?.tab, script: "close" });
