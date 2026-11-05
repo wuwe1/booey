@@ -46,7 +46,17 @@ function parseArgs(argv: string[]): { args: string[]; flags: Record<string, any>
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith("--")) {
           // known boolean flags don't consume the next token
-          if (["--await", "--pretty", "--snapshot", "--full", "--focus"].includes(a)) {
+          if (
+            [
+              "--await",
+              "--pretty",
+              "--snapshot",
+              "--full",
+              "--focus",
+              "--all",
+              "--interactive",
+            ].includes(a)
+          ) {
             flags[a.slice(2)] = true;
           } else {
             flags[a.slice(2)] = next;
@@ -56,6 +66,8 @@ function parseArgs(argv: string[]): { args: string[]; flags: Record<string, any>
           flags[a.slice(2)] = true;
         }
       }
+    } else if (a === "-i") {
+      flags.interactive = true;
     } else {
       args.push(a);
     }
@@ -592,11 +604,17 @@ const cmds: Record<string, () => Promise<void>> = {
 
   async snapshot() {
     const tabId = numArg(1, "tabId");
-    const r = ensureOk(await post("/snapshot", withBrowser({ tabId })), "snapshot");
+    const body: Record<string, unknown> = { tabId };
+    if (args[2]) body.scope = args[2];
+    if (flags.max !== undefined) body.max = Number(flags.max);
+    if (flags.all) body.all = true;
+    if (flags.interactive) body.interactive = true;
+    const r = ensureOk(await post("/snapshot", withBrowser(body)), "snapshot");
     const snap = r.result;
     if (flags.full) return out(snap);
-    // Default: the human/LLM view (`[12]<button …>`), printed as-is.
-    console.log(snap?.indexedText ?? "(empty snapshot)");
+    if (r.ok === false) fail(`snapshot: ${r.error?.message}`);
+    // Default: the agent's view (`e52 button "Add to cart"`), printed as-is.
+    console.log(snap?.text ?? "(empty snapshot)");
   },
 
   async page() {
@@ -613,7 +631,7 @@ const cmds: Record<string, () => Promise<void>> = {
 
   // ---- L3 actions ----
 
-  // Single action:  booey act <tab> "<index> <method> [arg]"   (e.g. "12 click", "5 fill 你好")
+  // Single action:  booey act <tab> "<ref> <method> [arg]"   (e.g. "e12 click", "e5 fill 你好")
   // Batch (JSON):   booey act <tab> --json '[{"index":12,"method":"click"}]'
   // Uses the daemon's cached snapshot (run `booey snapshot <tab>` first, or pass
   // --snapshot to refresh one now).
@@ -629,12 +647,12 @@ const cmds: Record<string, () => Promise<void>> = {
       if (!Array.isArray(actions)) return fail("act --json: expected a JSON array of actions");
     } else {
       const spec = args[2];
-      if (!spec) return fail("act: expected \"<index> <method> [arg]\" or --json '[…]'");
+      if (!spec) return fail("act: expected \"<ref> <method> [arg]\" or --json '[…]'");
       const parts = spec.trim().split(/\s+/);
-      const index = Number(parts[0]);
+      const index = Number(parts[0]!.replace(/^e/, ""));
       const method = parts[1];
       if (!Number.isFinite(index) || !method)
-        return fail('act: expected "<index> <method> [arg]" (e.g. "12 click" or "5 fill text")');
+        return fail('act: expected "<ref> <method> [arg]" (e.g. "e12 click" or "e5 fill text")');
       // Everything after the method is one argument (so `fill a b c` → args ["a b c"]).
       const rest = spec.trim().slice(parts[0]!.length).trim().slice(method.length).trim();
       actions = [{ index, method, ...(rest ? { args: [rest] } : {}) }];
@@ -754,9 +772,12 @@ INSPECT
   booey page <tabId>                   # tab revision / url / attached
 
 PAGE MODEL (L2) / ACTIONS (L3)
-  booey snapshot <tabId> [--full]      # print the indexed page text; --full = whole Snapshot
+  booey snapshot <tabId> [ref] [--all] [--max N] [-i] [--full]
+                                       # the page as agent text: refs on controls, viewport
+                                       # first, 6000 chars; ref = only that subtree, -i =
+                                       # interactive only, --full = the whole Snapshot JSON
   booey sessions <tabId>               # out-of-process iframe sessions
-  booey act <tabId> "<index> <method> [arg]"   # e.g. "12 click" or "5 fill text"
+  booey act <tabId> "<ref> <method> [arg]"     # e.g. "e12 click" or "e5 fill text"
   booey act <tabId> --json '[{"index":12,"method":"click"}]'
                                        # uses the cached snapshot; --snapshot refreshes one first
 

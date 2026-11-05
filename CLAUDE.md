@@ -33,6 +33,7 @@ npm run typecheck                                 # tsc --noEmit — strict
 npm run lint / npm run format                     # biome (lint / format)
 npm run build                                     # dist/ — publish-time only, never needed to develop
 npm run calibrate                                 # measure the 2.5-level fuzzy relocate (thresholds/weights)
+node test/record-capture.mjs                      # re-record test/fixtures/capture from real Chromium
 npm run bench -- --mode mock|real [--root dir]...  # cost per scenario (HTTP/WS counts, wall ms); see test/bench.mjs
 
 node daemon/server.ts [port]                     # run the daemon (default 9224)
@@ -61,12 +62,16 @@ daemon/
   ring-buffer.ts   O(1) fixed-capacity FIFO (event cache)
   ext-conn.ts      ExtConn — one browser: serial scheduler + attach + event cache + snapshot
   registry.ts      ExtRegistry — Map<id,ExtConn> + selector (id|label) resolution
-  page-model.ts    three trees → NodeRecord[] → indexedText + selectorMap; fuzzy relocate
+  page/capture.ts  one DOMSnapshot.captureSnapshot per renderer (+ OOPIF fan-out, cap 20)
+                   → PageModel: visibility, roles, daemon-side accname, interactivity
+  page/render.ts   PageModel → agent text: eNNN/f1eNNN refs, viewport first, budget, scope
+  page-model.ts    PageModel → NodeRecord (XPath, elementHash) for /act; fuzzy relocate
   actions.ts       the closed action vocabulary + resolve/fallback types (pure)
   act.ts           /act over one tab's capabilities (ActTab): heal + batch guard + CDP
   create.ts        createDaemon(): the embeddable daemon (router + WS + heartbeat)
   server.ts        standalone entry; port/signals/exit over createDaemon
   test-mock-ext.ts protocol test double; pass id/label to simulate a browser
+  test-mock-snapshot.ts  the double's captureSnapshot / getLayoutMetrics, in Chrome's shape
 extension/          MV3: background.js (identity + WS client + debugger bridge),
                     port.js (resolvePort; booey.json port beats DEFAULT_PORT 9224),
                     offscreen-heartbeat.{html,js}, popup.{html,js}, manifest.json
@@ -74,7 +79,8 @@ cli/booey.ts        Node CLI over the HTTP API
 scripts/check-versions.mjs  the one number that lives in five files
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
-test/*.test.ts        unit tests (page-model, actions, fuzzy, agent, create-daemon)
+test/*.test.ts        unit tests (capture, page-model, actions, fuzzy, agent, create-daemon)
+test/record-capture.mjs  records real Chromium capture output → test/fixtures/capture/*.json.gz
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
 test/bench.mjs        old-vs-new cost benchmark over any checkout; scenarios S1–S8 (fixtures in
                       test/fixtures/bench/), counted by HTTP/WS proxies, never by the code under test
@@ -130,6 +136,15 @@ dist/               build output, gitignored, publish only
   through `/act`. A read-only or one-shot consumer never calls it.
 - **The extension serializes nothing.** It answers each command as it arrives and
   quotes the id back. The daemon makes all ordering decisions.
+- **A snapshot is raw CDP from the daemon, not an extension command.** The daemon
+  sends `DOMSnapshot.captureSnapshot` (tab session, and each OOPIF session from
+  the pool), `Page.getLayoutMetrics`, and `DOM.getFrameOwner` through `cdp`, all
+  unordered reads, then builds the model and the text itself
+  (`daemon/page/`). No AX tree: roles and names are derived in the daemon and
+  checked against Chrome's AX names on recorded fixtures (`test/capture.test.ts`).
+  OOPIFs splice under the host `DOM.getFrameOwner` names, never by URL. The
+  `/snapshot` response carries text and refs only; the NodeRecords `/act`
+  resolves an `index` (the number in `eNNN`) against stay in the daemon cache.
 - **Error responses keep `error` as a plain string.** `code` and `retriable` are
   extra fields next to it. Any caller can print `json.error` and get a readable
   message. If that field became an object, a naive caller would print
@@ -192,10 +207,13 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=93` (protocol) and `PASS=116`
+`npm test` runs two suites in order. Expect `PASS=94` (protocol) and `PASS=115`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=13`) because it builds a tarball — see
-Distribution. `npm run test:unit` runs the pure-function unit tests (47).
+Distribution. `npm run test:unit` runs the pure-function unit tests (52). The
+capture tests run on real Chromium output recorded into `test/fixtures/capture`
+(`node test/record-capture.mjs` re-records them; the mock's capture answers are
+checked against that shape).
 `npm run test:e2e` drives real headless Chromium (`PASS=14`), including the L3
 heal against a shifted XPath, twins, and live-region text.
 
@@ -238,8 +256,11 @@ re-emits its event burst on every subscription change, so a test can advance the
 `/events` cursor without a reattach. Its main frame is a small button model
 (`PAGES`): `Test.page` swaps it with no event (an XPath can then name another
 button, or twins appear), `Test.clicks` reports which button a click hit, and
-locate runs the daemon's own `sameElement` on it. `Test.strayEvent` and
-`Test.dirtyOnSnapshot` push an event for an unattached tab and mid-snapshot.
+locate runs the daemon's own `sameElement` on it. `DOMSnapshot.captureSnapshot`
+is built from the same model (`daemon/test-mock-snapshot.ts`, Chrome's column
+shape); with a `sessionId` it answers the fake OOPIF's document, and
+`DOM.getFrameOwner` names the main frame's iframe as its host. `Test.strayEvent`
+and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
 
 - The suites await readiness by `setTimeout` polling, not by shell `sleep`. Some
   sandboxes block foreground `sleep`, which breaks timing-based shell tests
@@ -302,7 +323,12 @@ locate runs the daemon's own `sameElement` on it. `Test.strayEvent` and
   reason; without that, nothing holds the skip in place.
 - **Cross-origin is not cross-site.** Site isolation is scheme + eTLD+1, so
   `a.example.com` inside `example.com` stays in one process and never becomes an
-  OOPIF. Do not test OOPIF handling against a subdomain iframe.
+  OOPIF. Do not test OOPIF handling against a subdomain iframe. Measured: a frame
+  on another port of the same host stays in-process and arrives inside the main
+  `captureSnapshot` (`contentDocumentIndex`), closed shadow roots included.
+- **captureSnapshot bounds are document coordinates**, not viewport: scrolling
+  does not change them. A child document's bounds start at its own origin; the
+  daemon shifts them by the host's box.
 - **A tab attachment does not reach into out-of-process iframes.** Anything
   cross-site (payments, embedded logins, ad slots) needs
   `Target.setAutoAttach{flatten:true}` and a `sessionId` on the command. Key

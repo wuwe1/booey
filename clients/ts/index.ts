@@ -16,12 +16,7 @@
  */
 
 import type { Action, ActionDraft, ActionMethod, ActionResult } from "../../daemon/actions.ts";
-import {
-  type ElementFingerprint,
-  fingerprintOf,
-  type NodeRecord,
-  type Snapshot,
-} from "../../daemon/page-model.ts";
+import type { ElementFingerprint, NodeRecord, Snapshot } from "../../daemon/page-model.ts";
 
 export type { ActionDraft, ActionMethod, ActionResult, ElementFingerprint, NodeRecord, Snapshot };
 
@@ -173,7 +168,7 @@ export interface PageState {
 export interface SnapshotState {
   tabId: number;
   snapshot: Snapshot;
-  /** 页面在快照之后又动过（revision 前进）——手上的 index/xpath 可能已失效。 */
+  /** 页面在快照之后又动过（revision 前进）——手上的 ref 可能已失效。 */
   stale: boolean;
 }
 
@@ -579,14 +574,24 @@ export class RelayClient {
   }
 
   /**
-   * 合并三棵 CDP 树（DOM + Accessibility + DOMSnapshot）成一份页面快照。
+   * The page as text an agent reads: interactive elements carry a ref
+   * (`e1847`, `f1e33` inside an out-of-process frame), headings, landmarks and
+   * visible text give context. Viewport first, inside a character budget
+   * (default 6000); a cut is always printed.
    *
-   * `nodes` 是扁平的 NodeRecord，`id` 是 `${frameOrdinal}-${backendNodeId}`，
-   * `xp` 是兄弟序号 XPath。这是 L2 页面模型的数据管线（设计文档里程碑 C）。
-   * 每次 POST 都重新取树并缓存到 daemon。
+   * @param opts.scope a ref: only that element's subtree
+   * @param opts.max   character budget (at most 60000)
+   * @param opts.all   document order to 60000 characters, no viewport priority
+   * @param opts.interactive only interactive lines and the landmarks around them
    */
-  async snapshot(tabId: number): Promise<Snapshot> {
-    const r = await this.req<{ ok: true; result: Snapshot }>("POST", "/snapshot", { tabId });
+  async snapshot(
+    tabId: number,
+    opts: { scope?: string; max?: number; all?: boolean; interactive?: boolean } = {},
+  ): Promise<Snapshot> {
+    const r = await this.req<{ ok: true; result: Snapshot }>("POST", "/snapshot", {
+      tabId,
+      ...opts,
+    });
     return r.result;
   }
 
@@ -597,7 +602,8 @@ export class RelayClient {
 
   /**
    * 执行一批动作（设计文档 §6）。`drafts` 是 LLM 返回的 {index, method, args}，
-   * daemon 用缓存的 selectorMap 补齐 xpath/elementHash，再执行。
+   * `index` 是快照里 ref `eNNN` 的数字；daemon 用该快照给出的 ref 补齐
+   * xpath/elementHash，再执行。每个执行了的结果带 `target`（落到的元素身份）。
    *
    * 四级回退：xpath → elementHash 精确（`healMethod:"exact"`）→ 指纹模糊
    * （`healMethod:"fuzzy"`）→ `needsInference`。任何愈合都带 `relocated`，调用方据此
@@ -889,8 +895,8 @@ export function sleep(ms: number): Promise<void> {
 export interface AgentLLM {
   infer(ctx: {
     instruction: string;
-    /** 给 LLM 读的 `[12]<button …>` 文本（`*` 标新节点）。 */
-    indexedText: string;
+    /** 给 LLM 读的快照文本（`e52 button "Add to cart"`；index 是 ref 的数字）。 */
+    text: string;
     url: string;
     snapshot: Snapshot;
   }): Promise<ActionDraft[]> | ActionDraft[];
@@ -1003,29 +1009,18 @@ function cachedToDraft(a: CachedAction): ActionDraft {
   };
 }
 
-/** 把 LLM 的草稿 + 刚拍的快照 + 结果，解析成可缓存的完整动作。 */
-function buildCached(
-  drafts: ActionDraft[],
-  snapshot: Snapshot,
-  results: ActionResult[],
-): CachedAction[] {
+/** 把 LLM 的草稿 + 结果（`target` 是动作落到的元素），解析成可缓存的完整动作。 */
+function buildCached(drafts: ActionDraft[], results: ActionResult[]): CachedAction[] {
   return drafts.map((d, i) => {
-    const node = typeof d.index === "number" ? snapshot.selectorMap[d.index] : undefined;
-    const base: CachedAction = {
+    const t = results[i]?.target;
+    return {
       method: d.method,
       args: d.args ?? [],
-      xpath: node?.xp ?? d.xpath ?? "",
-      elementHash: node?.elementHash ?? d.elementHash ?? "",
-      fingerprint: node ? fingerprintOf(node) : (d.fingerprint ?? EMPTY_FINGERPRINT),
+      xpath: t?.xpath ?? d.xpath ?? "",
+      elementHash: t?.elementHash ?? d.elementHash ?? "",
+      fingerprint: t?.fingerprint ?? d.fingerprint ?? EMPTY_FINGERPRINT,
       ...(d.description ? { description: d.description } : {}),
     };
-    const r = results[i];
-    if (r?.relocated) {
-      base.xpath = r.relocated.xpath;
-      base.elementHash = r.relocated.elementHash;
-      base.fingerprint = r.relocated.fingerprint;
-    }
-    return base;
   });
 }
 
@@ -1096,13 +1091,13 @@ export class BooeyAgent {
     const snapshot = await this.relay.snapshot(tabId);
     const drafts = await llm.infer({
       instruction,
-      indexedText: snapshot.indexedText,
+      text: snapshot.text,
       url,
       snapshot,
     });
     const results = await this.relay.act(tabId, drafts);
     const summary = summarizeActions(results);
-    const actions = buildCached(drafts, snapshot, results);
+    const actions = buildCached(drafts, results);
     if (cache && summary.allOk) await cache.set(key, actions);
     return { ok: summary.allOk, results, actions, fromCache: false, reinferred: true, summary };
   }
@@ -1195,54 +1190,4 @@ export function inFlightCount(records: Map<string, NetRecord>): number {
     n++;
   }
   return n;
-}
-
-// ---- L2 ergonomics: snapshot queries (deterministic, no LLM) ----
-
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** Every node that matches the predicate. */
-export function findNodes(snap: Snapshot, pred: (n: NodeRecord) => boolean): NodeRecord[] {
-  return snap.nodes.filter(pred);
-}
-
-/** The first node that matches the predicate, or undefined. */
-export function findNode(snap: Snapshot, pred: (n: NodeRecord) => boolean): NodeRecord | undefined {
-  return snap.nodes.find(pred);
-}
-
-/** Nodes with this AX role; narrow further by accessible name (string = substring). */
-export function nodesByRole(snap: Snapshot, role: string, name?: string | RegExp): NodeRecord[] {
-  const re = name == null ? null : name instanceof RegExp ? name : new RegExp(escapeRegExp(name));
-  return snap.nodes.filter((n) => n.role === role && (re == null || re.test(n.name)));
-}
-
-/**
- * Nodes whose accessible name matches (string = substring). The name is the AX
- * accessible name — the closest proxy to visible text a NodeRecord carries; it is
- * not the raw `textContent`.
- */
-export function nodesByText(snap: Snapshot, text: string | RegExp): NodeRecord[] {
-  const re = text instanceof RegExp ? text : new RegExp(escapeRegExp(text));
-  return snap.nodes.filter((n) => re.test(n.name));
-}
-
-/** Only the interactive nodes (clickable, typable, and so on). */
-export function interactiveNodes(snap: Snapshot): NodeRecord[] {
-  return snap.nodes.filter((n) => n.int);
-}
-
-/**
- * Nodes that are new since the previous snapshot — the ones `indexedText` marks
- * with a leading `*`. Useful to see what a click revealed.
- */
-export function newNodes(snap: Snapshot): NodeRecord[] {
-  const out: NodeRecord[] = [];
-  for (const m of snap.indexedText.matchAll(/^\s*\*\[(\d+)\]/gm)) {
-    const node = snap.selectorMap[Number(m[1])];
-    if (node) out.push(node);
-  }
-  return out;
 }

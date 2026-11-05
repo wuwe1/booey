@@ -143,15 +143,13 @@ try {
       [...document.querySelectorAll("button[data-clicked]")].map((b) => b.textContent),
     );
   const snap = await relay.snapshot(l3.tabId);
-  const idxB = Number(
-    Object.keys(snap.selectorMap).find((k) => snap.selectorMap[k].name === "Add B"),
-  );
-  ok("snapshot indexes the target button", idxB > 0, snap.indexedText);
-  ok(
-    "a live region's own text shows in indexedText",
-    snap.indexedText.includes("<span id=cart-count role=status>Cart (1)</span>"),
-    snap.indexedText,
-  );
+  const refOf = (text, name) =>
+    [...text.matchAll(/^\s*e(\d+) button "([^"]*)"/gm)]
+      .filter((m) => m[2] === name)
+      .map((m) => Number(m[1]));
+  const [idxB] = refOf(snap.text, "Add B");
+  ok("snapshot gives the target button a ref", idxB > 0, snap.text);
+  ok("a live region's text shows in the snapshot", snap.text.includes('"Cart (1)"'), snap.text);
   await relay.eval(
     l3.tabId,
     `document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button class=add onclick="this.dataset.clicked=1">Add X</button></li>')`,
@@ -164,25 +162,25 @@ try {
     JSON.stringify(await clicked()),
   );
   ok("...by healing, not by trusting level 1", moved[0].healed === true, JSON.stringify(moved[0]));
-  const cachedB = (await relay.snapshotRead(l3.tabId)).snapshot.selectorMap[idxB];
-  const buy = Object.values(snap.selectorMap).filter((n) => n.name === "Buy");
+  const cached = (await relay.snapshotRead(l3.tabId)).snapshot.text;
+  const buy = refOf(snap.text, "Buy");
+  const buyTargets = (
+    await relay.act(
+      l3.tabId,
+      buy.map((index) => ({ index, method: "hover" })),
+    )
+  ).map((r) => r.target);
   ok(
     "identical twins share an elementHash in a real page",
-    buy.length === 2 && buy[0].elementHash === buy[1].elementHash,
+    buy.length === 2 && buyTargets[0].elementHash === buyTargets[1].elementHash,
+    JSON.stringify(buyTargets),
   );
   const twinAct = await relay.act(l3.tabId, [
     {
       method: "click",
       xpath: "/html[1]/body[1]/div[1]/button[9]",
-      elementHash: buy[0].elementHash,
-      fingerprint: {
-        tag: buy[0].tag,
-        role: buy[0].role,
-        name: buy[0].name,
-        attrs: buy[0].attrs,
-        tagPath: buy[0].xp.replace(/\[\d+\]/g, ""),
-        parentBranchHash: buy[0].parentBranchHash,
-      },
+      elementHash: buyTargets[0].elementHash,
+      fingerprint: buyTargets[0].fingerprint,
     },
   ]);
   console.log("  act needing a heal among twins:", JSON.stringify(twinAct[0]));
@@ -193,9 +191,9 @@ try {
     JSON.stringify(await clicked()),
   );
   ok(
-    "...and the cached snapshot still maps that index to Add B",
-    cachedB?.name === "Add B",
-    cachedB?.name,
+    "...and the cached snapshot still names Add B by the same ref",
+    refOf(cached, "Add B")[0] === idxB,
+    cached,
   );
 } finally {
   await ctx?.close().catch(() => {});

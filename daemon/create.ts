@@ -18,7 +18,7 @@ import http from "node:http";
 import { WebSocketServer } from "ws";
 import { type ActTab, act, resolveActions } from "./act.ts";
 import { DEFAULT_PORT, HEARTBEAT_MS, NO_DATA_TIMEOUT_MS, PROTOCOL_VERSION } from "./config.ts";
-import { ExtConn, type ExtResult } from "./ext-conn.ts";
+import { ExtConn, type ExtResult, type SnapshotOpts } from "./ext-conn.ts";
 import { httpError } from "./http-error.ts";
 import { ExtRegistry } from "./registry.ts";
 
@@ -90,6 +90,23 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
     return n;
   }
 
+  /** The body fields of `POST /snapshot` that shape the text. */
+  function snapshotOpts(body: any): SnapshotOpts {
+    const o: SnapshotOpts = {};
+    if (body.scope !== undefined) {
+      if (typeof body.scope !== "string") throw httpError(400, "scope must be a ref string");
+      o.scope = body.scope;
+    }
+    if (body.max !== undefined) {
+      if (!Number.isInteger(body.max) || body.max <= 0)
+        throw httpError(400, "max must be a positive integer");
+      o.max = body.max;
+    }
+    if (body.all === true) o.all = true;
+    if (body.interactive === true) o.interactive = true;
+    return o;
+  }
+
   /** `POST /tabs/<op>`: chrome.tabs operations, keyed by the path's last segment. */
   const TAB_OPS = new Map<string, (conn: ExtConn, body: any) => Promise<ExtResult>>([
     [
@@ -110,8 +127,8 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       tabId,
       attached: () => conn.attachedTabs.has(tabId),
       sendCdp: (method, params) => conn.sendCdp(tabId, method, params),
-      captureSnapshot: () => conn.captureSnapshot(tabId),
-      cachedSnapshot: () => conn.snapshots.get(tabId)?.snapshot,
+      captureNodes: () => conn.captureNodes(tabId),
+      cachedSnapshot: () => conn.snapshots.get(tabId),
       revision: () => conn.pageState.get(tabId)?.revision ?? 0,
     };
   }
@@ -247,7 +264,7 @@ export function createDaemon(opts: DaemonOptions = {}): Promise<Daemon> {
       }
       if (path === "/snapshot") {
         const conn = registry.resolve(body.browser);
-        return sendJson(res, 200, await conn.snapshot(num(body.tabId)));
+        return sendJson(res, 200, await conn.snapshot(num(body.tabId), snapshotOpts(body)));
       }
       if (path === "/act") {
         const tab = actTab(registry.resolve(body.browser), num(body.tabId));

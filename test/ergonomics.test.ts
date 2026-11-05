@@ -1,20 +1,13 @@
-// L1/L2 手感助手的纯函数单测：网络事件折叠 + 匹配、快照查询。
+// L1 手感助手的纯函数单测：网络事件折叠 + 匹配。
 // waitFor*/withTab 的端到端在 client.mjs（驱动真 mock）。
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   collectNetRecords,
-  findNode,
   inFlightCount,
-  interactiveNodes,
   matchFinishedResponses,
-  type NodeRecord,
-  newNodes,
-  nodesByRole,
-  nodesByText,
   type RelayEvent,
-  type Snapshot,
 } from "../clients/ts/index.ts";
 
 function ev(method: string, params: unknown, seq: number): RelayEvent {
@@ -135,83 +128,4 @@ test("inFlightCount: pending counts, finished/failed/WS/data: do not", () => {
     recs,
   );
   assert.equal(inFlightCount(recs), 0);
-});
-
-function node(p: Partial<NodeRecord> & { tag: string }): NodeRecord {
-  return {
-    id: p.id ?? "0-1",
-    parent: null,
-    tag: p.tag,
-    role: p.role ?? "",
-    name: p.name ?? "",
-    attrs: p.attrs ?? {},
-    rect: p.rect ?? null,
-    vis: p.vis ?? true,
-    int: p.int ?? false,
-    xp: p.xp ?? "/html[1]/body[1]",
-    elementHash: p.elementHash ?? "h",
-    parentBranchHash: p.parentBranchHash ?? "p",
-  };
-}
-
-const button = node({
-  id: "0-1",
-  tag: "button",
-  role: "button",
-  name: "加入购物车",
-  int: true,
-  xp: "/html[1]/body[1]/button[1]",
-});
-const link = node({
-  id: "0-2",
-  tag: "a",
-  role: "link",
-  name: "返回",
-  int: true,
-  xp: "/html[1]/body[1]/a[1]",
-});
-const container = node({
-  id: "0-3",
-  tag: "div",
-  role: "",
-  name: "",
-  int: false,
-  xp: "/html[1]/body[1]/div[1]",
-});
-
-const snap: Snapshot = {
-  revision: 1,
-  url: "",
-  frames: [],
-  nodes: [button, link, container],
-  indexedText: "[1]<button>加入购物车</button>\n*[2]<a>返回</a>",
-  selectorMap: { 1: button, 2: link },
-};
-
-test("nodesByRole / nodesByText / interactiveNodes / findNode", () => {
-  assert.deepEqual(
-    nodesByRole(snap, "button").map((n) => n.id),
-    ["0-1"],
-  );
-  assert.deepEqual(
-    nodesByRole(snap, "button", /购物/).map((n) => n.id),
-    ["0-1"],
-  );
-  assert.deepEqual(nodesByRole(snap, "button", "结算"), []);
-  assert.deepEqual(
-    nodesByText(snap, "返回").map((n) => n.id),
-    ["0-2"],
-  );
-  assert.deepEqual(
-    interactiveNodes(snap).map((n) => n.id),
-    ["0-1", "0-2"],
-  );
-  assert.equal(findNode(snap, (n) => n.tag === "div")!.id, "0-3");
-});
-
-test("newNodes reads the * markers in indexedText", () => {
-  assert.deepEqual(
-    newNodes(snap).map((n) => n.id),
-    ["0-2"],
-  ); // only *[2]
 });

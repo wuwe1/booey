@@ -10,14 +10,13 @@ import {
   type ActionResult,
   resolveDrafts,
 } from "./actions.ts";
-import type { ExtResult } from "./ext-conn.ts";
+import type { CachedSnapshot, ExtResult } from "./ext-conn.ts";
 import { httpError } from "./http-error.ts";
 import {
   type ElementFingerprint,
   fingerprintOf,
   fuzzyRelocate,
   type NodeRecord,
-  type Snapshot,
 } from "./page-model.ts";
 
 /** L3 要从一个 tab 拿的全部能力。 */
@@ -25,9 +24,9 @@ export interface ActTab {
   tabId: number;
   attached(): boolean;
   sendCdp(method: string, params: unknown): Promise<ExtResult>;
-  /** 重新拍一张快照，不动缓存（缓存属于调用方）。 */
-  captureSnapshot(): Promise<ExtResult>;
-  cachedSnapshot(): Snapshot | undefined;
+  /** 重新取一次全页的 NodeRecord，不动缓存（缓存属于调用方）；取不到为 null。 */
+  captureNodes(): Promise<NodeRecord[] | null>;
+  cachedSnapshot(): CachedSnapshot | undefined;
   revision(): number;
 }
 
@@ -92,9 +91,8 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
     let heal: { method: "exact" | "fuzzy"; node: NodeRecord; score?: number } | null = null;
     if (!loc) {
       // 定位失败：重新取树，先按 elementHash 精确找回，再按指纹模糊找回。
-      const r = await tab.captureSnapshot();
-      if (r.ok) {
-        const nodes = (r.result?.nodes ?? []) as NodeRecord[];
+      const nodes = await tab.captureNodes();
+      if (nodes) {
         // Twins share a hash; only a unique match is an identity. Otherwise the
         // fuzzy level's margin guard (or inference) decides.
         const exact = nodes.filter((n) => n.elementHash === action.elementHash);
@@ -127,9 +125,15 @@ export async function act(tab: ActTab, actions: Action[]): Promise<ExtResult> {
       continue;
     }
     const r = await dispatchAction(tab, action, loc);
+    const fingerprint = heal ? fingerprintOf(heal.node) : action.fingerprint;
     results.push({
       ok: r.ok,
       method: action.method,
+      target: {
+        xpath: heal ? heal.node.xp : originalXpath,
+        elementHash: heal ? heal.node.elementHash : action.elementHash,
+        ...(fingerprint ? { fingerprint } : {}),
+      },
       ...(heal
         ? {
             healed: true,

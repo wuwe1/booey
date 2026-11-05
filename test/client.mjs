@@ -251,21 +251,23 @@ try {
   chk("settled() reports quiet:false while the page churns", busy.quiet, false);
   await wait(600);
 
-  // ---- v6: snapshot (page model) ----
+  // ---- snapshot (one capture per renderer, rendered in the daemon) ----
   const snap = await relay.snapshot(1001);
-  const snapBtn = snap.nodes.find((n) => n.tag === "button");
-  chk("snapshot returns nodes", snap.nodes.length > 0, true);
-  chkc("snapshot merges role+name", `${snapBtn.role}:${snapBtn.name}`, "button:加入购物车");
-  chk("snapshot XPath sibling-indexed", snapBtn.xp, "/html[1]/body[1]/button[1]");
-  chk("snapshot rect from DOMSnapshot", JSON.stringify(snapBtn.rect), "[120,480,96,36]");
-  chk("snapshot marks the button interactive", snapBtn.int, true);
-  chk("snapshot carries a 16-hex elementHash", /^[0-9a-f]{16}$/.test(snapBtn.elementHash), true);
-  chk("snapshot carries indexedText", snap.indexedText.includes("[1]<button"), true);
-  chk("snapshot selectorMap maps index→node", snap.selectorMap["1"]?.tag, "button");
+  chk("snapshot text: ref, role, quoted name", snap.text, 'e4 button "加入购物车"');
+  chk("snapshot carries the viewport", `${snap.viewport.w}x${snap.viewport.h}`, "1280x720");
   chk("snapshot revision matches page revision", snap.revision, await relay.revision(1001));
+  const tight = await relay.snapshot(1001, { max: 5 });
+  chk("a snapshot over budget prints its cut", tight.text, "… 1 more line (all: true)");
+  chk("...and reports it", tight.cut?.lines, 1);
+  try {
+    await relay.snapshot(1001, { scope: "e999" });
+    chk("a scope that is not on the page throws", false, true);
+  } catch (e) {
+    chk("a scope that is not on the page is 404", e.status, 404);
+  }
 
   const sr1 = await relay.snapshotRead(1001);
-  chk("snapshotRead serves the cache", sr1.snapshot.nodes.length, snap.nodes.length);
+  chk("snapshotRead serves the cache", sr1.snapshot.text, tight.text);
   chk("snapshotRead not stale when quiet", sr1.stale, false);
   await relay.send(1001, "Test.dirty", { method: "Page.loadEventFired" });
   await wait(200);
@@ -278,28 +280,33 @@ try {
     true,
   );
 
-  // ---- cross-frame snapshot（OOPIF 拼到宿主 iframe 下）----
+  // ---- cross-frame snapshot: the OOPIF spliced under its host element ----
   await relay.attach(1002, { events: ["nav"], sessions: true });
   await wait(200);
   const snap2 = await relay.snapshot(1002);
-  const childInput = snap2.nodes.find((n) => n.tag === "input");
-  chk("cross-frame snapshot stitches the OOPIF input", childInput !== undefined, true);
   chk(
-    "...with a host-prefixed XPath",
-    childInput.xp,
-    "/html[1]/body[1]/iframe[1]/html[1]/body[1]/input[1]",
+    "cross-frame snapshot splices the OOPIF under its host, with frame refs",
+    snap2.text,
+    'e4 button "加入购物车"\nf1: iframe (example.com)\n f1e4 textbox "iframe 里的输入" =""',
   );
+  chk("...and lists the frame", snap2.frames.map((f) => f.ordinal).join(), "0,1");
 
   // ---- v6: actions (L3) ----
   await relay.subscribe(1001, ["nav", "dom"]);
   await wait(300); // the mock's burst for the new subscription bumps the revision
-  const snapForAct = await relay.snapshot(1001);
-  const results = await relay.act(1001, [{ index: 1, method: "click" }]);
+  await relay.snapshot(1001);
+  const results = await relay.act(1001, [{ index: 4, method: "click" }]);
   chk("act click succeeds", results[0].ok, true);
   chk("...no healing needed on a fresh xpath", results[0].healed === true, false);
+  chk(
+    "...and names the element it acted on",
+    results[0].target?.xpath,
+    "/html[1]/body[1]/button[1]",
+  );
+  const btnTarget = results[0].target;
 
   // 三级回退第二级：xpath 失效 → elementHash 重定位（healed:true，零 LLM）。
-  const btnHash = snapForAct.selectorMap[1].elementHash;
+  const btnHash = btnTarget.elementHash;
   const healed = await relay.act(1001, [
     { method: "click", xpath: "/html[1]/body[1]/STALE[1]", elementHash: btnHash },
   ]);
@@ -307,15 +314,7 @@ try {
   chk("...and marks healed", healed[0].healed, true);
 
   // 2.5 级：xpath 和 elementHash 都失效，但指纹还在 → 按相似度模糊重定位（零 LLM）。
-  const btn = snapForAct.selectorMap[1];
-  const fp = {
-    tag: btn.tag,
-    role: btn.role,
-    name: btn.name,
-    attrs: btn.attrs,
-    tagPath: btn.xp.replace(/\[\d+\]/g, ""),
-    parentBranchHash: btn.parentBranchHash,
-  };
+  const fp = btnTarget.fingerprint;
   const fuzzy = await relay.act(1001, [
     {
       method: "click",
@@ -344,9 +343,9 @@ try {
   await relay.send(1001, "Test.clicks");
   await relay.snapshot(1001);
   const batch = await relay.act(1001, [
-    { index: 1, method: "click" },
-    { index: 1, method: "click" },
-    { index: 1, method: "hover" },
+    { index: 9, method: "click" },
+    { index: 9, method: "click" },
+    { index: 9, method: "hover" },
   ]);
   chk("act answers one result per requested action", batch.length, 3);
   chk("...in request order", batch.map((r) => r.method).join(), "click,click,hover");
@@ -368,7 +367,7 @@ try {
   await relay.snapshot(1001);
   const cutShort = await relay.act(1001, [
     { method: "click", xpath: "/html[1]/body[1]/STALE[1]", elementHash: "0000000000000000" },
-    { index: 1, method: "hover" },
+    { index: 9, method: "hover" },
   ]);
   chk(
     "an action after a needsInference break gets a skipped entry",
@@ -381,7 +380,7 @@ try {
   await relay.snapshot(1001);
   await relay.send(1001, "Test.page", { name: "shifted" });
   await relay.send(1001, "Test.clicks");
-  const moved = await relay.act(1001, [{ index: 1, method: "click" }]);
+  const moved = await relay.act(1001, [{ index: 4, method: "click" }]);
   chk(
     "an XPath that now names another element is healed, not trusted",
     moved[0].ok === true && moved[0].healed === true,
@@ -393,30 +392,33 @@ try {
     '["add-cart"]',
   );
   chk(
-    "the heal leaves the caller's cached snapshot alone: index 1 still means add-cart",
-    (await relay.snapshotRead(1001)).snapshot.selectorMap[1]?.attrs.id,
-    "add-cart",
+    "the heal leaves the caller's cached snapshot alone",
+    (await relay.snapshotRead(1001)).snapshot.text,
+    'e4 button "加入购物车"',
   );
   await relay.send(1001, "Test.page", { name: "base" });
 
   // Twins share an elementHash, so an exact heal must not just take the first.
   await relay.send(1001, "Test.page", { name: "twins" });
   await relay.send(1001, "Test.clicks");
-  const twins = (await relay.snapshot(1001)).selectorMap;
-  chk("twins share an elementHash", twins[1].elementHash, twins[2].elementHash);
-  const twinFp = {
-    tag: twins[1].tag,
-    role: twins[1].role,
-    name: twins[1].name,
-    attrs: twins[1].attrs,
-    tagPath: twins[1].xp.replace(/\[\d+\]/g, ""),
-    parentBranchHash: twins[1].parentBranchHash,
-  };
+  chk(
+    "twins get a ref each",
+    (await relay.snapshot(1001)).text,
+    'e7 button "购买"\ne8 button "购买"',
+  );
+  const twins = (
+    await relay.act(1001, [
+      { index: 7, method: "hover" },
+      { index: 8, method: "hover" },
+    ])
+  ).map((r) => r.target);
+  chk("twins share an elementHash", twins[0].elementHash, twins[1].elementHash);
+  const twinFp = twins[0].fingerprint;
   const twinAct = await relay.act(1001, [
     {
       method: "click",
       xpath: "/html[1]/body[1]/STALE[1]",
-      elementHash: twins[1].elementHash,
+      elementHash: twins[0].elementHash,
       fingerprint: twinFp,
     },
   ]);
@@ -441,7 +443,7 @@ try {
       await relay.attach(1002);
     }
     try {
-      await relay.act(tabId, [{ index: 1, method: "click" }]);
+      await relay.act(tabId, [{ index: 4, method: "click" }]);
       chk(`${name} throws`, false, true);
     } catch (e) {
       chk(`${name} is ${want}`, `${e.status} ${e.code}`, want);
@@ -450,8 +452,8 @@ try {
 
   try {
     await relay.act(1001, [
-      { index: 1, method: "click" },
-      { index: 1, method: "dragAndDrop" },
+      { index: 4, method: "click" },
+      { index: 4, method: "dragAndDrop" },
     ]);
     chk("a batch naming an unknown method is rejected whole", false, true);
   } catch (e) {
@@ -464,7 +466,7 @@ try {
   const llm = {
     infer: () => {
       inferCalls++;
-      return [{ index: 1, method: "click" }];
+      return [{ index: 4, method: "click" }];
     },
   };
   const store = new Map();

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Booey Coverage</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 0; padding: 16px; }
+  .spacer { height: 1400px; }
+  .ghost { visibility: hidden; }
+  .faded { opacity: 0; }
+</style>
+</head>
+<body>
+<header><nav aria-label="Primary"><a href="#a">Home</a> <a href="#b"><img alt="Cart"></a></nav></header>
+<main>
+  <h1>Coverage</h1>
+  <p>Plain paragraph text that is not interactive.</p>
+  <span id="lbl-go">Go now</span>
+  <button aria-labelledby="lbl-go">x</button>
+  <button aria-label="Close dialog">×</button>
+  <button title="Settings"><svg width="10" height="10"></svg></button>
+  <label for="email">Email address</label> <input id="email" type="email">
+  <label>Phone <input type="tel" name="phone"></label>
+  <input type="text" placeholder="Search everything">
+  <input type="submit" value="Send it">
+  <input type="checkbox" id="agree" checked> <label for="agree">I agree</label>
+  <select aria-label="Size"><option>Small</option><option selected>Large</option></select>
+  <textarea aria-label="Comment">hello</textarea>
+  <div id="divbtn" style="cursor:pointer">Div button</div>
+  <span role="button" tabindex="0">Span role button</span>
+  <a href="#c">Link <b>with</b> nested text</a>
+  <button disabled>Disabled one</button>
+  <button class="ghost">Hidden by visibility</button>
+  <button class="faded">Hidden by opacity</button>
+  <button aria-hidden="true">Hidden from AX</button>
+  <div class="faded"><button>Inside a transparent box</button></div>
+  <div aria-hidden="true"><button>Inside aria-hidden</button></div>
+  <div contenteditable="true">Editable area</div>
+  <closed-widget></closed-widget>
+  <iframe id="xo" title="Same site frame" width="400" height="160"></iframe>
+  <div class="spacer"></div>
+  <button id="far">Far below</button>
+</main>
+<script>
+  document.getElementById("divbtn").addEventListener("click", () => {});
+  customElements.define(
+    "closed-widget",
+    class extends HTMLElement {
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "closed" });
+        root.innerHTML = `<button type="button">Closed shadow button</button>`;
+      }
+    },
+  );
+  // Another port on the same host: cross-origin but same-site, so Chrome keeps
+  // the frame in this renderer (no OOPIF).
+  const xo = new URLSearchParams(location.search).get("xo");
+  if (xo) document.getElementById("xo").src = `http://127.0.0.1:${xo}/frame.html`;
+</script>
+</body>
+</html>

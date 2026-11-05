@@ -30,8 +30,8 @@ alone: it waits until the lane is empty, and no command starts behind it until i
 answers. This covers every command that can conflict in a tab: input dispatch,
 navigation, focus, and dialogs. The unordered list holds pure reads
 (`Accessibility.*`, `DOMSnapshot.captureSnapshot`, `DOM.get*`,
-`Page.captureScreenshot`, and so on). A page model needs one AX tree per frame,
-and to serialize those reads would cost one full relay round-trip each.
+`Page.captureScreenshot`, and so on). A snapshot sends one capture per renderer at
+once, and to serialize those reads would cost one full relay round-trip each.
 
 `POST /send` accepts `"ordered": true|false` to override the class for one
 command.
@@ -172,7 +172,6 @@ place.
 { id, type: "attach",     tabId, events: [selector] }
 { id, type: "events.set", tabId, events: [selector] }  // replace the subscription
 { id, type: "detach",     tabId }
-{ id, type: "snapshot",   tabId, frames: [{frameOrdinal, sessionId?}] }  // fetch the three trees
 { id, type: "tabs.list" }                          // → { tabs: [{tabId, url, title}] }
 { id, type: "tabs.open",     url }                 // → { tab }
 { id, type: "tabs.close",    tabId }               // → {}
@@ -251,7 +250,8 @@ POST /shutdown                                   → { ok: true }
 GET  /tabs?browser=<id|label>[&fresh=0]          → { tabs: [{tabId, url, title}] }
 GET  /page?browser=<>&tabId=N                    → { tabId, attached, revision, lastDirty, events, url }
 GET  /snapshot?browser=<>&tabId=N                → { tabId, snapshot, stale }
-POST /snapshot       {browser?, tabId}           → { ok: true, result: Snapshot }
+POST /snapshot       {browser?, tabId, scope?, max?, all?, interactive?}
+                                                 → { ok: true, result: Snapshot }
 POST /act            {browser?, tabId, actions:[{index?, method, args?, xpath?, elementHash?, fingerprint?}]}
                                                  → { ok: true, result:{ results:[ActionResult] } }
 GET  /sessions?browser=<>&tabId=N                → { tabId, sessions: [{sessionId, targetId, type, url, openedAt}] }
@@ -398,97 +398,140 @@ dropped. It does not recreate any per-tab state.
 
 ## Page model (snapshot)
 
-A `snapshot` merges the three CDP trees into flat `NodeRecord`s (design doc §5.2).
-The extension stays thin: it fetches the trees and returns them raw. The daemon
-does all the merging, the XPath, and the identity.
+A snapshot is one `DOMSnapshot.captureSnapshot` per renderer, merged and rendered
+in the daemon. The extension has no snapshot command: the daemon sends the CDP
+calls itself through `cdp`, all at once:
 
 ```
-POST /snapshot {browser?, tabId}
-  → { ok: true, result: Snapshot }          // re-fetches the trees, caches, returns
+DOMSnapshot.captureSnapshot {computedStyles:["visibility","opacity","cursor"],
+                             includeDOMRects:false, includePaintOrder:false}
+Page.getLayoutMetrics                                   // viewport + scroll
+DOM.getFrameOwner {frameId}                             // one per OOPIF in the pool
+DOMSnapshot.captureSnapshot (same params), sessionId    // one per OOPIF in the pool
+```
+
+All four are unordered reads. One capture already flattens shadow DOM (open and
+closed) and holds every in-process child document (same-origin and same-site
+cross-origin iframes) through `contentDocumentIndex`. An out-of-process iframe is
+a separate renderer: it is captured on its flat session (see Sessions) and spliced
+under the host element that `DOM.getFrameOwner` names. At most 20 OOPIF frames are
+captured per snapshot. Up to 20, all of them are captured in the same burst as the
+main frame. Past 20, the daemon first reads every owner, then captures the 20 with
+the largest visible host (a frame with no visible host is skipped) and says how
+many it left out. A frame whose capture fails is left out and counted too.
+
+Layout bounds are in each document's own coordinate space: a scrolled page does
+not move them (measured on Chromium). A child document's bounds are shifted by its
+host's content box into the main document's space. A node is in the viewport when
+its box meets the `Page.getLayoutMetrics` layout viewport.
+
+```
+POST /snapshot {browser?, tabId, scope?, max?, all?, interactive?}
+  → { ok: true, result: Snapshot }          // captures, renders, caches
 GET  /snapshot?browser=<>&tabId=N
-  → { tabId, snapshot: Snapshot, stale }    // reads the cache; no tree round-trip
+  → { tabId, snapshot: Snapshot, stale }    // reads the cache; no capture
 ```
-
-The ext command behind it:
-
-```js
-{ id, type: "snapshot", tabId, frames: [{ frameOrdinal, sessionId? }] }
-// → { frames: [{ frameOrdinal, url, dom, ax, snapshot }] }
-```
-
-`frames[0]` is the main frame (`frameOrdinal: 0`, no `sessionId`). Later entries
-address flat auto-attached OOPIF sessions, one per pool entry; the daemon appends
-them from its session pool. For each frame the extension concurrently sends
-`DOM.getDocument{depth:-1,pierce:true}`, `Accessibility.getFullAXTree`, and
-`DOMSnapshot.captureSnapshot{includeDOMRects, includePaintOrder}`, and returns the
-three trees untouched.
-
-The daemon then stitches the frames together. It re-parents each OOPIF frame's
-root onto the `iframe`/`frame` host in the parent frame whose `src` matches the
-child frame's `url`, and it prefixes the child's XPath with the host's XPath
-(stagehand's `prefixXPath`). Host matching by URL is a heuristic: two same-URL
-iframes would be ambiguous. This is rare in practice, and the mock controls it
-exactly.
-
-The daemon merges the trees keyed on `backendNodeId`. The DOM tree is the spine.
-AX nodes attach `role`/`name` by `backendDOMNodeId`. The snapshot attaches `rect`
-by `backendNodeId`. The result is a flat `NodeRecord[]`:
 
 ```jsonc
 {
-  "id": "0-1847",              // frameOrdinal-backendNodeId (stagehand EncodedId)
-  "parent": "0-1840",          // parent's id, null for the root element
+  "revision": 3,
+  "url": "https://shop.example/", "title": "Demo Shop",
+  "viewport": { "w": 1280, "h": 720, "scrollX": 0, "scrollY": 0, "contentH": 2400 },
+  "frames": [{ "ordinal": 0, "url": "https://shop.example/" }, { "ordinal": 1, "url": "https://pay.example/" }],
+  "text": "[main e51]\n h1 \"Products\"\n e52 button \"Add to cart\"\n…",
+  "cut": { "lines": 186, "hint": "all: true, or scope to e51" }   // null when nothing was cut
+}
+```
+
+`text` is what an agent reads. One node per line, one space of indent per level:
+
+```
+[main e88]                          landmark; always has a ref (it can be a scope)
+[navigation "Primary" e14]          named landmark
+h2 "Products"                       heading, no ref
+e52 button "Add to cart"            interactive element: ref, role, quoted name
+e40 searchbox "Search" ="usb"       current value (a password shows •••)
+e9 checkbox "Remember" [x]          checked; [ ] unchecked; [-] disabled
+"Wireless Mouse" "$19.99"           the visible text runs of one block, folded
+iframe "Help center"                in-process frame; its refs stay eNNN
+f1: iframe "Feedback" (pay.example) out-of-process frame; its refs are f1eNNN
+… 186 more lines outside the viewport (all: true, or scope to e51)
+… 3 more frames not captured (over the frame cap)
+```
+
+A ref is `e<backendNodeId>` for the tab's own renderer (in-process frames
+included: one renderer, one id space) and `f<n>e<backendNodeId>` inside the
+out-of-process frame with ordinal `n`. Ordinals are per tab, assigned on first
+sight, and not reused while the attachment lives. A line without a ref is context.
+
+What is interactive: an element with an interactive role (`button`, `link`,
+`textbox`, `searchbox`, `checkbox`, `radio`, `combobox`, `listbox`, `option`,
+`menuitem*`, `tab`, `switch`, `slider`, `spinbutton`, `treeitem`), a `tabindex`
+of 0 or more, a `contenteditable` host, or, when it holds no interactive
+descendant and is not a `label`, a JS click listener (Chrome's `isClickable`) or
+the element where `cursor: pointer` starts. A clickable container around real
+controls is event delegation and gets no ref. Rows and cells are not interactive
+unless one of those rules says so. A node is rendered when it has a laid-out box
+with area, `visibility` is not `hidden`, and no ancestor (or itself) has
+`opacity: 0` or `aria-hidden="true"`.
+
+The role is the first token of an explicit `role`, else implicit from the tag and
+`type`. The name is a simplified accname: `aria-labelledby` > `aria-label` >
+`<label for>` or a wrapping label (controls) > the `value` of a button-type input
+> `alt` (img) > `legend` (fieldset) > visible content (name-from-content roles and
+any clickable element) > `title` > `placeholder` (controls). Whitespace collapses;
+the cap is 100 characters. No Accessibility domain call is made. Against Chrome's
+own AX names on the bench fixtures this matches every interactive node Chrome
+names (548 of 548, whitespace-normalized); test/capture.test.ts holds the check.
+
+Budget: `text` stays within 6000 characters by default, `max` sets another, and
+`all: true` means 60000 (no budget goes above 60000). Within the budget, lines in
+the viewport come first, then the rest of the structure and controls in document
+order, then the rest of the text. With `all`, document order alone. Whatever is
+left out is counted on a final `… N more lines` line, and in `cut`. Silence never
+means "nothing there". `scope` (a ref) renders only that element's subtree; a
+scope not on the page is a 404. `interactive: true` prints only interactive lines
+and the landmarks and frames around them.
+
+The refs live in `text` only; the response carries no separate list (it would
+repeat a fifth of the bytes). A `Snapshot` is a picture of the page
+at one `revision`. `POST /snapshot` stores it keyed to the revision read before
+the capture starts, so a page that changes during the capture is stored stale.
+`GET /snapshot` returns the cached one and sets `stale` when the revision has
+since advanced. The cache is cleared on attach, detach, and `detached` (the same as
+the event cache).
+
+The cache also keeps, for each main-renderer ref the text showed, the element as
+a `NodeRecord`, which `/act` resolves an `index` against (the `index` is the
+number in `eNNN`):
+
+```jsonc
+{
+  "id": "0-1847",              // frameOrdinal-backendNodeId
+  "parent": "0-1840",          // parent element's id, null for the root element
   "tag": "button",
-  "role": "button",            // AX role, "" when absent
-  "name": "加入购物车",        // AX accessible name, "" when absent
+  "role": "button",            // as above, "" when none
+  "name": "加入购物车",        // as above, "" when none
   "text": "Cart (1)",          // own direct text; present only when name is "" and text exists
   "attrs": { "id": "add-cart", "type": "submit" },  // whitelist
-  "rect": [120, 480, 96, 36],  // [x,y,w,h] from DOMSnapshot, null without geometry
-  "vis": true,                 // has geometry, or AX non-ignored
-  "int": true,                 // visible and an interactive role
-  "xp": "/html[1]/body[1]/button[1]",  // sibling-index XPath (stagehand algorithm)
-  "elementHash": "9f3a…",      // sha256(tagPath|sortedAttrs|ax_name) first 16 hex
+  "rect": [120, 480, 96, 36],  // [x,y,w,h], main-document CSS px; null without layout
+  "vis": true,                 // rendered, as above
+  "int": true,                 // interactive, as above
+  "xp": "/html[1]/body[1]/button[1]",  // sibling-index XPath through the light DOM
+  "elementHash": "9f3a…",      // sha256(tagPath|sortedAttrs|name) first 16 hex
   "parentBranchHash": "7c2b…"  // sha256(tagPath) first 16 hex
 }
 ```
 
 `elementHash` is the stable identity (design doc §5.3c). It is
-`sha256(parentBranchPath|attributes|ax_name)` cut to the first 16 hex characters.
+`sha256(parentBranchPath|attributes|name)` cut to the first 16 hex characters.
 The `class` attribute is first filtered through the 20 dynamic-state substrings
 (`hover`/`focus`/`loading`/…), so page-state churn does not change the identity.
-`parentBranchHash` is the same hash over just the tag path, for structure
-fingerprints. Both follow browser-use's `compute_stable_hash` /
-`parent_branch_hash`. The values stay strings (browser-use converts to int only
-because a Python `__hash__` must return one).
-
-A `Snapshot` is a picture of the page at one `revision`. `POST /snapshot` stores
-it keyed to the revision read before the tree fetch starts, so a page that changes
-during the fetch is stored stale. `GET /snapshot` returns the cached one
-and sets `stale` when the revision has since advanced: the page moved after the
-snapshot, so any `index`/`xp` a caller holds may be wrong. The cache is cleared on
-attach, detach, and `detached` (the same as the event cache).
-
-The snapshot also carries the LLM-facing serialization (design doc §5.3a/b):
-
-```jsonc
-{
-  "indexedText": "[1]<button id=add-cart type=submit>加入购物车</button>\n\t[2]<a href=/cart>A</a>",
-  "selectorMap": { "1": { /* NodeRecord */ }, "2": { /* NodeRecord */ } }
-}
-```
-
-`indexedText` gives a 1-based `index` to every visible, meaningful node (one that
-is interactive, or has an AX role or name). A structural container (`div`/`span`)
-does not take a line, but it still indents its children, so the tree shape
-survives. A leading `*` (`*[5]<…>`) marks a node that is new since the previous
-snapshot (browser-use's `is_new`, keyed on `frameOrdinal-backendNodeId`).
-A line's content is the node's accessible name. A node with no accessible name
-shows its own direct text instead: its text children only (not its descendants'),
-whitespace-collapsed and cut to 100 characters, the same cap as an attribute
-value. So a live region such as `<span role=status>Cart (1)</span>` prints its
-text; Chrome gives `status` no name from content.
-`selectorMap[index]` is the NodeRecord to act on. The index is the only thing an
-LLM needs to say; the daemon resolves it to `xp`/`elementHash`.
+`parentBranchHash` is the same hash over just the tag path. Both follow
+browser-use's `compute_stable_hash` / `parent_branch_hash`. A node inside a shadow
+tree or a child document gets an `xp` that `document.evaluate` cannot resolve
+(`…/#shadow-root/…`, `…/iframe[1]/html[1]/…`), so an action on it falls to the heal
+and then to `needsInference`. An out-of-process frame's refs have no `index`.
 
 ## Actions (L3)
 
@@ -499,8 +542,9 @@ LLM needs to say; the daemon resolves it to `xp`/`elementHash`.
 > (an agent can click through L1 `Input.dispatchMouseEvent`). A read-only or
 > one-shot consumer never needs to call `/act`.
 
-`POST /act` runs a batch of actions against a snapshot's `selectorMap`. An action
-is either `{index, method, args}` (the daemon resolves the index to
+`POST /act` runs a batch of actions against the refs the tab's cached snapshot
+showed. An action is either `{index, method, args}` (`index` is the number in a
+main-renderer ref `eNNN`; the daemon resolves it to
 `xpath`/`elementHash`/`fingerprint`) or a full
 `{method, xpath, elementHash, args, fingerprint?}`. The method vocabulary is
 closed: `click / fill / type / press / scrollTo / selectOption / hover /
@@ -518,7 +562,7 @@ Four-level fallback (design doc §6.2). Levels 2 and 2.5 cost no LLM round-trip:
 
 ```
 1.   xpath locates the element, identity checks out → execute           zero cost
-2.   xpath stale → re-snapshot, find by elementHash → new xpath          ★ zero LLM
+2.   xpath stale → re-capture, find by elementHash → new xpath           ★ zero LLM
 2.5  elementHash gone → fuzzy-match fingerprint (similarity) → new xpath  ★ zero LLM
 3.   fuzzy below threshold                → needsInference    one LLM (caller re-infers)
 ```
@@ -540,7 +584,7 @@ so with more than one match the daemon goes on to level 2.5, whose margin guard
 sends a tie to level 3.
 
 Level 2.5 scores every visible or interactive node against the fingerprint
-(Sørensen–Dice on name, attrs, and tag path, weighted toward the AX name and the
+(Sørensen–Dice on name, attrs, and tag path, weighted toward the name and the
 stable attrs). It uses the top match only when the match clears `0.72` **and**
 leads the runner-up by `0.12`. This is stricter than a scraper, because to click
 the wrong element is not reversible; an unclear match defers to the LLM instead of
@@ -548,7 +592,10 @@ a guess.
 
 `result.results` holds exactly one entry per requested action, in request order.
 An entry is
-`{ok, method, healed?, healMethod?, score?, relocated?, needsInference?, skipped?, interrupted?, error?}`.
+`{ok, method, target?, healed?, healMethod?, score?, relocated?, needsInference?, skipped?, interrupted?, error?}`.
+`target` (on every action that ran) is the element it acted on,
+`{xpath, elementHash, fingerprint?}`, after any heal: what a caller stores to
+replay the action later.
 `healed` marks a relocation (level 2 or 2.5). `healMethod` is `"exact"` or
 `"fuzzy"`. `score` is the fuzzy confidence. On any heal, `relocated` carries the
 element's new identity `{xpath, elementHash, fingerprint}`. The caller writes it
@@ -568,8 +615,8 @@ action uses `index`, `POST /act` needs the tab's cached snapshot (409
 `NO_SNAPSHOT` otherwise), and that snapshot must be at the page's current
 `revision` (409 `STALE_SNAPSHOT` otherwise: take a new snapshot and re-infer). The
 daemon runs none of the batch in either case. A full action (`xpath` +
-`elementHash`) needs no snapshot. The heal takes its own snapshot and does not
-replace the cached one, so an index the caller holds keeps its meaning.
+`elementHash`) needs no snapshot. The heal takes its own capture and does not
+replace the cached snapshot, so an index the caller holds keeps its meaning.
 
 The LLM side (`observe`/`extract`) is the caller's: the daemon supplies the
 snapshot and resolves indices; it does not call an LLM.
@@ -619,10 +666,10 @@ Every error response carries three fields:
 | `TAB_NOT_FOUND` | 404 | no tab with that id (`/tabs/close`, `/tabs/activate`) | |
 | `TIMEOUT` | 504 | no answer within the command budget | ✓ |
 | `BAD_REQUEST` | 400 | malformed body, bad selector, bad regex, unknown action method | |
-| `NOT_FOUND` | 404 | unknown path | |
+| `NOT_FOUND` | 404 | unknown path; a snapshot `scope` not on the page | |
 | `NO_SNAPSHOT` | 409 | `/act` by `index` with no cached snapshot of the tab | |
 | `STALE_SNAPSHOT` | 409 | `/act` by `index` on a snapshot older than the page's revision | |
-| `CONFLICT` | 409 | `/act` `index` not in the cached `selectorMap` | |
+| `CONFLICT` | 409 | `/act` `index` not among the refs the cached snapshot showed | |
 | `INTERNAL` | 500 | | |
 | `DEBUGGER_ERROR` | **200** | chrome.debugger refused the command | |
 
@@ -670,10 +717,8 @@ daemon does not change.
   `requestId`. For an API-driven page this is more durable than the rendered DOM.
 - `relay.captureResponses(tabId, urlRe, {settleMs?})` — collect every matching
   response until the page is network-quiet for `settleMs`.
-- L2 queries over a `Snapshot`, for deterministic reads with no LLM:
-  `nodesByRole`, `nodesByText`, `interactiveNodes`, `newNodes`, `findNode`,
-  `findNodes`. `collectNetRecords` / `matchFinishedResponses` are the net-capture
-  primitives, exported for reuse.
+- `collectNetRecords` / `matchFinishedResponses` are the net-capture primitives,
+  exported for reuse.
 
 ### The agent loop (`relay.agent`)
 
@@ -692,8 +737,8 @@ const r = await agent.do(tab.tabId, "add the first item to the cart");
 volatile query params). A cache hit **replays** the stored actions with no
 snapshot and no LLM, and leans on `/act`'s four-level heal; any `relocated` result
 migrates the cache in place. A miss (or a replay that returns `needsInference`)
-takes a snapshot, calls `llm.infer({ instruction, indexedText, url, snapshot })`,
-executes, and writes the resolved actions back. `cacheKey`, `normalizeUrl`, and
+takes a snapshot, calls `llm.infer({ instruction, text, url, snapshot })`,
+executes, and writes back each action's `target`. `cacheKey`, `normalizeUrl`, and
 `summarizeActions` are exported for a caller that wants the pieces without the
 loop.
 
@@ -726,13 +771,16 @@ booey/
 │   ├── http-error.ts     # Error + httpCode + machine-readable code / retriable
 │   ├── ring-buffer.ts    # O(1) fixed-cap FIFO (event cache)
 │   ├── ext-conn.ts       # ExtConn: one browser — scheduler + attach + event cache + snapshot
-│   ├── page-model.ts     # three trees → NodeRecord[] → indexedText + selectorMap; fuzzy relocate
+│   ├── page/capture.ts   # captureSnapshot per renderer (+ OOPIF fan-out) → PageModel: roles, names
+│   ├── page/render.ts    # PageModel → agent text: refs, viewport first, budget, scope
+│   ├── page-model.ts     # PageModel → NodeRecord (XPath, elementHash) for /act; fuzzy relocate
 │   ├── actions.ts        # the closed action vocabulary + draft resolution (pure)
 │   ├── act.ts            # /act: four-level heal + batch guard + per-action CDP, over one tab
 │   ├── registry.ts       # ExtRegistry: Map<id,ExtConn> + selector resolution
 │   ├── create.ts         # createDaemon(): embeddable daemon (router + WS + heartbeat)
 │   ├── server.ts         # standalone entry: port/signals/exit over createDaemon
-│   └── test-mock-ext.ts  # protocol test double (multi-instance)
+│   ├── test-mock-ext.ts  # protocol test double (multi-instance)
+│   └── test-mock-snapshot.ts  # the double's captureSnapshot answers, in Chrome's shape
 ├── extension/            # plain JS, shipped uncompiled
 │   ├── manifest.json
 │   ├── background.js     # identity + daemon WS client + chrome.debugger bridge
@@ -770,9 +818,11 @@ booey reload|back|forward <tabId> [--browser <id|label>]
 booey page <tabId> [--browser <id|label>]
 booey send <tabId> <Method> [<params-json>] [--browser <id|label>]
 
-booey snapshot <tabId> [--full] [--browser <id|label>]   # indexed page text; --full = whole Snapshot
+booey snapshot <tabId> [<ref>] [--all] [--max N] [-i] [--full] [--browser <id|label>]
+                                              # agent text; <ref> = that subtree, -i = interactive
+                                              # only, --full = the whole Snapshot JSON
 booey sessions <tabId> [--browser <id|label>]
-booey act <tabId> "<index> <method> [arg]" [--snapshot] [--browser <id|label>]
+booey act <tabId> "<ref> <method> [arg]" [--snapshot] [--browser <id|label>]   # e.g. "e52 click"
 booey act <tabId> --json '[{index, method, args?}]' [--snapshot] [--browser <id|label>]
 
 booey ext path|zip [<out.zip>]                # locate / package the extension

@@ -5,14 +5,15 @@
 //   node test/calibrate-fuzzy.mjs            # synthetic pages (runs anywhere)
 //   node test/calibrate-fuzzy.mjs --sweep    # + a threshold sweep table
 //
-// Real snapshots: drop `POST /snapshot` dumps (the Snapshot JSON) into
-// test/fixtures/snapshots/*.json and they are mutated and measured too — no code
-// change. Capture them with `booey snapshot <tab> --full > a.json`.
+// Real pages: every capture recorded from Chromium into test/fixtures/capture
+// (test/record-capture.mjs) is mutated and measured too — no code change.
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fingerprintOf, fuzzyRelocate } from "../daemon/page-model.ts";
+import { gunzipSync } from "node:zlib";
+import { buildPageModel } from "../daemon/page/capture.ts";
+import { fingerprintOf, fuzzyRelocate, nodeRecords } from "../daemon/page-model.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SWEEP = process.argv.includes("--sweep");
@@ -203,16 +204,22 @@ function measure(before, afterSnap, opts) {
   };
 }
 
+// Every node is a target scored against every node, 40 times: a page of
+// thousands (shop) runs for minutes, so only the small recordings count here.
 function realSnapshots() {
-  const dir = resolve(ROOT, "test/fixtures/snapshots");
+  const dir = resolve(ROOT, "test/fixtures/capture");
   if (!existsSync(dir)) return [];
+  const metrics = { w: 1280, h: 720, scrollX: 0, scrollY: 0, contentH: 720 };
   return readdirSync(dir)
-    .filter((f) => f.endsWith(".json"))
+    .filter((f) => f.endsWith(".json.gz"))
     .map((f) => {
-      const j = JSON.parse(readFileSync(resolve(dir, f), "utf8"));
-      return { name: f, nodes: j.nodes ?? j.snapshot?.nodes ?? [] };
+      const rec = JSON.parse(gunzipSync(readFileSync(resolve(dir, f))).toString());
+      return {
+        name: f,
+        nodes: nodeRecords(buildPageModel({ main: rec.main, oopifs: [], metrics })),
+      };
     })
-    .filter((s) => s.nodes.length > 0);
+    .filter((s) => s.nodes.length > 0 && s.nodes.length <= 500);
 }
 
 // ---- run ----

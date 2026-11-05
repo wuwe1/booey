@@ -18,7 +18,7 @@
 //   Test.noReply          never reply
 //   Test.detach           push `detached` for the tab, then never reply
 //   Test.strayEvent {tabId, method, params}  push an event for any tab, unfiltered
-//   Test.dirtyOnSnapshot  the tab's next snapshot emits a dirtying event mid-capture
+//   Test.dirtyOnSnapshot  the tab's next main-frame capture emits a dirtying event mid-capture
 //   Test.page {name}      swap the main frame's buttons (PAGES), with no event
 //   Test.clicks           which buttons got a mouseReleased since the last call
 // Every subscription change re-emits the fake event burst, so a test can advance
@@ -26,6 +26,12 @@
 // tabs.close of an attached tab pushes `detached` after it answers.
 import WebSocket from "ws";
 import { sameElement } from "./act.ts";
+import {
+  captureSnapshotOf,
+  layoutMetricsOf,
+  type MockBox,
+  type MockElement,
+} from "./test-mock-snapshot.ts";
 
 const PROTOCOL_VERSION = 7;
 const PORT = Number(process.argv[2] || 9229);
@@ -44,11 +50,11 @@ const FAKE_TABS = [
 ];
 
 const attached = new Set();
-/** Tabs whose next snapshot sees the page change mid-capture (Test.dirtyOnSnapshot). */
+/** Tabs whose next capture sees the page change mid-capture (Test.dirtyOnSnapshot). */
 const dirtyOnSnapshot = new Set<number>();
 
 /**
- * The main frame's buttons. Snapshots are built from this, a located XPath
+ * The main frame's buttons. Captures are built from this, a located XPath
  * resolves against it, and a click lands on whichever button's rect holds the
  * point. backendNodeIds stay fixed per element, as Chrome keeps them for a node
  * that survives a DOM change.
@@ -113,6 +119,80 @@ function elementAt(x: number, y: number): MockEl | undefined {
       y >= el.rect[1] &&
       y <= el.rect[1] + el.rect[3],
   );
+}
+
+const IFRAME_BACKEND = 5;
+
+/** The main frame as Chrome lays it out: body > the page's buttons, then an iframe host. */
+function mainDoc() {
+  const buttons: MockElement[] = page.map((el) => ({
+    tag: "button",
+    backend: el.backend,
+    attrs: el.attrs,
+    box: el.rect,
+    children: [{ text: el.name, backend: 100 + el.backend, box: el.rect }],
+  }));
+  return {
+    url: FAKE_TABS[0]!.url,
+    title: FAKE_TABS[0]!.title,
+    frameId: "MAIN",
+    width: 1280,
+    height: 720,
+    html: {
+      tag: "html",
+      backend: 2,
+      box: [0, 0, 1280, 900] as MockBox,
+      children: [
+        {
+          tag: "body",
+          backend: 3,
+          box: [0, 0, 1280, 900] as MockBox,
+          children: [
+            ...buttons,
+            {
+              tag: "iframe",
+              backend: IFRAME_BACKEND,
+              attrs: { src: "https://example.com/" },
+              box: [120, 600, 304, 154] as MockBox,
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+/** The fake OOPIF's own document: one text input. */
+function frameDoc() {
+  return {
+    url: "https://example.com/",
+    title: "example",
+    frameId: "TGT-frame",
+    width: 300,
+    height: 150,
+    html: {
+      tag: "html",
+      backend: 2,
+      box: [0, 0, 300, 150] as MockBox,
+      children: [
+        {
+          tag: "body",
+          backend: 3,
+          box: [8, 8, 284, 134] as MockBox,
+          children: [
+            {
+              tag: "input",
+              backend: 4,
+              attrs: { type: "text", placeholder: "iframe 里的输入" },
+              box: [10, 10, 200, 30] as MockBox,
+              inputValue: "",
+              clickable: true,
+            },
+          ],
+        },
+      ],
+    },
+  };
 }
 
 /** A locate expression ends in a call with JSON arguments: `…})(xpath,want)`. */
@@ -296,6 +376,20 @@ function runCdp(m: any): any {
     }
     return {};
   }
+  if (m.method === "DOMSnapshot.captureSnapshot") {
+    if (m.sessionId) return captureSnapshotOf(frameDoc());
+    // The page navigates while it is being captured: the event reaches the daemon
+    // before the capture does, exactly the order the wire guarantees.
+    if (dirtyOnSnapshot.delete(m.tabId) && subscribed(m.tabId, "Page.loadEventFired"))
+      send({ type: "event", tabId: m.tabId, method: "Page.loadEventFired", params: {} });
+    return captureSnapshotOf(mainDoc());
+  }
+  if (m.method === "Page.getLayoutMetrics") return layoutMetricsOf(1280, 720, 900);
+  if (m.method === "DOM.getFrameOwner") {
+    // The fake OOPIF's host is the main frame's iframe element.
+    if (m.params?.frameId === `TGT-${m.tabId}-1`) return { backendNodeId: IFRAME_BACKEND };
+    throw new Error(`{"code":-32000,"message":"Frame with the given id was not found."}`);
+  }
   if (m.method === "Test.detachSession") {
     if (subscribed(m.tabId, "Target.detachedFromTarget")) {
       send({
@@ -407,128 +501,6 @@ async function handleCommand(m: any): Promise<any> {
       return {};
     case "cdp":
       return await runCdp(m);
-    case "snapshot": {
-      // The page navigates while the trees are being fetched: the event reaches
-      // the daemon before the trees do, exactly the order the wire guarantees.
-      if (dirtyOnSnapshot.delete(m.tabId) && subscribed(m.tabId, "Page.loadEventFired"))
-        send({ type: "event", tabId: m.tabId, method: "Page.loadEventFired", params: {} });
-      // 主 frame：button + iframe 宿主（src 指向子 frame url）；带 sessionId 的子 frame：
-      // 一个 input。这样 daemon 的 stitchFrames 能把子 frame 根挂到 iframe 下、XPath 加前缀。
-      const frames = (Array.isArray(m.frames) ? m.frames : [{ frameOrdinal: 0 }]).map((f: any) => {
-        if (f.sessionId) {
-          return {
-            frameOrdinal: f.frameOrdinal,
-            url: "https://example.com/",
-            dom: {
-              nodeType: 9,
-              nodeName: "#document",
-              backendNodeId: 1,
-              children: [
-                {
-                  nodeType: 1,
-                  nodeName: "html",
-                  localName: "html",
-                  backendNodeId: 2,
-                  children: [
-                    {
-                      nodeType: 1,
-                      nodeName: "body",
-                      localName: "body",
-                      backendNodeId: 3,
-                      children: [
-                        {
-                          nodeType: 1,
-                          nodeName: "input",
-                          localName: "input",
-                          backendNodeId: 4,
-                          attributes: ["type", "text", "placeholder", "iframe 里的输入"],
-                        },
-                      ],
-                    },
-                  ],
-                },
-              ],
-            },
-            ax: {
-              nodes: [
-                {
-                  backendDOMNodeId: 4,
-                  role: { value: "textbox" },
-                  name: { value: "子 frame 输入" },
-                  ignored: false,
-                },
-              ],
-            },
-            snapshot: {
-              documents: [
-                {
-                  nodes: { backendNodeId: [4] },
-                  layout: { nodeIndex: [0], bounds: [[10, 10, 200, 30]] },
-                },
-              ],
-            },
-          };
-        }
-        return {
-          frameOrdinal: f.frameOrdinal,
-          url: "https://seller.shopee.tw/portal/product/list",
-          dom: {
-            nodeType: 9,
-            nodeName: "#document",
-            backendNodeId: 1,
-            children: [
-              {
-                nodeType: 1,
-                nodeName: "html",
-                localName: "html",
-                backendNodeId: 2,
-                children: [
-                  {
-                    nodeType: 1,
-                    nodeName: "body",
-                    localName: "body",
-                    backendNodeId: 3,
-                    children: [
-                      ...page.map((el) => ({
-                        nodeType: 1,
-                        nodeName: "button",
-                        localName: "button",
-                        backendNodeId: el.backend,
-                        attributes: Object.entries(el.attrs).flat(),
-                      })),
-                      {
-                        nodeType: 1,
-                        nodeName: "iframe",
-                        localName: "iframe",
-                        backendNodeId: 5,
-                        attributes: ["src", "https://example.com/"],
-                      },
-                    ],
-                  },
-                ],
-              },
-            ],
-          },
-          ax: {
-            nodes: page.map((el) => ({
-              backendDOMNodeId: el.backend,
-              role: { value: "button" },
-              name: { value: el.name },
-              ignored: false,
-            })),
-          },
-          snapshot: {
-            documents: [
-              {
-                nodes: { backendNodeId: page.map((el) => el.backend) },
-                layout: { nodeIndex: page.map((_, i) => i), bounds: page.map((el) => el.rect) },
-              },
-            ],
-          },
-        };
-      });
-      return { frames };
-    }
     default:
       throw new Error("unknown command type: " + m.type);
   }

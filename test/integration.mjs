@@ -390,18 +390,14 @@ try {
   );
   chk("status version", (await jget("/status")).body.version, 7);
 
-  // ---- v6: snapshot (page model) ----
+  // ---- snapshot (one capture per renderer, rendered in the daemon) ----
   const snap = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
   chk("snapshot ok", snap.body.ok, true);
-  const snapBtn = snap.body.result.nodes.find((n) => n.tag === "button");
-  chkc("snapshot merges role+name", `${snapBtn.role}:${snapBtn.name}`, "button:加入购物车");
-  chk("snapshot XPath sibling-indexed", snapBtn.xp, "/html[1]/body[1]/button[1]");
+  chk("snapshot text names the button by its ref", snap.body.result.text, 'e4 button "加入购物车"');
   const snapCached = (await jget("/snapshot?browser=shopee-A&tabId=1001")).body;
-  chk(
-    "GET /snapshot serves the cache",
-    snapCached.snapshot.nodes.length,
-    snap.body.result.nodes.length,
-  );
+  chk("GET /snapshot serves the cache", snapCached.snapshot.text, snap.body.result.text);
+  const scoped = await jpost("/snapshot", { browser: "shopee-A", tabId: 1001, scope: "e999" });
+  chk("a scope that is not on the page is 404", scoped.status, 404);
   await sendA(1001, "Test.dirty", {});
   await wait(100);
   await jpost("/snapshot", { browser: "shopee-A", tabId: 1001 });
@@ -421,9 +417,14 @@ try {
   const actAfterClear = await jpost("/act", {
     browser: "shopee-A",
     tabId: 1001,
-    actions: [{ index: 1, method: "click" }],
+    actions: [{ index: 4, method: "click" }],
   });
   chk("events/clear keeps the cached snapshot: act by index still runs", actAfterClear.status, 200);
+  chk(
+    "act by a ref's number clicks that element",
+    JSON.stringify((await sendA(1001, "Test.clicks", {})).body.result.clicks),
+    '["add-cart"]',
+  );
 
   // ---- v7: tab operations ----
   const tabIdsA = async () => (await jget("/tabs?browser=shopee-A")).body.tabs.map((t) => t.tabId);
@@ -479,14 +480,14 @@ try {
   chkc("CLI eval A", cli("eval", "1001", "x", "--browser", "shopee-A"), "shopee-A (mock)");
   chkc("CLI browsers lists B", cli("browsers"), "shopee-B");
 
-  // CLI L2/L3: snapshot prints the indexed text; act runs against the cached one.
+  // CLI L2/L3: snapshot prints the agent text; act runs against the cached one.
   chkc(
-    "CLI snapshot prints indexed text",
+    "CLI snapshot prints the agent text",
     cli("snapshot", "1001", "--browser", "shopee-A"),
-    "<button",
+    'e4 button "加入购物车"',
   );
   chkc("CLI page shows revision", cli("page", "1001", "--browser", "shopee-A"), "revision");
-  chkc("CLI act clicks by index", cli("act", "1001", "1 click", "--browser", "shopee-A"), "click");
+  chkc("CLI act clicks by ref", cli("act", "1001", "e4 click", "--browser", "shopee-A"), "click");
 
   const cliTab = JSON.parse(cli("open", "https://example.com/cli", "--browser", "shopee-A"));
   chk("CLI open prints the new tab", cliTab.url, "https://example.com/cli");

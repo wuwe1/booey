@@ -52,7 +52,7 @@
     "prepare": "npm run build",
     "test": "node test/integration.mjs && node test/client.mjs",
     "test:client": "node test/client.mjs",
-    "test:unit": "node --test test/page-model.test.ts test/actions.test.ts test/create-daemon.test.ts test/fuzzy.test.ts test/agent.test.ts test/ergonomics.test.ts test/port.test.ts",
+    "test:unit": "node --test test/capture.test.ts test/page-model.test.ts test/actions.test.ts test/create-daemon.test.ts test/fuzzy.test.ts test/agent.test.ts test/ergonomics.test.ts test/port.test.ts",
     "test:e2e": "node test/e2e-browser.mjs",
     "bench": "node test/bench.mjs",
     "test:pack": "node test/pack.mjs",

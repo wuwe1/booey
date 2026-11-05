@@ -34,7 +34,15 @@ import {
   UNORDERED_CDP_METHODS,
 } from "./config.ts";
 import { httpError } from "./http-error.ts";
-import { buildSnapshot, type Snapshot } from "./page-model.ts";
+import {
+  buildPageModel,
+  type CdpCall,
+  capturePage,
+  type FrameSession,
+  type PageModel,
+} from "./page/capture.ts";
+import { render } from "./page/render.ts";
+import { type NodeRecord, nodeRecords, type Snapshot } from "./page-model.ts";
 import { RingBuffer } from "./ring-buffer.ts";
 
 /** Lane key for commands that address the browser rather than a tab. */
@@ -124,6 +132,43 @@ export interface Lane {
   queue: QueueEntry[];
 }
 
+export interface SnapshotOpts {
+  /** A ref (`e88`, `f1e33`): render only that element's subtree. */
+  scope?: string;
+  /** Character budget. */
+  max?: number;
+  all?: boolean;
+  interactive?: boolean;
+}
+
+export interface CachedSnapshot {
+  revision: number;
+  snapshot: Snapshot;
+  /** backendNodeId (the number in a main-frame `eNNN` ref) → that node, for /act. */
+  selectorMap: Record<number, NodeRecord>;
+}
+
+/** A CDP call inside a capture that Chrome refused; the snapshot answers with it. */
+class CdpRefused extends Error {
+  result: ExtResult;
+  constructor(result: ExtResult) {
+    super(result.error?.message ?? "cdp error");
+    this.result = result;
+  }
+}
+
+/** The model index a scope ref names; 404 when that element is not on the page. */
+function scopeIndex(model: PageModel, ref: string): number {
+  const m = /^(?:f(\d+))?e(\d+)$/.exec(ref);
+  if (!m)
+    throw httpError(400, `bad scope ${JSON.stringify(ref)}; expected a ref like e88 or f1e33`);
+  const frame = Number(m[1] ?? 0);
+  const node = Number(m[2]);
+  const i = model.nodes.findIndex((n) => n.frame === frame && n.node === node);
+  if (i < 0) throw httpError(404, `scope ${ref} is not on the page; take a new snapshot`);
+  return i;
+}
+
 /** A command's answer from the ext: ok:true carries `result`, ok:false carries `error`. */
 export interface ExtResult {
   ok: boolean;
@@ -183,8 +228,10 @@ export class ExtConn {
    * nothing here is a durable handle on a frame.
    */
   sessions: Map<number, Map<string, SessionInfo>>;
-  /** tabId → 最近一次快照及其 revision。GET /snapshot 靠它判断是否 stale。 */
-  snapshots: Map<number, { revision: number; snapshot: Snapshot }>;
+  /** tabId → 最近一次快照、它的 revision、它给出的 ref 的 NodeRecord（/act 按 index 查）。 */
+  snapshots: Map<number, CachedSnapshot>;
+  /** tabId → OOPIF targetId → frame ordinal (the n in `f<n>e33`). */
+  frameOrdinals: Map<number, Map<string, number>>;
 
   _onHello: (c: ExtConn) => void;
   _onClose: (c: ExtConn) => void;
@@ -217,6 +264,7 @@ export class ExtConn {
     this.pageState = new Map();
     this.sessions = new Map();
     this.snapshots = new Map();
+    this.frameOrdinals = new Map();
 
     this._onHello = onHello;
     this._onClose = onClose;
@@ -626,45 +674,94 @@ export class ExtConn {
   // ---- page model (snapshot) ----
 
   /**
-   * 取当前页面所有 frame（主 + session 池里的 OOPIF）的三棵树，合并成 NodeRecord
-   * 快照并跨 frame 拼接，然后缓存。快照是「某 revision 的页面照片」，页面一旦被
-   * dirty 事件 bump 了 revision，这张照片就 stale 了。
+   * One capture per renderer (the tab, plus each out-of-process frame in the
+   * session pool), merged into a PageModel. The extension only relays the CDP
+   * calls; see page/capture.ts.
    */
-  async snapshot(tabId: number): Promise<ExtResult> {
-    const r = await this.captureSnapshot(tabId);
-    if (r.ok) this.snapshots.set(tabId, { revision: r.result.revision, snapshot: r.result });
-    return r;
+  async capturePage(tabId: number): Promise<PageModel> {
+    if (!this.attachedTabs.has(tabId))
+      throw httpError(409, `tab ${tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
+    const cdp: CdpCall = async (method, params, sessionId) => {
+      const r = await this.sendCdp(tabId, method, params, sessionId ? { sessionId } : {});
+      if (!r.ok) throw new CdpRefused(r);
+      return r.result;
+    };
+    const frames: FrameSession[] = [];
+    for (const s of this.sessions.get(tabId)?.values() ?? []) {
+      // Workers have no DOM; only frames are captured.
+      if (s.type !== "iframe" && s.type !== "frame") continue;
+      frames.push({
+        frameId: s.targetId,
+        sessionId: s.sessionId,
+        ordinal: this.frameOrdinal(tabId, s.targetId),
+        url: s.url,
+      });
+    }
+    return buildPageModel(await capturePage(cdp, frames));
   }
 
   /**
-   * 拍一张快照但不进缓存。L3 的愈合用它：缓存是调用方拿 index 时看到的那张，
-   * 换掉它会让调用方手上的 index 指向别的元素。
+   * Out-of-process frame ordinals, per tab, assigned on first sight and never
+   * reused while the attachment lives: `f2e33` keeps naming the same frame.
    */
-  async captureSnapshot(tabId: number): Promise<ExtResult> {
-    if (!this.attachedTabs.has(tabId))
-      throw httpError(409, `tab ${tabId} not attached`, { code: "TAB_NOT_ATTACHED" });
-    // 主 frame 是 frameOrdinal 0；session 池里的每个 OOPIF 各占一个 frame，带着
-    // 自己的 sessionId（ext 才能精确进到那个进程）。拼接是 daemon 的活，见
-    // page-model 的 stitchFrames。worker 没有 DOM（发 DOM.getDocument 会 -32601），
-    // 页面模型只关心 iframe/frame，跳过 worker。
-    const frames: Array<{ frameOrdinal: number; sessionId?: string }> = [{ frameOrdinal: 0 }];
-    for (const s of this.sessions.get(tabId)?.values() ?? []) {
-      if (s.type !== "iframe" && s.type !== "frame") continue;
-      frames.push({ frameOrdinal: frames.length, sessionId: s.sessionId });
-    }
-    // The revision the trees can vouch for is the one before the fetch. A change
-    // during the round trip then leaves the snapshot stale, never falsely fresh.
+  frameOrdinal(tabId: number, targetId: string): number {
+    const m = this.frameOrdinals.get(tabId) ?? new Map<string, number>();
+    this.frameOrdinals.set(tabId, m);
+    const n = m.get(targetId) ?? m.size + 1;
+    m.set(targetId, n);
+    return n;
+  }
+
+  /**
+   * Capture, render, and cache. The cache keeps the revision read before the
+   * capture (a change during the round trip leaves it stale, never falsely fresh)
+   * and the shown refs' NodeRecords, which /act resolves an index against.
+   */
+  async snapshot(tabId: number, opts: SnapshotOpts = {}): Promise<ExtResult> {
     const revision = this.pageState.get(tabId)?.revision ?? 0;
-    const r = await this.callExt({ type: "snapshot", tabId, frames });
-    if (!r.ok) return r;
-    const prev = this.snapshots.get(tabId)?.snapshot;
-    const prevIds = prev ? new Set(prev.nodes.map((n) => n.id)) : undefined;
-    return { ok: true, result: buildSnapshot(r.result?.frames ?? [], revision, prevIds) };
+    let model: PageModel;
+    try {
+      model = await this.capturePage(tabId);
+    } catch (e) {
+      if (e instanceof CdpRefused) return e.result;
+      throw e;
+    }
+    const scope = opts.scope === undefined ? undefined : scopeIndex(model, opts.scope);
+    const r = render(model, {
+      ...(scope === undefined ? {} : { scope }),
+      ...(opts.max === undefined ? {} : { budget: opts.max }),
+      all: opts.all === true,
+      interactive: opts.interactive === true,
+    });
+    const selectorMap: Record<number, NodeRecord> = {};
+    const mainShown = new Set(r.shown.filter((i) => model.nodes[i]!.frame === 0));
+    for (const rec of nodeRecords(model, mainShown)) selectorMap[Number(rec.id.slice(2))] = rec;
+    const snapshot: Snapshot = {
+      revision,
+      url: model.url,
+      title: model.title,
+      viewport: model.viewport,
+      frames: model.frames.map((f) => ({ ordinal: f.ordinal, url: f.url })),
+      text: r.text,
+      cut: r.cut,
+    };
+    this.snapshots.set(tabId, { revision, snapshot, selectorMap });
+    return { ok: true, result: snapshot };
+  }
+
+  /** Every element of a fresh capture, for the heal. The cache is not touched. */
+  async captureNodes(tabId: number): Promise<NodeRecord[] | null> {
+    try {
+      return nodeRecords(await this.capturePage(tabId));
+    } catch (e) {
+      if (e instanceof CdpRefused) return null;
+      throw e;
+    }
   }
 
   /**
    * 读缓存的快照。`stale` 表示缓存的 revision 已落后于当前 revision——页面在
-   * 快照之后又动过，调用方手上的 index/xpath 可能已经失效。没有缓存时 404。
+   * 快照之后又动过，调用方手上的 ref 可能已经失效。没有缓存时 404。
    */
   snapshotRead(tabId: number): { tabId: number; snapshot: Snapshot; stale: boolean } {
     const cached = this.snapshots.get(tabId);
@@ -741,6 +838,7 @@ export class ExtConn {
     this.sessions.delete(tabId);
     // A snapshot is a picture of a page at one revision; drop it with the rest.
     this.snapshots.delete(tabId);
+    this.frameOrdinals.delete(tabId);
   }
 
   // ---- lifecycle ----

@@ -63,6 +63,11 @@ export interface ActionResult {
    * 跟着漂，下次直接命中，不再触发愈合）。
    */
   relocated?: { xpath: string; elementHash: string; fingerprint: ElementFingerprint };
+  /**
+   * 动作实际落到的元素（愈合后的身份），可直接存进调用方的缓存。按 index 给的动作，
+   * 调用方手里只有 ref，没有 xpath/elementHash：这里把它们带回去。
+   */
+  target?: { xpath: string; elementHash: string; fingerprint?: ElementFingerprint };
   /** 没有执行：前面的动作需要重新推理，或页面变了（此时同时带 interrupted）。 */
   skipped?: boolean;
   /** 前面某个动作执行后页面变了，这个动作因此被跳过。 */
