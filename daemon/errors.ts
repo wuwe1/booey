@@ -23,6 +23,7 @@ export const ERRORS = {
   TAB_BUSY: { http: 409, retriable: true }, //           another run holds the tab (sched.ts lease)
   DEBUGGER_BUSY: { http: 409, retriable: false }, //     another debugger (DevTools) holds the tab
   NO_DIALOG: { http: 409, retriable: false }, //         `dialog` with no JS dialog open
+  DIALOG_OPEN: { http: 409, retriable: true }, //        a JS dialog blocks the page; answer it, then retry
   CDP_ERROR: { http: 422, retriable: false }, //         Chrome refused the command
   PAGE_ERROR: { http: 422, retriable: false }, //        `eval` threw in the page
   INTERNAL: { http: 500, retriable: false },

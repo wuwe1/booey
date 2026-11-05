@@ -42,6 +42,20 @@ is `Page.handleJavaScriptDialog`: while a JS dialog is open, the input that
 opened it gets no answer until the dialog closes, so an answer queued behind
 that input on the tab's lane would wait for itself.
 
+**An open dialog blocks the page.** While a JS dialog is open on the main
+frame, Chrome answers only the commands it handles in the browser process
+(`ANSWERS_DURING_DIALOG` in `daemon/sched.ts`, measured: `Page.handleJavaScriptDialog`,
+`Page.navigate`, `Page.reload`, `Page.getNavigationHistory`,
+`Page.navigateToHistoryEntry`, `Page.bringToFront`, `Network.getCookies`,
+`Input.dispatchKeyEvent`, `Input.dispatchMouseEvent`). Anything else on the tab's
+own session (`Runtime.*`, `DOM.*`, `DOMSnapshot`, `Page.captureScreenshot`,
+`Network.getResponseBody`, every `X.enable`, ...) gets no answer until the dialog
+closes, so the daemon refuses it at once with 409 `DIALOG_OPEN`, naming the
+dialog's type and message, instead of letting it wait out the command timeout.
+This holds for `/run` steps and `/send` alike. Answer the dialog (`dialog
+accept|dismiss`; `goto` and `reload` dismiss it) and retry. Commands on an
+out-of-process frame's session are not blocked.
+
 `POST /send` accepts `"ordered": true|false` to override the class for one
 command. The daemon's own page reads in `/run` (`get`, the settle probe, the
 trailer) run shared.
@@ -906,6 +920,7 @@ cannot disagree.
 | `TAB_BUSY` | 409 | another run held the tab past `BOOEY_LEASE_WAIT_MS` | ✓ |
 | `DEBUGGER_BUSY` | 409 | Chrome refused the attach and the session is not ours | |
 | `NO_DIALOG` | 409 | `/run` `dialog` with no JS dialog open | |
+| `DIALOG_OPEN` | 409 | a JS dialog blocks the page and the command needs the page (see Concurrency); the message names the dialog | ✓ |
 | `CDP_ERROR` | 422 | Chrome refused the command | |
 | `PAGE_ERROR` | 422 | `/run` `eval` threw in the page (the exception text) | |
 | `INTERNAL` | 500 | | |

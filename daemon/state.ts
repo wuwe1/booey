@@ -48,7 +48,14 @@ import { parseRef, type RefIdentity, RefTable } from "./page/refs.ts";
 import { findLines, render } from "./page/render.ts";
 import { PAGE_EXPR, PageWatch } from "./page/settle.ts";
 import { fingerprintOf, nodeRecords, type Snapshot } from "./page-model.ts";
-import { classify, type Lane, type Lease, newLane, type Order } from "./sched.ts";
+import {
+  ANSWERS_DURING_DIALOG,
+  classify,
+  type Lane,
+  type Lease,
+  newLane,
+  type Order,
+} from "./sched.ts";
 import {
   type ChromeTabId,
   type CmdBody,
@@ -493,7 +500,8 @@ export class Tab {
    * One CDP command on the tab (or a frame's session). Attaches on first use.
    * `not_attached` means the command never reached the page (the debugger went
    * away unannounced), so it re-attaches and tries once more: a retry before
-   * dispatch, never after.
+   * dispatch, never after. While a JS dialog is open, a command Chrome would
+   * not answer until it closes fails at once (DIALOG_OPEN, sched.ts).
    */
   async cdp(
     method: string,
@@ -509,6 +517,15 @@ export class Tab {
     };
     for (let attempt = 0; ; attempt++) {
       const att = await this.ensureAttached();
+      const dialog = opts.sessionId ? null : att.watch.dialog;
+      if (dialog && !ANSWERS_DURING_DIALOG.has(method)) {
+        const msg =
+          dialog.message.length > 200 ? `${dialog.message.slice(0, 200)}…` : dialog.message;
+        throw new BooeyError(
+          "DIALOG_OPEN",
+          `${method}: a JS ${dialog.type} ${JSON.stringify(msg)} blocks the page; answer it with dialog accept|dismiss`,
+        );
+      }
       const o = await this.browser.request(body, opts);
       if (o.ok) return o.result;
       if (o.err.kind === "not_attached" && attempt === 0) {

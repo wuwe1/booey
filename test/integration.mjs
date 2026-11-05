@@ -804,6 +804,34 @@ try {
   await blocker;
   await clicksA();
 
+  // A JS dialog blocks the page: Chrome answers no page command until it closes.
+  // A step that needs the page fails at once instead of waiting out the timeout.
+  await sendA(1001, "Test.dialog", { type: "confirm", message: "Leave this page?" });
+  await wait(50);
+  for (const [what, script] of [
+    ["get", "get title"],
+    ["eval", "eval 1 + 1"],
+    ["cdp", 'cdp Runtime.evaluate {"expression":"1"}'],
+    ["a click (it never lands, so it is no ✓)", "click e4"],
+  ]) {
+    const t = Date.now();
+    const r = await run(script);
+    const ms = Date.now() - t;
+    chk(
+      `dialog open: ${what} is 409 DIALOG_OPEN, retriable, in ${ms}ms (command timeout 500ms)`,
+      `${r.status} ${r.body.code} ${r.body.retriable} ${ms < 200}`,
+      "409 DIALOG_OPEN true true",
+    );
+    if (what === "get") chkc("...naming the dialog", r.body.error, 'confirm "Leave this page?"');
+  }
+  const answered = await run("dialog dismiss\nget title");
+  chk(
+    "dialog dismiss answers it, and the page reads again",
+    `${answered.status} ${answered.body.steps?.[1]?.result?.value}`,
+    "200 shopee-A (mock)",
+  );
+  chk("...the refused click never landed", JSON.stringify(await clicksA()), "[]");
+
   const tabs = await jpost("/run", {
     browser: "shopee-A",
     script: "tab /seller\\.shopee/\nget title",

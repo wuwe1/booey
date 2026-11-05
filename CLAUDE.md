@@ -392,7 +392,8 @@ the base subscription (always on; extras added and removed; the old presets
 `Test.received`; the static current-tab check; JSON steps through the same
 table; `PAGE_ERROR` vs raw `cdp`; a failed step's status, transcript, skipped
 lines and trailer; settle receipts `quiet`, `+2 req`, `dom changed`,
-`navigated →` with the next step `STALE_REF`; the lease; `tab /re/` and
+`navigated →` with the next step `STALE_REF`; the lease; `DIALOG_OPEN` at once
+for get, eval, cdp and click while a dialog is open, then `dialog dismiss`; `tab /re/` and
 `AMBIGUOUS_TAB`; open and close; `events +x -x`), the CLI round-trip (`booey run`
 exits 1 on a failed step, 2 on `BAD_SCRIPT`), and same-id reconnect.
 
@@ -432,7 +433,10 @@ UNKNOWN_REF"; no lease (`leasedAway` always false) fails "another run's click
 waits for the holder to end" and `TAB_BUSY`; a lease that holds back reads too
 fails "another run's read overlaps the holder"; skipping the static current-tab
 check fails "BAD_SCRIPT before anything runs" and "still nothing sent"; dropping
-the `exceptionDetails` check in `eval` fails the `PAGE_ERROR` checks. Keep them that way. An assertion that passes under the bug it names is worse than none.
+the `exceptionDetails` check in `eval` fails the `PAGE_ERROR` checks; no
+`DIALOG_OPEN` guard in `Tab.cdp` fails the four "dialog open" checks (each waits
+out the 500ms timeout); an `act` that counts an already-open dialog as "the
+click opened one" fails "a click (it never lands, so it is no ✓)". Keep them that way. An assertion that passes under the bug it names is worse than none.
 
 Mock-ext test hooks: a method with a numeric `params.ms` answers after that
 delay, but it does not change what it answers. So a test can time a real method
@@ -446,7 +450,10 @@ worker's memory (`attached`, the filters). `Test.loseDebugger` drops the session
 with no push; `Test.reconnect {mode: ws|sw|sw-unprobed|debugger, navigate?}`
 drops the WS and says hello again with what that mode leaves behind;
 `Test.objects` counts unreleased `DOM.resolveNode` objects; `Test.received`
-counts the commands that arrived since its last call. The
+counts the commands that arrived since its last call. `Test.dialog {type,
+message}` opens a JS dialog: like Chrome, the tab's own session then answers only
+its own measured browser-side list (not the daemon's table), and the rest wait
+until `Page.handleJavaScriptDialog`, `Page.navigate` or `Page.reload` closes it. The
 mock's handlers are typed by `WireHandlers` (`daemon/wire.ts`), it runs the same
 `matchesFilter` as the real extension (or the filter tests assert nothing), and
 it classifies its errors with the same `classifyChromeError`, on the text Chrome
@@ -528,11 +535,13 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
 - **`Page.frameNavigated` is in every subscription** (`BASE_EVENTS`): the ref
   table depends on it. An OOPIF's navigations arrive only on its own session, so
   the daemon sends that session `Page.enable` when it attaches.
-- **An open JS dialog blocks the page.** Every `Runtime.evaluate` waits until it
-  closes, so the daemon skips its own probes while `PageWatch.dialog` is set,
-  and a run answers it with `dialog accept|dismiss` (browser lane). A second CDP
-  client (DevTools, Playwright) may answer it first; then Chrome says "No dialog
-  is showing".
+- **An open JS dialog blocks the page.** Chrome answers only browser-process
+  commands until it closes (`ANSWERS_DURING_DIALOG` in `sched.ts`, measured;
+  `Runtime.*`, `DOM.*`, `Network.getResponseBody`, the enables all hang).
+  `Tab.cdp` refuses the rest at once with 409 `DIALOG_OPEN` while
+  `PageWatch.dialog` is set, the daemon skips its own probes, and a run answers
+  it with `dialog accept|dismiss` (browser lane). A second CDP client (DevTools,
+  Playwright) may answer it first; then Chrome says "No dialog is showing".
 - **A detach drops the response-body buffer.** Network is a base event, so a
   subscription change never disables it, but `detach` does. Fetch the bodies
   first.

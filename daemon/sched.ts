@@ -62,6 +62,27 @@ export const CDP_READS: ReadonlySet<string> = new Set([
   "Target.getTargets",
 ]);
 
+/**
+ * CDP commands Chrome answers while a JS dialog blocks the page. Measured on
+ * Chromium with an alert open: these answer at once; Runtime.*, DOM.*,
+ * DOMSnapshot, Page.getFrameTree, Page.getLayoutMetrics, Page.captureScreenshot,
+ * Network.getResponseBody, Input.insertText, every X.enable and even
+ * Browser.getVersion get no answer until it closes. Tab.cdp refuses anything
+ * else on the tab's own session with DIALOG_OPEN instead of letting it wait out
+ * the command timeout. Page.navigate and Page.reload dismiss the dialog.
+ */
+export const ANSWERS_DURING_DIALOG: ReadonlySet<string> = new Set([
+  "Input.dispatchKeyEvent",
+  "Input.dispatchMouseEvent",
+  "Network.getCookies",
+  "Page.bringToFront",
+  "Page.getNavigationHistory",
+  "Page.handleJavaScriptDialog",
+  "Page.navigate",
+  "Page.navigateToHistoryEntry",
+  "Page.reload",
+]);
+
 const TAB_EXCLUSIVE: Sched = { scope: "tab", order: "exclusive" };
 /**
  * tabs.* go through chrome.tabs, never the tab's debugger session, so they ride

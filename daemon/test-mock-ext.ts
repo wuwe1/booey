@@ -41,6 +41,10 @@
 //                         session Chrome still holds). "debugger": the sessions died too.
 //                         `navigate` swaps the main frame's document while the WS is down,
 //                         so no event announces it.
+//   Test.dialog {type, message}  the page opens a JS dialog (Page.javascriptDialogOpening).
+//                         Like Chrome, the tab's own session then answers only BROWSER_SIDE
+//                         methods; the rest get their answer once the dialog closes
+//                         (Page.handleJavaScriptDialog, or a navigate/reload, which dismiss it)
 //   Test.objects          how many DOM.resolveNode objects are alive (unreleased groups)
 //   Test.received         how many commands arrived since the last Test.received (itself not counted)
 // The DOM methods answer by backendNodeId in Chrome's shapes and with Chrome's
@@ -206,6 +210,32 @@ let mutations = 0;
 let nextRequest = 1;
 /** Commands that arrived since the last Test.received. */
 let received = 0;
+/** An open JS dialog and the commands waiting for it to close (Test.dialog). */
+let dialog: { tab: number; parked: Array<() => void> } | null = null;
+/** What Chrome answers while a dialog is open (measured; everything else waits). */
+const BROWSER_SIDE = new Set([
+  "Input.dispatchKeyEvent",
+  "Input.dispatchMouseEvent",
+  "Network.getCookies",
+  "Page.bringToFront",
+  "Page.getNavigationHistory",
+  "Page.handleJavaScriptDialog",
+  "Page.navigate",
+  "Page.navigateToHistoryEntry",
+  "Page.reload",
+]);
+
+function closeDialog(accept: boolean, text?: string): void {
+  if (!dialog) return;
+  const { tab, parked } = dialog;
+  dialog = null;
+  emit(tab, "Page.javascriptDialogClosed", {
+    frameId: "MAIN",
+    result: accept,
+    userInput: text ?? "",
+  });
+  for (const go of parked) go();
+}
 /** What got clicked and typed since the last Test.clicks. */
 let clicks: string[] = [];
 let typed: string[] = [];
@@ -667,7 +697,37 @@ function resultFor(m: any): any {
 function runCdp(tab: number, call: CdpCall): any {
   const m: any = { tabId: tab, method: call.method, params: call.params, sessionId: call.session };
   debuggee(tab);
+  if (dialog?.tab === tab && !m.sessionId && !m.method.startsWith("Test."))
+    if (!BROWSER_SIDE.has(m.method))
+      return new Promise((resolve, reject) =>
+        dialog!.parked.push(() => {
+          try {
+            resolve(runCdp(tab, call));
+          } catch (e) {
+            reject(e);
+          }
+        }),
+      );
   if (m.method === "Test.noReply") return null;
+  if (m.method === "Test.dialog") {
+    dialog = { tab, parked: [] };
+    emit(tab, "Page.javascriptDialogOpening", {
+      frameId: "MAIN",
+      url: tabById(tab).url,
+      message: String(m.params?.message ?? ""),
+      type: String(m.params?.type ?? "alert"),
+      hasBrowserHandler: false,
+      defaultPrompt: "",
+    });
+    return {};
+  }
+  if (m.method === "Page.handleJavaScriptDialog") {
+    if (dialog?.tab !== tab) throw new Error(`{"code":-32000,"message":"No dialog is showing"}`);
+    closeDialog(m.params?.accept === true, m.params?.promptText);
+    return {};
+  }
+  if ((m.method === "Page.navigate" || m.method === "Page.reload") && dialog?.tab === tab)
+    closeDialog(false);
   if (m.method === "Test.loseDebugger") {
     held.delete(tab);
     attached.delete(tab);

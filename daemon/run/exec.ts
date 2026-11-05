@@ -146,9 +146,13 @@ function shown(text: string): Pick<Done, "note" | "body"> {
   return text.length <= 200 && !text.includes("\n") ? { note: text } : { body: text };
 }
 
-/** Resolves when a JS dialog is open on the page (it blocks the input that opened it). */
+/**
+ * Resolves when a JS dialog opens on the page (it blocks the input that opened
+ * it). One already open when it is called does not count.
+ */
 async function dialogOpens(w: PageWatch, stop: { done: boolean }): Promise<void> {
-  while (!w.dialog && !stop.done) await w.pulse.next(1000);
+  const open = w.dialog;
+  while ((!w.dialog || w.dialog === open) && !stop.done) await w.pulse.next(1000);
 }
 
 // ---- actions ----
