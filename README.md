@@ -14,18 +14,30 @@ Booey uses an extension, not `--remote-debugging-port`, for two reasons.
 it attaches to the browser you are already logged into. (The cost: Chrome shows an
 "an extension is debugging this browser" banner while it is attached.)
 
-Three layers, each usable on its own:
+One verb does the work: **`booey run`** (HTTP `POST /run`) takes a short script,
+one command per line, and prints one result line per command plus a page trailer:
 
-| | | |
-|---|---|---|
-| **L1** transport | multiplexed CDP RPC, per-tab concurrency, event subscriptions | `/send` `/events` |
-| **L2** page model | snapshot → agent text with refs on controls, viewport first, inside a budget | `/snapshot` |
-| **L3** actions *(optional)* | eight element actions on refs; cached ones heal by element identity | `/act` |
+```sh
+booey run -b shopA $'open https://shop.example/\nsnap'
+booey run -t t4 $'click e61\nwait --text "Added"\nget text e15'
+```
 
-**To read data, use L1 + L2.** L3 is the optional top layer. It pays off only for
-the "same action task, run repeatedly, must survive a redesign" pattern. Its value
-is the heal and the cache migration, not the action vocabulary. A read-only or
-one-shot consumer never touches it.
+```
+✓ click e61  button "Add to cart"  +2 req  settled 140ms
+✓ wait --text "Added"  appeared 30ms
+✓ get text e15  "Cart (1)"
+-- t4 shopA https://shop.example/ "Demo Shop"
+```
+
+`t4` is a tab handle (unique across browsers); `e61` is a ref a `snap` showed.
+Every action waits for the page to settle. The debugger attaches on first use.
+`booey run --help` lists every command (`tabs`, `open`, `snap`, `find`, `get`,
+`click`, `fill`, `wait`, `net`, `eval`, `shot`, `cdp`, ...).
+
+L3 *(optional)*: cached actions that heal by element identity (`/act`, moving
+into the client). It pays off only for the "same action task, run repeatedly,
+must survive a redesign" pattern. A read-only or one-shot consumer never touches
+it.
 
 Booey is **not** an agent: no LLM, no agent loop, no action cache. Those belong to
 the caller ([design doc](docs/booey-design.md) §6.3 / §11).
@@ -81,6 +93,7 @@ Each release states its protocol in `package.json` → `booey.protocolVersion`:
 |---|---|
 | 1.x, 2.x | v6 |
 | 3.x | v7 |
+| 4.x | v8 |
 
 Then load the extension **in each browser**. It cannot ride along with npm,
 because Chrome needs a human to point at a directory:
@@ -119,90 +132,72 @@ npx booey doctor        # daemon up? extension loaded? protocol versions agreed?
 ## Quick start
 
 ```sh
-# 1. start the daemon (one, shared by all browsers)
-npx booey daemon start
+# the first command starts the daemon (one, shared by all browsers)
+npx booey tabs
+# ✓ tabs  3
+#   t1 shopee-A https://seller.shopee.tw/portal/product/list "賣場" *attached
+#   t2 shopee-A chrome://newtab/ "New Tab"
+#   t3 shopee-B https://seller.shopee.tw/portal/product/list "賣場"
 
-# 2. see who's connected
-npx booey browsers
-# → [{ "id": "…", "label": "shopee-A", "attached": [], "tabCount": 7 }, …]
-
-# 3. list tabs in a specific browser, attach, and run JS
-npx booey tabs --browser shopee-A
-npx booey attach 1734 --browser shopee-A
-npx booey eval 1734 "document.title" --browser shopee-A
-
-# 4. another browser, in parallel — independent scheduler
-npx booey eval 980 "location.href" --browser shopee-B
-
-# 5. manage tabs (no attach needed): open in the background, select, close
-npx booey open https://example.com/ --browser shopee-A   # → {"tabId":1801, …}
-npx booey activate 1801 --browser shopee-A               # --focus also raises the window
-npx booey close 1801 --browser shopee-A
+npx booey eval document.title -t t1           # one line = booey run 'eval document.title'
+npx booey run -t t3 'snap'                     # another browser, in parallel
+npx booey open https://example.com/ -b shopee-A   # a background tab; prints its handle
+npx booey close t4
 ```
 
-When only **one** browser is connected, `--browser` is optional. Set
-`BOOEY_BROWSER` so you do not repeat the flag.
+`-t` names the tab (or `BOOEY_TAB`); `-b` names the browser for `open`, `tabs`
+and `tab /re/` (or `BOOEY_BROWSER`; optional when one browser is connected).
+`--json` prints the structured result. `npx booey daemon start|stop|status`
+manage the daemon by hand.
 
 ## Using it from code
 
 The typed client ships with the protocol, in this repo, so a wire change and the
-client it breaks land in the same commit.
+client it breaks land in the same commit. It starts the daemon on first use.
 
 ```ts
-import { RelayClient } from "@wuwe1/booey";
+import { booey } from "@wuwe1/booey";
 
-const relay = new RelayClient({ browser: "shopee-A" });      // or $BOOEY_BROWSER
-const tab = await relay.findOrOpenTab(/seller\.shopee\.tw/, "https://seller.shopee.tw/");
-await relay.attach(tab.tabId, { events: ["net"] });          // default is "nav"
+const b = booey({ browser: "shopee-A" });
+const r = await b.run("tabs");                  // RunResult: r.ok, r.steps, r.text
+const tab = await b.tab(/seller\.shopee\.tw/, { open: "https://seller.shopee.tw/" });
 
 // Ship a function from your own source into the logged-in page.
-const skus = await relay.evalFn(tab.tabId, (sel) =>
+const skus = await tab.eval((sel) =>
   [...document.querySelectorAll(sel)].map((e) => e.textContent), ".sku");
 
-const page = await relay.readEvents(tab.tabId, { filter: /responseReceived/ });
-if (page.truncated) console.warn(`lost ${page.dropped} events`);
+// Network is recorded from attach on: no subscribe-first ceremony.
+const [resp] = await tab.capture(/\/api\/product\/list/, () => tab.do({ cmd: "reload" }));
+
+for await (const ev of tab.events({ filter: /^Runtime\.console/ })) {
+  if ("gap" in ev) console.warn(`events ${ev.gap}`);   // a loss never looks like silence
+  else console.log(ev.params);
+}
 ```
 
-For data extraction, thin L1/L2 helpers remove the boilerplate. `withTab` attaches
-and detaches for you; `waitForResponse` grabs an API body (more durable than the
-rendered DOM); `waitForSelector` and `settled({net})` wait for the data to arrive:
+`run` returns a failed step as data (`ok: false`). `tab.do(step)` resolves with
+the step's typed result and throws a `BooeyError` with `.code`, `.retriable` and
+`.status` when it fails. Branch on `.code`, never on the message text.
 
-```ts
-const data = await relay.withTab(/seller\.shopee/, async (tab) => {
-  await relay.subscribe(tab.tabId, ["net"]);          // subscribe before the request
-  const r = await relay.waitForResponse(tab.tabId, /\/api\/product\/list/);
-  return r.json;                                       // parsed body
-}, { openUrl: "https://seller.shopee.tw/" });
-```
+For repeated L3 actions, `new BooeyAgent(tab, { llm, cache })` runs the
+self-maintaining loop (snapshot → infer → act → heal → migrate cache). You inject
+the LLM and the cache; neither enters the daemon.
 
-Failures split three ways: `PageJsError` (the page's JS threw), `RelayError` with
-`.code` and `.retriable` (transport / daemon / debugger), and a plain resolved
-value. Branch on `.code`, never on the message text.
-
-For repeated L3 actions, `relay.agent({ llm, cache })` runs the self-maintaining
-loop (snapshot → infer → act → heal → migrate cache). You inject the LLM and the
-cache; neither enters the daemon. See SPEC's "The agent loop".
-
-```ts
-const agent = relay.agent({ llm, cache });
-const r = await agent.do(tab.tabId, "add the first item to the cart");
-```
-
-To talk to the daemon over plain HTTP is equally supported and equally stable. The
-client is a convenience, not a gate. The endpoints are in the SPEC.
+To talk to the daemon over plain HTTP is equally supported: the whole surface is
+`POST /run`, `GET /events`, `GET /status`, `POST /shutdown` (see the SPEC).
 
 Package entry points:
 
 | specifier | what |
 |---|---|
-| `@wuwe1/booey` | the typed client (`RelayClient`, the error types, `NodeRecord`/`Snapshot`/action types, `agent`) |
+| `@wuwe1/booey` | the typed client (`booey`, `BooeyError`, the `Step` / `StepResults` / `RunResult` types, L3 `BooeyAgent`) |
 | `@wuwe1/booey/daemon` | `createDaemon` — the embeddable daemon (see SPEC's "Embedding the daemon") |
 | `@wuwe1/booey/mock-ext` | the protocol test double, to test a consumer without a real browser |
 | `@wuwe1/booey/extension/*` | the unpacked extension's files |
 
 ## Docs
 
-- [`docs/SPEC.md`](docs/SPEC.md) — protocol v7: the WS/HTTP contract, the
+- [`docs/SPEC.md`](docs/SPEC.md) — protocol v8: the WS/HTTP contract, the
   concurrency model, event subscriptions, sessions, the page model, actions, and
   the error codes.
 - [`docs/booey-design.md`](docs/booey-design.md) — why it is shaped this way, with
@@ -215,7 +210,7 @@ No build step: Node 22.18 or later runs the `.ts` files directly (type stripping
 
 ```sh
 npm install
-node daemon/server.ts 9224          # or: node cli/booey.ts daemon start
+node daemon/server.ts 9224          # or: node cli/booey.ts daemon start (any command starts it)
 npm run check                        # version sync + typecheck + lint + tests + packaging
 ```
 
@@ -231,7 +226,8 @@ node daemon/server.ts 9229 &
 node daemon/test-mock-ext.ts 9229 browser-A shopee-A &
 node daemon/test-mock-ext.ts 9229 browser-B shopee-B &
 node cli/booey.ts --port 9229 browsers
-node cli/booey.ts --port 9229 eval 1001 "x" --browser shopee-A
+node cli/booey.ts --port 9229 run -b shopee-A 'tab /seller/
+eval document.title'
 ```
 
 The mocks cover the protocol layer only. Anything that involves a real page — the

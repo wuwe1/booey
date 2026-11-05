@@ -52,13 +52,15 @@ own session (`Runtime.*`, `DOM.*`, `DOMSnapshot`, `Page.captureScreenshot`,
 `Network.getResponseBody`, every `X.enable`, ...) gets no answer until the dialog
 closes, so the daemon refuses it at once with 409 `DIALOG_OPEN`, naming the
 dialog's type and message, instead of letting it wait out the command timeout.
-This holds for `/run` steps and `/send` alike. Answer the dialog (`dialog
+This holds for every `/run` step, raw `cdp` included. Answer the dialog (`dialog
 accept|dismiss`; `goto` and `reload` dismiss it) and retry. Commands on an
 out-of-process frame's session are not blocked.
 
-`POST /send` accepts `"ordered": true|false` to override the class for one
-command. The daemon's own page reads in `/run` (`get`, the settle probe, the
-trailer) run shared.
+No caller can override a command's class. The daemon's own page reads in `/run`
+(`get`, the settle probe, the trailer, a page-side `wait`) run shared. A
+page-side `wait` gives up its call as soon as its round ends (the condition held,
+a navigation re-armed it, or it timed out), so a call Chrome will never answer
+does not hold the lane.
 
 **Leases.** A `/run` holds each tab it acts on: its first exclusive command on a
 tab takes that lane's lease, and the run keeps it until it ends. While a lease is
@@ -90,8 +92,8 @@ attach on; nothing is retroactive. `Network.dataReceived` is left out on purpose
 it fires per data chunk, it is the largest single source of event volume, and
 nothing reads it.
 
-A caller can only **add** extras: `events +console` in `/run`, or the `events`
-list of `/attach` and `/events/subscribe` (the extras in force; the base stays).
+A caller can only **add** extras: `events +console` in `/run` (and take them away
+again with `events -console`; the base stays).
 A **selector** is `Domain.method` or `Domain.*`, or one of these presets
 (`EVENT_PRESETS`):
 
@@ -164,12 +166,6 @@ wait that runs out is 504 `WAIT_TIMEOUT`.
 These are browser-process events, so a throttled background tab does not stall
 them.
 
-```
-GET /page?browser=<>&tabId=N  → { tabId, handle, attached, events, url }
-```
-
-`/page` reads state the daemon holds and never attaches the tab.
-
 ## Multi-browser model
 
 One daemon serves many browsers at once. Every browser runs the same extension
@@ -190,16 +186,16 @@ A browser may also carry a user-set **`label`**. Both travel in `hello`.
   exactly one browser is connected, and otherwise returns a 400.
 - **Tab handles.** The daemon gives every tab it learns of a handle, `t<n>`. A
   handle is unique across browsers and lives as long as the tab and the daemon.
-  Every tab list carries it, and every route that takes `tabId` also takes a
-  handle in its place, with no `browser` needed. A daemon restart issues new
-  handles.
+  Every tab list carries it, and `/run`'s `tab` and `/events`' `tab` take it
+  with no `browser` needed (a Chrome tab id also works, with `browser`). A daemon
+  restart issues new handles.
 - **Reconnect keeps identity and state.** A browser that drops and reconnects
   sends the same `browserId`. The daemon swaps the link (a still-open stale one is
   closed with `4002`) and keeps the tabs, handles, refs, and attachments; see
   Reconnect. While the link is down, the browser stays addressable by id or
   label for `BROWSER_GRACE_MS` (120s; `BOOEY_BROWSER_GRACE_MS`): its commands
-  fail `EXT_DISCONNECTED` (503, retriable), not `UNKNOWN_BROWSER`. `/browsers`
-  lists connected browsers only.
+  fail `EXT_DISCONNECTED` (503, retriable), not `UNKNOWN_BROWSER`. `/status`
+  lists it with `connected: false`.
 
 Two constraints hold throughout: the daemon binds `127.0.0.1` with no auth
 (same-host trust), and only one debugger can attach to a tab.
@@ -360,75 +356,58 @@ Three mechanisms keep the MV3 service worker up. The last is the weakest:
 - Close codes: `4000` version/id mismatch (permanent stop) · `4001` non-local
   origin · `4002` replaced by same-id reconnect · `4003` silent.
 
-## CLI ↔ daemon (HTTP)
+## Caller ↔ daemon (HTTP)
 
-Every browser-scoped endpoint takes an optional `browser` selector (`?browser=`
-on GET, a `"browser"` field on POST). Omit it when only one browser is connected.
+The whole surface is four routes, and one more until the L3 heal moves into the
+client (U8):
 
 ```
-GET  /browsers                                   → { browsers: [{id, label, attached:[tabId], tabCount, inflight}] }  (connected only)
-GET  /status                                     → { port, version, browserCount, browsers:[...] }
-POST /shutdown                                   → { ok: true }
+POST /run      {browser?, tab?, script? | steps?, timeoutMs?, maxOut?}
+                 → RunResult   (see /run; a failed step: its status, body still the RunResult)
+GET  /events   ?tab=<handle>[&browser=<>]&cursor=<c>&filter=<re>&wait=<ms>
+                 → { events:[{seq, method, params, ts, sessionId?}], cursor, truncated, reset }
+GET  /status   → { version, protocol, port, boot,
+                   browsers:[{id, label, connected, tabs, attached:[handle], stats}] }
+POST /shutdown → { ok: true }
+WS   /ext      extensions only (see daemon ↔ ext)
 
-GET  /tabs?browser=<id|label>[&fresh=0]          → { tabs: [{tabId, handle, url, title, status}] }
-POST /run            {browser?, tab?, script? | steps?, timeoutMs?, maxOut?}
-                                                 → RunResult   (see /run; a failed step: its status, body still the RunResult)
-GET  /page?browser=<>&tabId=N                    → { tabId, handle, attached, events, url }
-POST /snapshot       {browser?, tabId, scope?, max?, all?, interactive?, new?}
-                                                 → { ok: true, result: Snapshot }
-POST /act            {browser?, tabId, actions:[{ref?, method, args?, elementHash?, fingerprint?}]}
-                                                 → { ok: true, result:{ results:[ActionResult] } }
-GET  /sessions?browser=<>&tabId=N                → { tabId, sessions: [{sessionId, targetId, type, url, openedAt}] }
-POST /tabs/open     {browser?, url}              → { ok: true, result:{tab} }
-POST /tabs/close    {browser?, tabId}            → { ok: true }
-POST /tabs/activate {browser?, tabId, focus?}    → { ok: true, result:{tab} }
-POST /attach        {browser?, tabId, events?}   → { ok: true, result:{events, enabled, failed} }   (events = extras)
-POST /detach        {browser?, tabId}            → { ok: true }
-POST /send          {browser?, tabId, method, params?, ordered?, timeoutMs?, sessionId?}
-                                                 → { ok: true, result }   (Chrome's refusal: 422 CDP_ERROR)
-
-POST /events/subscribe {browser?, tabId, events} → { ok: true, result:{events, enabled, failed} }   (sets the extras)
-GET  /events/subscribe?browser=<>&tabId=N        → { tabId, events: [selector] }
-GET  /events?browser=<>&tabId=N&cursor=<c>&filter=<re>&wait=<ms>
-                                                 → { events:[{seq, method, params, ts, sessionId?}],
-                                                     cursor, truncated, reset }
-POST /events/clear  {browser?, tabId}            → { ok: true }
+POST /act      {browser?, tab, actions:[{ref?, method, args?, elementHash?, fingerprint?}]}
+                 → { ok: true, result:{ results:[ActionResult] } }        (until U8)
 ```
 
-**Tabs.** `tabId` is Chrome's tab id in the selected browser, or a handle
-(`t7`) in its place. A tab id the daemon has not seen makes it read the tab list
-again once (the tab may be moments old); a tab still unknown, or an unknown
-handle, is 404 `UNKNOWN_TAB`. No route answers a zero-filled body for a tab that
-does not exist.
+Every other capability is a `/run` command: tab operations are `tabs`, `tab`,
+`open` and `close`; raw CDP is the `cdp` step; extra events are the `events`
+step; a screenshot is `shot`. Any other path is 404 `NOT_FOUND`.
 
-**Attach on first use.** `/run`, `/send`, `/snapshot`, `/act`, `/events`, and
-`/events/subscribe` attach an unattached tab first (one round trip, the base
-subscription). A `/send` that Chrome answers with "Debugger is
-not attached" never reached the page (the debugger went away and no `detached`
-push said so yet), so the daemon re-attaches and sends it once more: a retry
-before dispatch, never after. `/page`, `/sessions`, `GET /events/subscribe`,
-`/events/clear`, and `/detach` read or end state and never attach.
+**Tabs.** `tab` is a handle (`t7`), or Chrome's tab id in the selected
+`browser`. A tab id the daemon has not seen makes it read the tab list again once
+(the tab may be moments old); a tab still unknown, or an unknown handle, is 404
+`UNKNOWN_TAB`. No route answers a zero-filled body for a tab that does not exist.
 
-`fresh=0` on `/tabs` returns the snapshot the extension pushes on every tab
-change, instead of a round-trip to it. This is one fewer hop, and up to one
-debounce interval stale.
+**Attach on first use.** `/run`, `/act` and `/events` attach an unattached tab
+first (one round trip, the base subscription). A command that Chrome answers with
+"Debugger is not attached" never reached the page (the debugger went away and no
+`detached` push said so yet), so the daemon re-attaches and sends it once more: a
+retry before dispatch, never after. `tabs`, `/status` and `close` never attach.
 
-`/tabs/*` are the tab operations. They need no attachment.
+**The first browser.** A `/run` within 30s of the daemon's start waits for a
+browser to connect, up to `BOOEY_FIRST_BROWSER_MS` (default 20000), before it
+runs; with none connected a step that needs one fails 503 `NO_BROWSER`, and the
+message says to load the extension. This covers a daemon that the client or the
+CLI started a moment ago.
 
-- `/tabs/open` opens a background tab. CDP has no browser-level target creation
-  that a per-tab attachment can reach. A tab that a page's `window.open` opens
-  comes to the foreground, which interrupts the user.
-- `/tabs/close` closes the tab. When the close succeeds the daemon forgets the
-  tab at once: its handle, its attachment, and all its state. It does not wait
-  for the `detached` push. A command queued or in flight on that tab fails with
+**Tab operations** go through `chrome.tabs`, not the debugger, and need no
+attachment.
+
+- `open` opens a background tab. CDP has no browser-level target creation that a
+  per-tab attachment can reach. A tab that a page's `window.open` opens comes to
+  the foreground, which interrupts the user.
+- `close` closes the tab. When the close succeeds the daemon forgets the tab at
+  once: its handle, its attachment, and all its state. It does not wait for the
+  `detached` push. A command queued or in flight on that tab fails with
   `UNKNOWN_TAB`, and so does the next command to it.
-- `/tabs/activate` selects the tab in its window. It does not raise the window
-  unless `focus` is `true`.
 
-An unknown `tabId` on `/tabs/close` or `/tabs/activate` is a 404
-`UNKNOWN_TAB`.
-
-`timeoutMs` on `/send` overrides `CMD_TIMEOUT_MS` for one command.
+The wire also has `tabs.activate`; no command sends it.
 
 ## /run
 
@@ -545,25 +524,18 @@ DOM.getDocument {depth:-1, pierce:true} on the tab session
   → does NOT see anything inside the iframe
 ```
 
-The way in is a flat auto-attach, then to address the session it produces:
-
-```jsonc
-POST /send {"tabId":N, "method":"Target.setAutoAttach",
-            "params":{"autoAttach":true,"flatten":true,"waitForDebuggerOnStart":false}}
-
-// subscribe to "Target.*" and read the event:
-{ "method":"Target.attachedToTarget",
-  "params":{ "sessionId":"14ECF1C2BE72…", "targetInfo":{"type":"iframe","url":"https://example.com/"} } }
-
-POST /send {"tabId":N, "method":"DOM.getDocument", "sessionId":"14ECF1C2BE72…"}
-  → the iframe's own document, and only that
-```
+The way in is a flat auto-attach (`Target.setAutoAttach {autoAttach, flatten:
+true, waitForDebuggerOnStart: false}`), then a command addressed to the session
+it announces (`Target.attachedToTarget` carries the `sessionId`):
+`DOM.getDocument` with that `sessionId` answers the iframe's own document, and
+only that. The daemon does this itself: snapshots, refs (`f1e33`) and input reach
+into these frames. The `cdp` step addresses the tab's own session only.
 
 `chrome.debugger.sendCommand` takes a `DebuggerSession` (Chrome 125+), so it
 honours the `sessionId` and does not ignore it. A bogus one answers
 `-32001 Session with given id not found.`
 
-An event from such a session carries `sessionId` next to `tabId`.
+An event from such a session carries its `sessionId`.
 
 ### The session pool
 
@@ -572,10 +544,11 @@ Every fresh attachment sends `Target.setAutoAttach{flatten:true}` in its setup
 events. Nothing polls.
 
 ```
-GET  /sessions?browser=<>&tabId=N                → { tabId, sessions: [Session] }
-
 Session = { sessionId, targetId, type, url, openedAt }
 ```
+
+A session that detaches (`Target.detachedFromTarget`) leaves the pool, and its
+frame leaves the next snapshot.
 
 The pool is **keyed on `targetId`, not `sessionId`**. The debugger reissues a
 sessionId on every reattach, but the targetId keeps naming the same live frame.
@@ -639,9 +612,7 @@ daemon-wide counter and numbers its events from 1.
 Without these, lost events and silence look the same.
 
 The event log is per attachment, a ring buffer (cap 1000; override with
-`BOOEY_EVENT_CACHE_CAP`). `events/clear` drops what it holds; the numbering goes
-on, so a reader that had not read everything gets `truncated: true`. The
-session pool and the refs stay. An event for a tab that is not
+`BOOEY_EVENT_CACHE_CAP`). An event for a tab that is not
 attached (for example, one still on the wire after a detach) is dropped. It does
 not recreate any per-tab state.
 
@@ -700,16 +671,12 @@ not move them (measured on Chromium). A child document's bounds are shifted by i
 host's content box into the main document's space. A node is in the viewport when
 its box meets the `Page.getLayoutMetrics` layout viewport.
 
-```
-POST /snapshot {browser?, tabId, scope?, max?, all?, interactive?, new?}
-  → { ok: true, result: Snapshot }          // captures, renders, records the refs it shows
-```
+The `snap [ref] [--all] [--max N] [-i] [--new]` step captures, renders, and
+records the refs it shows. Its result:
 
 ```jsonc
 {
   "url": "https://shop.example/", "title": "Demo Shop",
-  "viewport": { "w": 1280, "h": 720, "scrollX": 0, "scrollY": 0, "contentH": 2400 },
-  "frames": [{ "ordinal": 0, "url": "https://shop.example/" }, { "ordinal": 1, "url": "https://pay.example/" }],
   "text": "[main e51]\n h1 \"Products\"\n e52 button \"Add to cart\"\n…",
   "cut": { "lines": 186, "hint": "all: true, or scope to e51" }   // null when nothing was cut
 }
@@ -983,80 +950,59 @@ cannot disagree.
 `CDP_ERROR` replaces v7's `DEBUGGER_ERROR`, which was a 200 with `ok:false`. That
 made a refusal look like a success to any caller that checked only the status.
 
-A **page-level JavaScript exception through `/send` or `/run`'s `cdp` is not an
-error here.** `Runtime.evaluate` there returns a 200 with `exceptionDetails` in
-the result. (`/run`'s `eval` is the exception: a throw is that step's 422
-`PAGE_ERROR`.) The relay
-worked; the page said no. Clients turn that into their own error type
-(`PageJsError` in `clients/ts`).
+A **page-level JavaScript exception through `/run`'s `cdp` is not an error
+here.** `Runtime.evaluate` there returns a 200 with `exceptionDetails` in the
+result: the relay worked; the page said no. (`/run`'s `eval` is the exception: a
+throw is that step's 422 `PAGE_ERROR`, which the client throws as a
+`BooeyError`.)
 
 ## Clients
 
 `clients/ts` is the supported client. It lives here, not in each consumer, so a
 protocol change updates it in the same commit that breaks it. Node runs the `.ts`
-directly (native type stripping, no build step).
+directly (native type stripping, no build step). Its published types never import
+`ws`.
 
 ```ts
-import { RelayClient } from "@wuwe1/booey";        // published package
-// import { RelayClient } from "../clients/ts/index.ts";   // in-repo
-const relay = new RelayClient({ browser: "shopee-A" });
-const tab = await relay.findOrOpenTab(/seller\.shopee\.tw/, "https://seller.shopee.tw/");
-await relay.attach(tab.tabId, { events: ["net"] });
-const title = await relay.evalFn(tab.tabId, () => document.title);
+import { booey } from "@wuwe1/booey";       // published package
+const b = booey({ browser: "shopee-A" });    // port: $BOOEY_PORT or 9224
+const r = await b.run("tabs");               // RunResult; a failed step is data
+const tab = await b.tab(/seller\.shopee/, { open: "https://seller.shopee.tw/" });
+const title = await tab.eval(() => document.title);
+await tab.do({ cmd: "click", ref: "e52" });   // throws BooeyError on failure
 ```
 
-### Ergonomic helpers
-
-`clients/ts` adds thin helpers over L1, L2 and `/run`. None of them polls: each
-waiting helper is one daemon wait.
-
-- `relay.openTab(url, {timeoutMs?})` — open a background tab and return its
-  `TabInfo` with the real URL: from the tab list when Chrome already reports it
-  (the usual case), else after `/run` `wait --url` sees its first document
-  commit (that attaches the tab). A timeout returns the blank tab.
-- `relay.withTab(target, fn, {events?, openUrl?})` — attach the tab, run `fn`,
-  and detach. It detaches only a tab it attached (or opened) itself; it leaves a
-  pre-attached tab as found. `target` is a URL regex, a tabId, or a `TabInfo`.
-- `relay.waitForSelector(tabId, selector, {timeoutMs?, visible?})` — one shared
-  `Runtime.evaluate` awaiting a MutationObserver promise in the page, with the
-  daemon's command budget as the deadline; `visible` also wants a non-zero box.
-  It throws a `RelayError` with code `WAIT_TIMEOUT` if it does not match in time
-  (a navigation meanwhile included).
-- `relay.settled(tabId, {timeoutMs?})` — `/run` `wait --idle` (see Settle):
-  `{quiet: true, ms}`, or `{quiet: false}` when the timeout ran out.
-- `relay.run(script | steps, {tab?, timeoutMs?})` — `POST /run`; a failed step
-  comes back as data (`ok: false`), not a throw.
-- `relay.waitForResponse(tabId, urlRe, {timeoutMs?})` — `/run` `wait
-  --response`: the next response whose URL matches (a request that starts after
-  the call), body included (`json` set when it parses). To catch one your own
-  action starts, put both in one `run()`. Only `urlRe.source` crosses the wire.
-- `relay.captureResponses(tabId, urlRe, {timeoutMs?})` — `/run` `wait --idle`
-  then `net --filter --bodies`: every matching response since the attach, with
-  its body; a page that never goes idle is read as it is at the timeout, and a
-  response whose body Chrome no longer holds is left out.
-
-### The agent loop (`relay.agent`)
-
-For the L3 action flow, `relay.agent({ llm, cache })` wraps the whole
-self-maintaining loop — snapshot → infer → act → heal → migrate cache. You
-**inject** the LLM and the cache; neither enters the daemon. This is a
-client-side convenience over the bare layers:
-
-```ts
-const agent = relay.agent({ llm, cache });   // llm: {infer(ctx)}, cache: {get,set}
-const r = await agent.do(tab.tabId, "add the first item to the cart");
-// r: { ok, fromCache, reinferred, results, actions, summary }
-```
-
-`do()` keys the cache on `cacheKey(normalizeUrl(url), instruction)` (it strips
-volatile query params). The cache holds element identities, never refs. A cache
-hit **replays** the stored actions with no LLM; `/act`'s heal finds each element
-again in a fresh capture, and any `relocated` result
-migrates the cache in place. A miss (or a replay that returns `needsInference`)
-takes a snapshot, calls `llm.infer({ instruction, text, url, snapshot })`,
-executes, and writes back each action's `target`. `cacheKey`, `normalizeUrl`, and
-`summarizeActions` are exported for a caller that wants the pieces without the
-loop.
+- `booey({port?, autoStart?, browser?})` → `run(script | steps, {tab?, browser?,
+  timeoutMs?, maxOut?})`, `tab(handle | RegExp, {browser?, open?})`, `open(url,
+  {browser?})`, `tabs({browser?})`, `status()`. `run` throws only when nothing ran
+  (`BAD_SCRIPT` with `errors`, an unknown starting tab) or the daemon is
+  unreachable.
+- **Auto-start.** When the port refuses the connection and `autoStart` is not
+  `false`, the client starts `daemon/server` detached (log
+  `/tmp/booey-<port>.log`; the daemon writes `/tmp/booey-<port>.pid` once it
+  listens and removes it on exit), waits until it answers, and retries. Two
+  callers starting it at once is safe: the loser cannot bind and exits. With
+  `autoStart: false` an unreachable daemon is a `BooeyError` with code
+  `UNREACHABLE` (retriable), the client's only code of its own.
+- `BooeyTab`: `handle`, `info` (the latest `TabSummary` a result gave for it),
+  `run`, `do<S>(step)` (resolves with `ResultOf<S>`, the step's typed result;
+  throws `BooeyError` with the step's `code`, `retriable`, `status` and the
+  `run`), `snap({ref?, max?, all?, interactive?, new?})`, `eval(fn, ...args)` or
+  `eval(expression)` (the function ships as source with JSON args; a page
+  exception throws `PAGE_ERROR`), `capture(urlRe, during, {idleCapMs?})` (runs
+  `during`, waits for network idle, and returns every finished response matching
+  `urlRe` that started after the call began, bodies included), and `events({filter?,
+  cursor?})`: an async iterator over long-polled `GET /events` that yields
+  `{gap: "truncated"}` or `{gap: "reset"}` before the events after a loss, so a
+  loss never looks like silence.
+- L3 until U8: `act(tab, drafts)` posts to `/act`; `new BooeyAgent(tab, {llm,
+  cache})` runs the self-maintaining loop (snapshot → infer → act → heal →
+  migrate cache) with your LLM and cache injected. `do(instruction)` keys the
+  cache on `cacheKey(normalizeUrl(url), instruction)`; the cache holds element
+  identities, never refs. A hit replays with no LLM, and a `relocated` result
+  migrates the cache in place; a miss (or `needsInference`) takes a `snap`, calls
+  `llm.infer({instruction, text, url, snapshot})`, acts, and writes back each
+  action's `target`.
 
 ### Embedding the daemon
 
@@ -1067,7 +1013,7 @@ process (and its PID/port management):
 ```ts
 import { createDaemon } from "@wuwe1/booey/daemon";
 const daemon = await createDaemon({ port: 9224 });   // resolves once listening
-// ... talk to 127.0.0.1:9224 as usual (RelayClient, CLI, raw HTTP) ...
+// ... talk to 127.0.0.1:9224 as usual (booey(), the CLI, raw HTTP) ...
 await daemon.close();                                 // frees the port
 ```
 
@@ -1111,7 +1057,7 @@ booey/
 │   ├── offscreen-heartbeat.{html,js}  # SW keep-alive Port
 │   ├── popup.html
 │   └── popup.js          # status / identity panel (daemon state, counters, label editor)
-└── cli/booey.ts      # entry; subcommands
+└── cli/booey.ts      # argv → client.run (and one-line sugar); daemon / ext / doctor
 ```
 
 Everything in `daemon/`, `clients/`, and `cli/` is TypeScript that Node runs
@@ -1124,52 +1070,21 @@ PID/log per port: `/tmp/booey-<port>.pid` · `/tmp/booey-<port>.log`.
 ## CLI surface
 
 ```
-booey daemon start|stop|status [--port 9224]
-booey browsers                                # list connected browsers
-
-booey tabs [--browser <id|label>]
-booey open <url> [--browser <id|label>]                 # background tab
-booey close <tabId> [--browser <id|label>]
-booey activate <tabId> [--focus] [--browser <id|label>]
 booey run [-t t7] [-b <id|label>] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
-                                              # /run; -t/-b also read BOOEY_TAB / BOOEY_BROWSER;
-                                              # exit 1 = a step failed, 2 = BAD_SCRIPT
-booey attach <tabId> [--events console,dom] [--browser <id|label>]
-booey detach <tabId> [--browser <id|label>]
-booey events show|subscribe <tabId> [<selectors>]
-booey eval <tabId> <js> [--await] [--browser <id|label>]
-booey net <tabId> {list|body|clear} [--filter <url-re>] [--cursor <c>] [<requestId>] [--browser <id|label>]
-booey screenshot <tabId> [<path>] [--browser <id|label>]
-booey nav <tabId> <url> [--browser <id|label>]
-booey reload|back|forward <tabId> [--browser <id|label>]
-booey page <tabId> [--browser <id|label>]
-booey send <tabId> <Method> [<params-json>] [--browser <id|label>]
-
-booey snapshot <tabId> [<ref>] [--all] [--max N] [-i] [--new] [--full] [--browser <id|label>]
-                                              # agent text; <ref> = that subtree, -i = interactive
-                                              # only, --new = only nodes the last snapshot lacked,
-                                              # --full = the whole Snapshot JSON
-booey sessions <tabId> [--browser <id|label>]
-booey act <tabId> "<ref> <method> [arg]" [--browser <id|label>]   # e.g. "e52 click"
-booey act <tabId> --json '[{ref, method, args?}]' [--browser <id|label>]
-
-booey ext path|zip [<out.zip>]                # locate / package the extension
-booey doctor                                  # daemon + extension + protocol-version check
+                                  # /run; exit 1 = a step failed, 2 = BAD_SCRIPT
+booey <command> [args] [-t t7] [-b <id|label>] [--json]
+                                  # one line: the same as booey run '<command> args'
+booey daemon start|stop|status    # any command starts the daemon when none answers
+booey ext path                    # the dir to "Load unpacked"
+booey ext prepare [--out <dir>]   # a copy that dials --port N (booey.json); prints the dir
+booey ext zip [<out.zip>]
+booey doctor                      # daemon + extension + protocol-version check
 ```
 
-`reload`, `back`, and `forward` go through `/send` (`Page.reload`, and
-`Page.getNavigationHistory` + `Page.navigateToHistoryEntry`), so they attach the
-tab on first use, the same as `nav` (the CLI command). Every `<tabId>` may be a handle (`t7`)
-instead, which needs no `--browser`.
-
-`booey net list` folds the tab's `Network.*` events into one record per request.
-`--filter` is a regex on the request URL. The URL comes from
-`requestWillBeSent`, or from `responseReceived` when the ring no longer holds the
-former. (`GET /events?filter=` stays a regex on the event method.)
-
-`booey act` acts on refs a `booey snapshot` of the page as it is now showed. The
-single-action form takes everything after the method as one argument. A failure
-prints the HTTP status and the code.
-
-`--browser` may also come from the env var `BOOEY_BROWSER`. Output is JSON-line by
-default (`--pretty` for human reading).
+Every command takes `--port N` (else `BOOEY_PORT`, else 9224). `-t` (`--tab`)
+also reads `BOOEY_TAB`; `-b` (`--browser`) reads `BOOEY_BROWSER` and is the run's
+default browser for `open`, `tabs` and `tab /re/`. The one-line form quotes each
+argument that would read differently in a script (spaces, a leading `"` or `#`);
+`eval` and `cdp` take the rest of the line as it is. The transcript prints as it
+is; `--json` prints the `RunResult` (or the error body). A `BAD_SCRIPT` prints
+each problem once, with its line and column.
