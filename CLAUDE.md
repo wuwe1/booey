@@ -29,7 +29,7 @@ npm run check                                     # THE gate: version:check + ge
 npm test                                          # integration + client (see Testing)
 npm run test:pack                                 # packs the tarball, installs it, drives it from node_modules
 npm run version:check                             # package/manifest/PROTOCOL_VERSION agree
-npm run gen / npm run gen:check                   # write / verify extension/wire.gen.js from daemon/wire.ts
+npm run gen / npm run gen:check                   # write / verify wire.gen.js (from wire.ts) and SPEC's generated blocks
 npm run typecheck                                 # tsc --noEmit — strict; plus background.js against wire.ts
 npm run lint / npm run format                     # biome (lint / format)
 npm run build                                     # dist/ — publish-time only, never needed to develop
@@ -65,7 +65,7 @@ clients/ts/         the supported typed client — ships with the protocol, not 
 daemon/
   wire.ts          the daemon ↔ ext wire union (DaemonCmd, ExtMsg, WireResults, ExtErr),
                    PROTOCOL_VERSION, DEFAULT_PORT, matchesFilter, classifyChromeError
-  errors.ts        ERRORS (code → status, retriable) + BooeyError; the only status numbers
+  errors.ts        ERRORS (code → status, retriable, when) + BooeyError; the only status numbers
   sched.ts         lane scheduling as data: CDP_READS + one entry per wire command
   config.ts        timeouts, /run budgets, SETTLE, BASE_EVENTS + extra presets, compileFilter
   state.ts         Registry > Browser > Tab > Attachment: tabs, handles, auto-attach,
@@ -100,11 +100,12 @@ extension/          MV3: background.js (identity + WS client + debugger bridge; 
 cli/booey.ts        argv → client.run (one-line sugar too), plus daemon / ext / doctor
 scripts/check-versions.mjs  package/manifest/protocol numbers agree (wire.ts + wire.gen.js)
 scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail when stale)
+scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
 tsconfig.extension.json  type-checks background.js (classic SW scripts) against wire.ts
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
 test/*.test.ts        unit tests (capture, refs, heal, create-daemon, wire-gen, events, reconcile,
-                      run-parse, port)
+                      run-parse, port, settle)
 test/calibrate-fuzzy.mjs  precision/recall of heal.ts's fuzzy level on mutated pages (npm run calibrate)
 test/record-capture.mjs  records real Chromium capture output → test/fixtures/capture/*.json.gz
 test/pack.mjs         packs + installs the tarball, drives it from node_modules
@@ -182,9 +183,12 @@ dist/               build output, gitignored, publish only
   one did, then 100ms with no request in flight, capped at 5s (`--settle ms`,
   `--no-settle`). The receipt says what happened (`navigated →`, `+N req`,
   `dom changed` from a per-document MutationObserver counter, `quiet`). An open
-  dialog ends the dispatch and the settle at once. `wait --idle` counts its quiet
-  window from the page's own resource timing when that says the page was quiet
-  before the attach; nothing polls.
+  dialog ends the dispatch and the settle at once. A quiet window never begins
+  before the last load ended (`PageWatch.loadEnded`). `wait --idle` dates it from
+  the page's own resource timing when that says the page was quiet before the
+  attach, else from the attach setup's answer: requests between the attach's
+  start and `Network.enable` pass unseen, so a slow attach must not count as
+  quiet. Nothing polls.
 - **Condition waits never poll** (`page/wait.ts`, the `WAITS` table in
   `run/exec.ts`, total over `WaitCond`). `--url` and `--response` re-check on
   the page watch's pulse. `--text`, `--gone` and `<ref>` are one page-side
@@ -257,8 +261,9 @@ dist/               build output, gitignored, publish only
   unordered reads, then builds the model and the text itself
   (`daemon/page/`). No AX tree: roles and names are derived in the daemon and
   checked against Chrome's AX names on recorded fixtures (`test/capture.test.ts`).
-  OOPIFs splice under the host `DOM.getFrameOwner` names, never by URL. The
-  `/snapshot` response carries text and refs only. Nothing is cached.
+  OOPIFs splice under the host `DOM.getFrameOwner` names, never by URL. A
+  `snap` result carries the text (and, with `--fp`, the fingerprints) only.
+  Nothing is cached.
 - **A ref is a backendNodeId pinned to a document, and fails closed.** An action
   resolves a ref only through the tab's `RefTable` (`page/refs.ts`): never shown
   → 404 `UNKNOWN_REF`; its frame's loaderId changed → 409 `STALE_REF`, with no
@@ -359,10 +364,11 @@ is optional.
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (77, among
+pure-function unit tests (81, among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
-event-log cursors and the long-poll `readEvents`, `planReconcile`, and the /run grammar: every
+event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
+window (not before the last load ends, not from the attach's start), and the /run grammar: every
 `COMMAND_SPECS` example round-trips script → steps → script and through JSON,
 parse errors carry line and column, and `wait` / `net` take one shape each; the
 generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
@@ -375,8 +381,8 @@ snap, a click whose receipt says `dom changed`, `get text`, a click that waits
 for its five requests, `goto` and a link click that report `navigated →`, eval
 throwing 422 `PAGE_ERROR` while raw `cdp Runtime.evaluate` keeps
 `exceptionDetails`, an alert that ends the click at once and `dialog accept`,
-`wait --idle` answering at once on a quiet page and timing out on a polling one
-(504 `WAIT_TIMEOUT`); `wait --text` for text added 300ms later, `wait --gone`,
+`wait --idle` answering at once on a quiet page and timing out on one that fetches
+back to back (504 `WAIT_TIMEOUT`); `wait --text` for text added 300ms later, `wait --gone`,
 `display:none` text that never counts, `wait --text` found in the next document
 after a script navigation (Chrome refuses the old call "Execution context was
 destroyed" about half the time, and never answers it after `Page.navigate`),
@@ -414,7 +420,7 @@ fail the process. Any other failure exits 1, and so does a pass where a known
 failure was expected. Then drop that entry. No scenario has a known failure now:
 S7 (click the original after an identical twin is inserted) and S8 (click inside
 a cross-site iframe) pass since actions take refs. The v3 adapter speaks both v3
-`/act` shapes (by index while snapshots were cached, by ref since), so `--root`
+action shapes (by index while snapshots were cached, by ref since), so `--root`
 can still compare those checkouts on S1–S6. A checkout whose client no longer
 exports `collectNetRecords` has the daemon's waits: its S3 capture is one `/run`
 (the trigger, `wait --response`, `wait --idle`, `net --bodies`). The `wait
@@ -434,8 +440,8 @@ event subscription and filtering, the `/events` cursor (`reset` across a
 re-attach or another boot, `truncated` on overwrite), the `/events?wait=`
 long-poll (three reads each answer within 20ms of the event, an unmatched
 filter answers empty when the wait runs out), the tab operations (open,
-activate and `*active` in `tabs`, close, 404 `UNKNOWN_TAB`), that every v7 route
-and `/act` is 404 `NOT_FOUND`, an action's `target` fingerprint and the parsed
+activate and `*active` in `tabs`, close, 404 `UNKNOWN_TAB`), that every removed
+route (v7's and the v3 L3 one) is 404 `NOT_FOUND`, an action's `target` fingerprint and the parsed
 `step` on its outcome, `snap --fp` listing every ref (an OOPIF's too) past a cut
 text, and those refs resolving, `cdp --frame` in the fake OOPIF's session (404
 for a frame never seen or detached), reconnect (WS drop with the worker alive
@@ -619,7 +625,7 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   the error codes are, in English. `docs/booey-design.md` is the reasoning: why
   this shape, what was measured (with numbers), what was rejected, and what is
   left unbuilt, in Chinese. They cover the same features on purpose. When they
-  disagree, SPEC wins and the design doc gets a dated revision note; do not
+  disagree, SPEC wins and the design doc gets a dated note (修订); do not
   silently rewrite it, because the superseded reasoning is the useful part.
 - **LLM 推理与动作缓存是调用方的**（设计文档 §6.3 / §11）。daemon 提供快照、按 ref
   执行和指纹（`snap --fp`、动作的 `target`）；愈合在客户端的 `clients/ts/heal.ts`
@@ -640,9 +646,9 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   caller's click on that tab waits behind it. In tests, send mock hooks on
   another tab's lane (`Test.page` is global; `Test.navigate {tab}`).
 - **A ref works only after a snapshot showed it, in that document.** A ref from
-  before a navigation is `STALE_REF`. Across a detach/attach or a reconnect it
-  works again while its document is still loaded. Re-snapshot; never store refs
-  in a cache (store the fingerprint: heal.ts `record`).
+  before a navigation is `STALE_REF`. Across a detach and a new attach, or a
+  reconnect, it works again while its document is still loaded. Re-snapshot;
+  never store refs in a cache (store the fingerprint: heal.ts `record`).
 - **`Page.frameNavigated` is in every subscription** (`BASE_EVENTS`): the ref
   table depends on it. An OOPIF's navigations arrive only on its own session, so
   the daemon sends that session `Page.enable` when it attaches.
@@ -653,6 +659,9 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   `PageWatch.dialog` is set, the daemon skips its own probes, and a run answers
   it with `dialog accept|dismiss` (browser lane). A second CDP client (DevTools,
   Playwright) may answer it first; then Chrome says "No dialog is showing".
+- **A request already in flight when the attach turns Network on is unseen**
+  until it ends. Settle and `wait --idle` cannot count it, and `net` never lists
+  it. Attach (any use does) before the traffic you want to wait for.
 - **A navigation drops the old document's response bodies.** `net` lists every
   request since the attach, but `Network.getResponseBody` for one from an
   earlier document answers "No resource with given identifier found"; the step
