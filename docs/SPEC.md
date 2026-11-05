@@ -18,7 +18,7 @@ caller (CLI / agent) ──HTTP──▶ daemon ──WS──▶ ext ──chro
 ## Concurrency model
 
 ```
-between browsers   parallel   separate ExtConns
+between browsers   parallel   separate Browsers
 between tabs       parallel   separate lanes
 within one tab     mixed      ordered commands serialize,
                               listed reads overlap up to 8
@@ -45,7 +45,9 @@ command.
 ## Event subscriptions
 
 To attach a tab subscribes it to a set of events. Nothing is retroactive: a
-subscription covers only the traffic after it starts.
+subscription covers only the traffic after it starts. A command that needs the
+debugger attaches the tab on first use with the default subscription (`nav`);
+`/attach` or `/events/subscribe` chooses another.
 
 A **selector** is `Domain.method` or `Domain.*`. The list drives two things, and
 the daemon owns both:
@@ -95,7 +97,8 @@ matches nothing.
 ## Page revision
 
 Every tab carries a monotonic `revision`. Any event that means "what you knew
-about this page's structure may be stale" bumps it:
+about this page's structure may be stale" bumps it, and so does every gap in
+observation (a detach, or a dropped link the attachment survived):
 
 ```
 DOM.documentUpdated · Page.frameNavigated · Page.loadEventFired
@@ -104,7 +107,7 @@ Page.domContentEventFired · Page.navigatedWithinDocument
 
 ```
 GET /page?browser=<>&tabId=N
-  → { tabId, attached, revision, lastDirty: {method, ts} | null, events, url }
+  → { tabId, handle, attached, revision, lastDirty: {method, ts} | null, events, url }
 ```
 
 Read it before an action and after it. A change means the page moved under you.
@@ -121,8 +124,9 @@ unsubscribed event, and the daemon never learns of it. Measured on a real page
 reload: `nav` alone bumps twice; `nav,dom` bumps four times. Ask for `dom` if you
 need document-level precision.
 
-The counter resets on attach, detach, and `detached`. Those end the observation,
-so a baseline from before the gap must not read as "unchanged" across it.
+The counter never resets while the daemon knows the tab, and a gap bumps it. So
+a baseline from before a gap never reads as "unchanged" across it. `/page` reads
+state the daemon holds and never attaches the tab.
 
 `clients/ts` builds `settled(tabId, {quietMs})` on this. It waits until no
 dirtying event occurs for `quietMs`. It is a correct replacement for
@@ -137,15 +141,29 @@ build. On first run, each profile mints a persistent random **`browserId`** in
 `chrome.storage.local`, so per-profile storage makes the ids distinct on its own.
 A browser may also carry a user-set **`label`**. Both travel in `hello`.
 
-- **One WS connection per browser.** The daemon wraps each one in an independent
-  `ExtConn` with its own command scheduler, attached-tab set, and event cache.
-- **No shared queue across browsers.** Each `ExtConn` schedules on its own.
+- **State follows what it models** (`daemon/state.ts`): Registry > Browser > Tab
+  > Attachment. A **Browser** outlives its WS connection (a **Link**, which owns
+  only the commands in flight). A **Tab** outlives its attachment: it keeps its
+  handle, its lane, its refs, and its revision. An **Attachment** holds what
+  exists only while the debugger is attached: the subscription, the enabled
+  domains, the event log, and the out-of-process sessions. Detached is exactly
+  "no attachment".
+- **No shared queue across browsers.** Each browser schedules on its own lanes.
 - **Addressing.** A caller selects a target with a `browser` value: its
   `browserId` or its `label`. If the caller omits it, the daemon auto-selects when
   exactly one browser is connected, and otherwise returns a 400.
-- **Reconnect keeps identity.** A browser that drops and reconnects sends the same
-  `browserId`. The daemon replaces the stale `ExtConn` (close `4002`) and keeps
-  the same addressable identity. The id does not drift.
+- **Tab handles.** The daemon gives every tab it learns of a handle, `t<n>`. A
+  handle is unique across browsers and lives as long as the tab and the daemon.
+  Every tab list carries it, and every route that takes `tabId` also takes a
+  handle in its place, with no `browser` needed. A daemon restart issues new
+  handles.
+- **Reconnect keeps identity and state.** A browser that drops and reconnects
+  sends the same `browserId`. The daemon swaps the link (a still-open stale one is
+  closed with `4002`) and keeps the tabs, handles, refs, and attachments; see
+  Reconnect. While the link is down, the browser stays addressable by id or
+  label for `BROWSER_GRACE_MS` (120s; `BOOEY_BROWSER_GRACE_MS`): its commands
+  fail `EXT_DISCONNECTED` (503, retriable), not `UNKNOWN_BROWSER`. `/browsers`
+  lists connected browsers only.
 
 Two constraints hold throughout: the daemon binds `127.0.0.1` with no auth
 (same-host trust), and only one debugger can attach to a tab.
@@ -175,8 +193,20 @@ decisions.
 ### Hello (first message after connect, required)
 
 ```js
-{ type: "hello", version: 8, browser: "<browserId>", label: "<string>", tabs: [{ tab, url, title }, ...] }
+{ type: "hello", version: 8, browser: "<browserId>", label: "<string>",
+  tabs: [{ tab, url, title, status }, ...],          // status: "loading" | "complete" | "unloaded"
+  attached: [{ tab, filter: { exact, wild } | null }, ...] }
 ```
+
+`attached` is the debugger sessions the extension holds right now. After a WS
+drop with the service worker alive, each carries the filter in force. After a
+service worker restart, Chrome keeps the extension's sessions (measured on real
+Chromium: the session, its enabled domains, and its events carry on into the new
+worker), but the worker's memory is gone. So on start the extension lists
+`chrome.debugger.getTargets()` tabs marked attached and probes each with a
+harmless `sendCommand` (`Runtime.evaluate "0"`): only a session this extension
+owns answers it. Those are reported with `filter: null`, and their events are
+dropped until the daemon installs a filter.
 
 `version` must equal `8`, and `browser` must be a non-empty string. If not, the
 daemon closes with code `4000` (version/id mismatch), and the extension stops
@@ -238,9 +268,9 @@ without an `id`.
 { id, ok: false, err: { kind, message, cdpCode? } }
 
 // pushes (no corresponding request)
-{ type: "hello", version: 8, browser, label, tabs }
+{ type: "hello", version: 8, browser, label, tabs, attached }
 { type: "event", tab, method, params, session? }   // session ⇒ from an OOPIF/worker
-{ type: "tabs", tabs: [{ tab, url, title }] }       // the full list, debounced
+{ type: "tabs", tabs: [{ tab, url, title, status }] }  // the full list, debounced; on url/title/status change
 { type: "detached", tab, reason }
 { type: "pong", stats: { matched, filtered, shed } }
 ```
@@ -251,9 +281,19 @@ Chrome's text.
 
 | `kind` | Chrome said | daemon code |
 |---|---|---|
-| `no_tab` | `No tab with id: N.` | `TAB_NOT_FOUND` 404 |
+| `no_tab` | `No tab with id: N.` (chrome.tabs), `No tab with given id N.` (chrome.debugger) | `UNKNOWN_TAB` 404 |
 | `not_attached` | `Debugger is not attached to the tab …` | `TAB_DETACHED` 409 |
-| `debugger_busy` | attach: `Another debugger is already attached …` (DevTools) | `DEBUGGER_BUSY` 409 |
+| `debugger_busy` | attach: `Another debugger is already attached …`, and the probe shows the session is not ours | `DEBUGGER_BUSY` 409 |
+
+Chrome says `Another debugger is already attached` when **this extension**
+already holds the tab's session (measured: a second attach from the same
+worker gets it, while a Playwright or DevTools client on the same tab does not
+block an attach). That happens after a service worker restart forgot the
+session. So on that answer the extension probes the tab (see Hello); a session
+that answers is its own, and the attach succeeds on it. Only a session that
+does not answer is `debugger_busy`.
+
+A `no_tab` answer to a command also makes the daemon forget the tab.
 | `no_session` | CDP error `-32001` (no session with that id) | `CDP_ERROR` 422 |
 | `cdp` | any other CDP error; `sendCommand` reports it as the JSON `{"code":…,"message":…}` | `CDP_ERROR` 422 |
 | `chrome` | anything else a chrome API threw | `CDP_ERROR` 422 |
@@ -290,12 +330,12 @@ Every browser-scoped endpoint takes an optional `browser` selector (`?browser=`
 on GET, a `"browser"` field on POST). Omit it when only one browser is connected.
 
 ```
-GET  /browsers                                   → { browsers: [{id, label, attached:[tabId], tabCount, inflight}] }
+GET  /browsers                                   → { browsers: [{id, label, attached:[tabId], tabCount, inflight}] }  (connected only)
 GET  /status                                     → { port, version, browserCount, browsers:[...] }
 POST /shutdown                                   → { ok: true }
 
-GET  /tabs?browser=<id|label>[&fresh=0]          → { tabs: [{tabId, url, title}] }
-GET  /page?browser=<>&tabId=N                    → { tabId, attached, revision, lastDirty, events, url }
+GET  /tabs?browser=<id|label>[&fresh=0]          → { tabs: [{tabId, handle, url, title, status}] }
+GET  /page?browser=<>&tabId=N                    → { tabId, handle, attached, revision, lastDirty, events, url }
 POST /snapshot       {browser?, tabId, scope?, max?, all?, interactive?, new?}
                                                  → { ok: true, result: Snapshot }
 POST /act            {browser?, tabId, actions:[{ref?, method, args?, elementHash?, fingerprint?}]}
@@ -313,31 +353,44 @@ POST /send          {browser?, tabId, method, params?, ordered?, timeoutMs?, ses
 
 POST /events/subscribe {browser?, tabId, events} → { ok: true, result:{events, enabled, failed} }
 GET  /events/subscribe?browser=<>&tabId=N        → { tabId, events: [selector] }
-GET  /events?browser=<>&tabId=N&since=<seq>&filter=<re>
-                                                 → { events:[{seq, method, params, ts}],
-                                                     nextSeq, dropped, truncated }
+GET  /events?browser=<>&tabId=N&cursor=<c>&filter=<re>
+                                                 → { events:[{seq, method, params, ts, sessionId?}],
+                                                     cursor, truncated, reset }
 POST /events/clear  {browser?, tabId}            → { ok: true }
 ```
+
+**Tabs.** `tabId` is Chrome's tab id in the selected browser, or a handle
+(`t7`) in its place. A tab id the daemon has not seen makes it read the tab list
+again once (the tab may be moments old); a tab still unknown, or an unknown
+handle, is 404 `UNKNOWN_TAB`. No route answers a zero-filled body for a tab that
+does not exist.
+
+**Attach on first use.** `/send`, `/snapshot`, `/act`, `/events`,
+`/events/subscribe`, and `/sessions/enable` attach an unattached tab first (one
+round trip, subscription `nav`). A `/send` that Chrome answers with "Debugger is
+not attached" never reached the page (the debugger went away and no `detached`
+push said so yet), so the daemon re-attaches and sends it once more: a retry
+before dispatch, never after. `/page`, `/sessions`, `GET /events/subscribe`,
+`/events/clear`, and `/detach` read or end state and never attach.
 
 `fresh=0` on `/tabs` returns the snapshot the extension pushes on every tab
 change, instead of a round-trip to it. This is one fewer hop, and up to one
 debounce interval stale.
 
-`/tabs/*` are the tab operations. They need no `/attach`.
+`/tabs/*` are the tab operations. They need no attachment.
 
 - `/tabs/open` opens a background tab. CDP has no browser-level target creation
   that a per-tab attachment can reach. A tab that a page's `window.open` opens
   comes to the foreground, which interrupts the user.
-- `/tabs/close` closes the tab. If the tab is attached, the daemon drops that
-  tab's state when the close succeeds: the attachment, the subscription, the
-  event cache, the revision, the sessions, and the refs. It does not wait for
-  the `detached` push. A command in flight on that tab fails with
-  `TAB_DETACHED`. The next `/send` to that tab gets `TAB_NOT_ATTACHED`.
+- `/tabs/close` closes the tab. When the close succeeds the daemon forgets the
+  tab at once: its handle, its attachment, and all its state. It does not wait
+  for the `detached` push. A command queued or in flight on that tab fails with
+  `UNKNOWN_TAB`, and so does the next command to it.
 - `/tabs/activate` selects the tab in its window. It does not raise the window
   unless `focus` is `true`.
 
 An unknown `tabId` on `/tabs/close` or `/tabs/activate` is a 404
-`TAB_NOT_FOUND`.
+`UNKNOWN_TAB`.
 
 `timeoutMs` on `/send` overrides `CMD_TIMEOUT_MS` for one command.
 
@@ -394,8 +447,9 @@ so both ids change (measured: `B359EA19D0` → `2B3BA7C45B` across one
 `Page.reload`). Stable across a reattach is not stable across a navigation.
 Neither id is a durable handle on "that iframe".
 
-The pool is emptied on attach, detach, and `detached`, because those invalidate
-every sessionId in it.
+The pool belongs to the attachment: a new attachment starts it empty, and it
+ends with the attachment, because those invalidate every sessionId in it. It
+survives a dropped link the attachment survives.
 
 **`Target` has no `enable` method.** Its events come from `setAutoAttach`, so the
 daemon never puts `Target.enable` in a setup, and it appears in neither `enabled`
@@ -418,29 +472,59 @@ is an address, not a concurrency domain.
 Note that `sessionId` changes across a detach/reattach, but `targetInfo.targetId`
 does not. Key anything that must survive a reattach on the target.
 
-`/events` is an **incremental pull**: pass the previous read's `nextSeq` as
-`since` to get only what is new. `since=0` (or omitted) returns everything still
-held. `filter` is a regex matched against `method`.
+`/events` is an **incremental pull**: pass the previous read's `cursor` back as
+`cursor` to get only what is new. Without one it returns everything held.
+`filter` is a regex matched against `method`. Reading the events of an
+unattached tab attaches it (so the cursor it returns covers everything from
+then on).
 
-- `dropped` — how many events the ring has overwritten on this tab, ever.
-- `truncated` — **the ring overwrote events this caller had not read yet.**
-  Without it, lost events and silence look the same.
+A cursor is `boot.gen.seq`: the daemon boot, the attachment's generation, and the
+last seq read. Treat it as opaque. Each attachment takes a new generation from a
+daemon-wide counter and numbers its events from 1.
 
-A tab's `seq` keeps counting across a reset of its cache (`attach`, `detach`,
-`detached`, `events/clear`) for as long as the browser stays connected. So a
-cursor from before a reset stays comparable. If it had read everything, it reads
-on with no gap. If it had not, it gets `truncated: true`. A cursor larger than
-`nextSeq` comes from another timeline (an earlier connection or an earlier
-daemon). It gets `truncated: true` and everything still held. After a reconnect,
-restart from `since=0`: a new connection numbers from 0 again, so an old cursor
-that the new count has already passed cannot be told apart.
+- **`reset: true`** — your cursor is from another attachment (a detach, a
+  re-attach, an adopted session) or another daemon boot, or was never issued. You
+  got everything this attachment holds.
+- **`truncated: true`** — events after your cursor are gone: the ring overwrote
+  them, or a gap lost them. A dropped link the attachment survived is a gap:
+  events from while the link was down never arrived. A gap takes one seq that is
+  never stored, so a reader behind it sees `truncated: true` once, even before any
+  new event arrives, and reads on whole from the cursor it got.
 
-The event cache is per `(browserId, tabId)`, a ring buffer (cap 1000; override
-with `BOOEY_EVENT_CACHE_CAP`). It is cleared on `attach`, `detach`, an ext
-`detached` push, and `events/clear`. `events/clear` clears only the event cache.
-The revision, the session pool, and the refs stay. An event for a tab
-that is not attached (for example, one still on the wire after a detach) is
-dropped. It does not recreate any per-tab state.
+Without these, lost events and silence look the same.
+
+The event log is per attachment, a ring buffer (cap 1000; override with
+`BOOEY_EVENT_CACHE_CAP`). `events/clear` drops what it holds; the numbering goes
+on, so a reader that had not read everything gets `truncated: true`. The
+revision, the session pool, and the refs stay. An event for a tab that is not
+attached (for example, one still on the wire after a detach) is dropped. It does
+not recreate any per-tab state.
+
+## Reconnect
+
+A link drops when the WS closes: the daemon went away, the network blipped, or
+the extension's service worker restarted. Every command in flight on it fails
+`EXT_DISCONNECTED` (503, retriable), and so does every command queued for that
+browser. The Browser and its tabs stay.
+
+When the same browser says hello on a new link, `planReconcile`
+(`daemon/state.ts`, pure) compares `hello.attached` with the daemon's
+attachments:
+
+| daemon | extension | plan | what happens |
+|---|---|---|---|
+| attached | attached | **keep** | one `attach` round trip re-installs the filter (gone after a worker restart) and re-reads every frame tree (main, and each out-of-process session); the log gets a gap; the revision moves |
+| attached | not attached | **end** | the session died with the worker: no attachment. The next command attaches afresh (a new generation, so old cursors read `reset`) |
+| not attached | attached | **adopt** | the daemon restarted while the extension stayed attached: a new attachment with the reported filter (the default when `null`), and one `attach` round trip for focus emulation and the frame tree |
+
+Refs live on the tab, not the attachment. A ref is pinned to its frame's
+document, and backendNodeIds outlive a debugger session (measured on real
+Chromium: a node's id and the frame's loaderId are the same after a detach and a
+re-attach). The frame table is unobserved while detached or while the link is
+down, so the daemon forgets it then and reads it again on every attach and every
+keep. A ref whose document is still loaded works again; one whose frame
+navigated meanwhile is `STALE_REF`, even when the new document reuses the node
+id. A ref waits for that re-read before it resolves.
 
 ## Page model (snapshot)
 
@@ -568,9 +652,9 @@ before the capture: a navigation that races a capture leaves the refs on the old
 document, so they read `STALE_REF`, never the new renderer's nodes. An inserted
 identical twin is a new node with a new id; the old ref still names the original.
 
-The table is per tab and is cleared on attach, detach, and `detached`, the same
-as the event cache: a ref from before reads `UNKNOWN_REF`. It keeps the newest
-20000 refs.
+The table is per tab and outlives attachments (see Reconnect): after a detach and
+a re-attach, a ref of a document that is still loaded works again. It keeps the
+newest 20000 refs.
 
 ## Actions (L3)
 
@@ -688,7 +772,8 @@ snapshot and the heal; it does not call an LLM.
 ## Idempotency
 
 - `attach` when already attached → 200 with the subscription in force (no-op
-  unless the call names `events` or `sessions`)
+  unless the call names `events` or `sessions`). An attach the extension answers
+  "already attached" for a session it owns succeeds on that session.
 - `detach` when not attached → 200 `{ok:true}` (no-op)
 - `daemon start` when already running → the CLI errors `daemon already running`, exit 1
 
@@ -711,7 +796,7 @@ the id, so the answer goes nowhere (chrome.debugger may still deliver it).
 error response carries three fields:
 
 ```jsonc
-{ "error": "tab 1734 not attached", "code": "TAB_NOT_ATTACHED", "retriable": false }
+{ "error": "no tab 1734 in browser shopee-A", "code": "UNKNOWN_TAB", "retriable": false }
 ```
 
 - **`error`** — human-readable, and only that. It gets reworded, so nothing should
@@ -730,18 +815,16 @@ cannot disagree.
 | `AMBIGUOUS_BROWSER` | 400 | selector omitted with >1, or matched several | |
 | `NOT_FOUND` | 404 | unknown path; a snapshot `scope` not on the page | |
 | `UNKNOWN_BROWSER` | 404 | selector matched no browser | |
-| `TAB_NOT_FOUND` | 404 | no tab with that id (`/tabs/close`, `/tabs/activate`) | |
+| `UNKNOWN_TAB` | 404 | no tab with that id or handle, or it closed | |
 | `UNKNOWN_REF` | 404 | `/act` ref malformed, or no snapshot of the tab showed it | |
-| `TAB_NOT_ATTACHED` | 409 | `/send` or subscribe before `/attach` | |
 | `TAB_DETACHED` | 409 | debugger taken away (DevTools opened, tab closed) | ✓ |
 | `STALE_REF` | 409 | `/act` ref whose document navigated, or whose node is gone | |
 | `NOT_INTERACTABLE` | 409 | `/act` element has no box, is covered, or has no such option | ✓ |
-| `DEBUGGER_BUSY` | 409 | `/attach` to a tab another debugger (DevTools) holds | |
+| `DEBUGGER_BUSY` | 409 | Chrome refused the attach and the session is not ours | |
 | `CDP_ERROR` | 422 | Chrome refused the command | |
 | `INTERNAL` | 500 | | |
 | `NO_BROWSER` | 503 | nothing connected | ✓ |
-| `EXT_NOT_READY` | 503 | connected but pre-hello | ✓ |
-| `EXT_DISCONNECTED` | 503 | the browser went away mid-command | ✓ |
+| `EXT_DISCONNECTED` | 503 | the browser's link is down (mid-command, or while it reconnects) | ✓ |
 | `TIMEOUT` | 504 | no answer within the command budget | ✓ |
 
 `CDP_ERROR` replaces v7's `DEBUGGER_ERROR`, which was a 200 with `ok:false`. That
@@ -843,8 +926,9 @@ booey/
 │   ├── errors.ts         # ERRORS (code → status, retriable) + BooeyError
 │   ├── sched.ts          # lane scheduling as data: CDP_READS + a table per wire command
 │   ├── config.ts         # timeouts, event presets, selector expansion, filter/domain compile
-│   ├── ring-buffer.ts    # O(1) fixed-cap FIFO (event cache)
-│   ├── ext-conn.ts       # ExtConn: one browser — scheduler + attach + event cache + snapshot + frame table
+│   ├── state.ts          # Registry > Browser > Tab > Attachment; planReconcile; handles; auto-attach
+│   ├── link.ts           # Link: one WS — the commands in flight, settle, decode
+│   ├── events.ts         # EventLog: ring + generation cursors (reset / truncated)
 │   ├── page/capture.ts   # captureSnapshot per renderer (+ OOPIF fan-out) → PageModel: roles, names
 │   ├── page/render.ts    # PageModel → agent text: refs, viewport first, budget, scope, new
 │   ├── page/refs.ts      # RefTable: refs pinned to the shown document; UNKNOWN_REF / STALE_REF
@@ -852,7 +936,6 @@ booey/
 │   ├── page-model.ts     # PageModel → NodeRecord (tagPath, elementHash) for the heal; fuzzy relocate
 │   ├── actions.ts        # the closed action vocabulary + action/result types
 │   ├── act.ts            # /act: resolve ref or heal a cached identity, then page/input.ts
-│   ├── registry.ts       # ExtRegistry: Map<id,ExtConn> + selector resolution
 │   ├── create.ts         # createDaemon(): embeddable daemon (router + WS + heartbeat)
 │   ├── server.ts         # standalone entry: port/signals/exit over createDaemon
 │   ├── test-mock-ext.ts  # protocol test double (multi-instance)
@@ -888,7 +971,7 @@ booey attach <tabId> [--events nav,net] [--browser <id|label>]
 booey detach <tabId> [--browser <id|label>]
 booey events show|subscribe <tabId> [<selectors>]
 booey eval <tabId> <js> [--await] [--browser <id|label>]
-booey net <tabId> {list|body|clear} [--filter <url-re>] [--since <seq>] [<requestId>] [--browser <id|label>]
+booey net <tabId> {list|body|clear} [--filter <url-re>] [--cursor <c>] [<requestId>] [--browser <id|label>]
 booey screenshot <tabId> [<path>] [--browser <id|label>]
 booey nav <tabId> <url> [--browser <id|label>]
 booey reload|back|forward <tabId> [--browser <id|label>]
@@ -908,8 +991,9 @@ booey doctor                                  # daemon + extension + protocol-ve
 ```
 
 `reload`, `back`, and `forward` go through `/send` (`Page.reload`, and
-`Page.getNavigationHistory` + `Page.navigateToHistoryEntry`), so the tab must be
-attached first, the same as `nav`.
+`Page.getNavigationHistory` + `Page.navigateToHistoryEntry`), so they attach the
+tab on first use, the same as `nav`. Every `<tabId>` may be a handle (`t7`)
+instead, which needs no `--browser`.
 
 `booey net list` folds the tab's `Network.*` events into one record per request.
 `--filter` is a regex on the request URL. The URL comes from
