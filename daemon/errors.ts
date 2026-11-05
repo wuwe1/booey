@@ -5,34 +5,109 @@
 // The response keeps `error` a readable string; `code` and `retriable` sit next
 // to it. A caller that prints `json.error` gets a sentence, and a caller that
 // branches does it on `code`, never on the message (messages get reworded).
+//
+// `when` is the SPEC's error table: scripts/gen-spec.mjs writes it into
+// docs/SPEC.md, and `npm run gen:check` fails when the two differ.
 
 import type { ExtErr } from "./wire.ts";
 
 export const ERRORS = {
-  BAD_REQUEST: { http: 400, retriable: false }, //       malformed body, selector, regex, action
-  BAD_SCRIPT: { http: 400, retriable: false }, //        /run: parse or static check failed; nothing ran
-  AMBIGUOUS_BROWSER: { http: 400, retriable: false }, // selector omitted with >1, or matched several
-  AMBIGUOUS_TAB: { http: 400, retriable: false }, //     `tab /re/` matched several tabs
-  NOT_FOUND: { http: 404, retriable: false }, //         unknown path; a snapshot scope not on the page
-  UNKNOWN_BROWSER: { http: 404, retriable: false },
-  UNKNOWN_TAB: { http: 404, retriable: false }, //       no tab with that id or handle (or it closed)
-  UNKNOWN_REF: { http: 404, retriable: false }, //       malformed, or never shown for this tab
-  TAB_DETACHED: { http: 409, retriable: true }, //       debugger taken away mid-command
-  STALE_REF: { http: 409, retriable: false }, //         its document is gone, or its node is
-  NOT_INTERACTABLE: { http: 409, retriable: true }, //   no box / covered (the message names the cover)
-  TAB_BUSY: { http: 409, retriable: true }, //           another run holds the tab (sched.ts lease)
-  DEBUGGER_BUSY: { http: 409, retriable: false }, //     another debugger (DevTools) holds the tab
-  NO_DIALOG: { http: 409, retriable: false }, //         `dialog` with no JS dialog open
-  DIALOG_OPEN: { http: 409, retriable: true }, //        a JS dialog blocks the page; answer it, then retry
-  CDP_ERROR: { http: 422, retriable: false }, //         Chrome refused the command
-  PAGE_ERROR: { http: 422, retriable: false }, //        `eval` threw in the page
-  INTERNAL: { http: 500, retriable: false },
-  NAV_FAILED: { http: 502, retriable: true }, //         goto / open: Chrome answered net::ERR_*
-  NO_BROWSER: { http: 503, retriable: true },
-  EXT_DISCONNECTED: { http: 503, retriable: true }, //   the browser's link is down (it may come back)
-  TIMEOUT: { http: 504, retriable: true }, //            a command got no answer in its budget
-  WAIT_TIMEOUT: { http: 504, retriable: true }, //       a `wait` condition was not reached in time
-} as const satisfies Record<string, { http: number; retriable: boolean }>;
+  BAD_REQUEST: {
+    http: 400,
+    retriable: false,
+    when: "a malformed body or query: bad JSON, not exactly one of `script` and `steps`, a bad `/events` filter regex, cursor or `wait`; `shot` of an element in a cross-site frame",
+  },
+  BAD_SCRIPT: {
+    http: 400,
+    retriable: false,
+    when: "`/run`: the script or steps did not parse, or a tab-scoped step has no current tab; nothing ran; `errors: [{line, col, message}]`",
+  },
+  AMBIGUOUS_BROWSER: {
+    http: 400,
+    retriable: false,
+    when: "no `browser` given and more than one is connected, or the selector matched several",
+  },
+  AMBIGUOUS_TAB: { http: 400, retriable: false, when: "`tab /re/` matched several tabs" },
+  NOT_FOUND: {
+    http: 404,
+    retriable: false,
+    when: "an unknown route; a `snap` scope not on the page; `back`/`forward` with no such history entry; `net body` of a request never seen; `cdp --frame` of a frame no snapshot showed, or whose session is gone",
+  },
+  UNKNOWN_BROWSER: { http: 404, retriable: false, when: "the selector matched no browser" },
+  UNKNOWN_TAB: {
+    http: 404,
+    retriable: false,
+    when: "no tab with that handle or id, or it closed; `tab /re/` matched none (without `--open`)",
+  },
+  UNKNOWN_REF: {
+    http: 404,
+    retriable: false,
+    when: "a malformed ref, or one no snapshot of this tab showed",
+  },
+  TAB_DETACHED: {
+    http: 409,
+    retriable: true,
+    when: "the debugger went away mid-command (DevTools opened on the tab, or it closed)",
+  },
+  STALE_REF: {
+    http: 409,
+    retriable: false,
+    when: "the ref's document is gone (its frame navigated), or its node is",
+  },
+  NOT_INTERACTABLE: {
+    http: 409,
+    retriable: true,
+    when: "the element has no box or something covers it (the message names the cover), `select` found no such option, or `shot <ref>` found no box",
+  },
+  TAB_BUSY: {
+    http: 409,
+    retriable: true,
+    when: "another run held the tab past `BOOEY_LEASE_WAIT_MS`",
+  },
+  DEBUGGER_BUSY: {
+    http: 409,
+    retriable: false,
+    when: "Chrome refused the attach, and the session is not this extension's",
+  },
+  NO_DIALOG: { http: 409, retriable: false, when: "`dialog` with no JS dialog open" },
+  DIALOG_OPEN: {
+    http: 409,
+    retriable: true,
+    when: "a JS dialog blocks the page and the command needs the page; the message names the dialog; answer it, then retry",
+  },
+  CDP_ERROR: {
+    http: 422,
+    retriable: false,
+    when: "Chrome refused the command; the message is Chrome's reason",
+  },
+  PAGE_ERROR: {
+    http: 422,
+    retriable: false,
+    when: "`eval` threw in the page; the message is the exception text",
+  },
+  INTERNAL: { http: 500, retriable: false, when: "a daemon bug" },
+  NAV_FAILED: { http: 502, retriable: true, when: "`goto`: Chrome answered `net::ERR_*`" },
+  NO_BROWSER: {
+    http: 503,
+    retriable: true,
+    when: "no browser is connected (the message says to load the extension)",
+  },
+  EXT_DISCONNECTED: {
+    http: 503,
+    retriable: true,
+    when: "the browser's link is down, mid-command or while it reconnects",
+  },
+  TIMEOUT: {
+    http: 504,
+    retriable: true,
+    when: "a command got no answer within its budget, or the run went over `timeoutMs`",
+  },
+  WAIT_TIMEOUT: {
+    http: 504,
+    retriable: true,
+    when: "`wait`: the condition was not reached within `--timeout`",
+  },
+} as const satisfies Record<string, { http: number; retriable: boolean; when: string }>;
 
 export type ErrorCode = keyof typeof ERRORS;
 
