@@ -2,8 +2,8 @@
 // attachment already receives (BASE_EVENTS). No client polling.
 //
 // After an action: wait up to navGraceMs for a main-frame navigation to start; if
-// one started, wait for its load; then wait until no request has been in flight
-// for quietMs. All of it within capMs; running out is a fact (`quiet: false`),
+// one started, wait for its load; then wait until neither the load nor any
+// request has been going for quietMs. All of it within capMs; running out is a fact (`quiet: false`),
 // not a failure. These are browser-process events, so a throttled background
 // tab cannot stall it.
 //
@@ -85,16 +85,21 @@ export interface SettleOpts {
 export class PageWatch {
   readonly pulse = new Pulse();
   readonly net = new NetTracker();
-  /** When observation began: no request from before it can be known from events. */
-  readonly since = Date.now();
   /**
-   * The earliest moment the page can be known quiet from: `since`, or earlier
-   * when the page's own resource timing says its last request ended before
-   * the attach (seed).
+   * The earliest moment the page is known quiet from. Requests that start
+   * before Network.enable takes effect pass unseen, so it is never earlier than
+   * the attach setup's answer (seed), unless the page's own resource timing says
+   * when its last request ended.
    */
-  quietFrom = this.since;
+  quietFrom = Date.now();
   mainFrame: string | null = null;
   loading = false;
+  /**
+   * When the main frame's load last ended. A load is not quiet, so a quiet
+   * window never begins before it: an attach that lands after the document's
+   * own request saw no request at all, only the load ending.
+   */
+  loadEnded = 0;
   /** Main-frame navigations: started, committed, within the document. */
   starts = 0;
   commits = 0;
@@ -110,7 +115,9 @@ export class PageWatch {
    * is "complete", until the URL it was opened with commits: that blank document
    * counts as loading while Chrome reports the tab loading. A loaded page whose
    * last request ended before the attach was already quiet then, so `wait
-   * --idle` need not wait out a quiet window that began before it looked.
+   * --idle` need not wait out a quiet window that began before it looked. The
+   * quiet window starts no earlier than that last request: dating it from the
+   * attach's start would count a slow attach round trip as quiet.
    */
   seed(
     root: { id?: string; url?: string } | undefined,
@@ -119,12 +126,13 @@ export class PageWatch {
   ): void {
     if (root?.id) this.mainFrame = root.id;
     if (root?.url && !this.url) this.url = root.url;
+    const now = Date.now();
+    this.quietFrom = now;
     if (!Array.isArray(loadState) || typeof loadState[0] !== "string") return;
     const initial = !root?.url || root.url === "about:blank";
     this.loading = loadState[0] !== "complete" || (tabLoading && initial);
     const ago = loadState[1];
-    if (!this.loading && typeof ago === "number" && ago >= 0)
-      this.quietFrom = Math.min(this.since, Date.now() - ago);
+    if (!this.loading && typeof ago === "number" && ago >= 0) this.quietFrom = now - ago;
   }
 
   fold(method: string, p: any, sessionId?: string): void {
@@ -163,10 +171,10 @@ export class PageWatch {
         this.contentLoaded++;
         return;
       case "Page.loadEventFired":
-        this.loading = false;
+        this.loaded();
         return;
       case "Page.frameStoppedLoading":
-        if (this.isMain(p.frameId)) this.loading = false;
+        if (this.isMain(p.frameId)) this.loaded();
         return;
       case "Page.javascriptDialogOpening":
         this.dialog = {
@@ -179,6 +187,11 @@ export class PageWatch {
         this.dialog = null;
         return;
     }
+  }
+
+  private loaded(): void {
+    if (this.loading) this.loadEnded = Date.now();
+    this.loading = false;
   }
 
   mark(): Mark {
@@ -211,7 +224,7 @@ async function settle(
     const now = Date.now();
     const started = w.starts > mark.starts || w.commits > mark.commits || w.sameDoc > mark.sameDoc;
     const graceEnd = started ? 0 : t0 + o.graceMs;
-    const quietAt = Math.max(w.net.lastActivity, o.quietFrom) + o.quietMs;
+    const quietAt = Math.max(w.net.lastActivity, w.loadEnded, o.quietFrom) + o.quietMs;
     const busy = w.loading || w.net.busySince(o.countFrom);
     if (w.dialog) break;
     if (!busy && now >= graceEnd && now >= quietAt) break;

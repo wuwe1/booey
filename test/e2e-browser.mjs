@@ -444,8 +444,11 @@ try {
       }, 40);
     } else if (url.pathname === "/poll.html") {
       res.writeHead(200, { "content-type": "text/html" });
+      // Back to back from the parse on, with no timer: a setInterval's first tick
+      // after the load is due 60ms in, and a busy fresh renderer can push it past
+      // the 100ms quiet window, so that page was idle for real.
       res.end(
-        `<title>poll</title><script>setInterval(() => fetch("/api/reviews?page=9"), 60)</script>`,
+        `<title>poll</title><script>(async () => { for (;;) await fetch("/api/reviews?page=9"); })()</script>`,
       );
     } else if (url.pathname === "/nav.html") {
       res.writeHead(200, { "content-type": "text/html" });
