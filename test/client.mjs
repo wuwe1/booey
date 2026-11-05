@@ -265,6 +265,13 @@ try {
   const opened = await b.open("https://example.com/probe");
   chk("open() returns the new tab, loaded", opened.info.url, "https://example.com/probe");
   chk("tab(/re/) finds the open one", (await b.tab(/example\.com\/probe/)).handle, opened.handle);
+  chk("an opened tab starts in the background", opened.info.active, false);
+  await opened.activate();
+  chk(
+    "activate() selects it: tabs() and the tab's info agree",
+    `${(await b.tabs()).find((t) => t.tab === opened.handle)?.active} ${opened.info.active}`,
+    "true true",
+  );
   const viaOpen = await b.tab(/example\.com\/elsewhere/, { open: "https://example.com/elsewhere" });
   chk(
     "tab(/re/, {open}) opens a tab when none matches",

@@ -834,6 +834,10 @@ export class Browser {
    * push. Chrome does not order that push against this answer, so a caller's
    * next command could otherwise still find the tab attached.
    */
+  async activateTab(tab: Tab, focus: boolean): Promise<void> {
+    this.track((await this.call({ type: "tabs.activate", tab: tab.id, focus })).tab);
+  }
+
   async closeTab(tab: Tab): Promise<void> {
     await this.call({ type: "tabs.close", tab: tab.id });
     this.forget(tab.id, `tab ${tab.id} closed`);

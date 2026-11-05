@@ -1092,8 +1092,33 @@ try {
     (await sendA(1002, "Test.objects", {})).body.result.live,
     0,
   );
+  const frameUrl = async (script) => {
+    const r = await jpost("/run", { browser: "shopee-A", tab: 1002, script });
+    return r.body.steps?.[0]?.result?.result?.frameTree?.frame?.url ?? `${r.status} ${r.body.code}`;
+  };
+  chk(
+    "cdp --frame f1 goes to the out-of-process frame's session",
+    await frameUrl("cdp --frame f1 Page.getFrameTree"),
+    "https://example.com/",
+  );
+  chk(
+    "...and without --frame to the tab's own",
+    await frameUrl("cdp Page.getFrameTree"),
+    "https://seller.shopee.tw/portal/product/list",
+  );
+  chk(
+    "cdp --frame of a frame never seen is 404 NOT_FOUND",
+    await frameUrl("cdp --frame f9 Page.getFrameTree"),
+    "404 NOT_FOUND",
+  );
+
   await sendA(1002, "Test.detachSession", {});
   await wait(100);
+  chk(
+    "cdp --frame of a frame whose session detached is 404 NOT_FOUND",
+    await frameUrl("cdp --frame f1 Page.getFrameTree"),
+    "404 NOT_FOUND",
+  );
   chk(
     "a frame whose session detached (Target.detachedFromTarget) leaves the snapshot",
     (await snapA(1002)).includes("f1:"),
@@ -1119,6 +1144,23 @@ try {
   const newTab = opened.body.tab;
   chk("open answers the new tab", newTab.url, "https://example.com/new");
   chk("opened tab appears in tabs", (await handlesA()).includes(newTab.tab), true);
+  chk("an opened tab is not its window's active tab", newTab.active, false);
+  const activated = await jpost("/run", { browser: "shopee-A", script: `activate ${newTab.tab}` });
+  chk("activate answers the tab, now active", activated.body.steps?.[0]?.result?.tab?.active, true);
+  const activeLines = (await jpost("/run", { browser: "shopee-A", script: "tabs" })).body.text
+    .split("\n")
+    .filter((l) => l.includes("*active"));
+  chk(
+    "tabs then shows only the activated tab as active",
+    activeLines.map((l) => l.trim().split(" ")[0]).join(","),
+    newTab.tab,
+  );
+  const reactivated = await jpost("/run", { tab: hA, script: "activate\nget title" });
+  chk(
+    "activate with no handle selects the current tab and keeps it current",
+    `${reactivated.status} ${(await tabsOf("shopee-A")).find((t) => t.tab === hA)?.active}`,
+    "200 true",
+  );
 
   const wedged = cdp(undefined, newTab.tab, "Test.noReply");
   await wait(20);

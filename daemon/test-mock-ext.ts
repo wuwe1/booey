@@ -104,8 +104,15 @@ const FAKE_TABS: WireTab[] = [
     url: "https://seller.shopee.tw/portal/product/list",
     title: `${LABEL || ID} 賣場`,
     status: "complete",
+    active: true,
   },
-  { tab: tid(1002), url: "chrome://newtab/", title: "New Tab", status: "complete" },
+  {
+    tab: tid(1002),
+    url: "chrome://newtab/",
+    title: "New Tab",
+    status: "complete",
+    active: false,
+  },
 ];
 
 /** Chrome's side: the tabs this extension holds a debugger session on. Survives a worker restart. */
@@ -624,6 +631,7 @@ const FRESH_ONLY_TAB: WireTab = {
   url: "mock://fresh-only",
   title: "only via tabs.list",
   status: "complete",
+  active: false,
 };
 /** tabId → the filter `attach` installed, run the way the real ext runs it. */
 const filters = new Map<number, WireFilter>();
@@ -1050,6 +1058,7 @@ const COMMANDS: WireHandlers = {
       url: m.url,
       title: `mock ${m.url}`,
       status: "complete",
+      active: false,
     };
     FAKE_TABS.push(tab);
     send({ type: "tabs", tabs: FAKE_TABS });
@@ -1069,7 +1078,12 @@ const COMMANDS: WireHandlers = {
     }
     return {};
   },
-  "tabs.activate": async (m) => ({ tab: tabById(m.tab) }),
+  "tabs.activate": async (m) => {
+    const tab = tabById(m.tab);
+    for (const t of FAKE_TABS) t.active = t === tab;
+    setTimeout(() => send({ type: "tabs", tabs: FAKE_TABS }), 150);
+    return { tab };
+  },
   attach: async (m) => {
     if (devtools.delete(m.tab))
       throw new Error(`Another debugger is already attached to the tab with id: ${m.tab}.`);

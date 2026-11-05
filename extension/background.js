@@ -244,6 +244,7 @@ function tabInfo(t) {
     url: t.url || "",
     title: t.title || "",
     status: t.status === "loading" ? "loading" : t.status === "unloaded" ? "unloaded" : "complete",
+    active: t.active === true,
   };
 }
 
@@ -516,6 +517,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 chrome.tabs.onCreated.addListener(pushTabsChanged);
 chrome.tabs.onRemoved.addListener(pushTabsChanged);
+chrome.tabs.onActivated.addListener(pushTabsChanged);
 chrome.tabs.onUpdated.addListener((_id, changeInfo) => {
   if (changeInfo.url || changeInfo.title || changeInfo.status) pushTabsChanged();
 });

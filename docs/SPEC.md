@@ -226,7 +226,7 @@ decisions.
 
 ```js
 { type: "hello", version: 8, browser: "<browserId>", label: "<string>",
-  tabs: [{ tab, url, title, status }, ...],          // status: "loading" | "complete" | "unloaded"
+  tabs: [{ tab, url, title, status, active }, ...],  // status: "loading" | "complete" | "unloaded"
   attached: [{ tab, filter: { exact, wild } | null }, ...] }
 ```
 
@@ -257,7 +257,7 @@ wait for nothing.
 { id, type: "cdp",    tab, method, params?, session? }   // forward any CDP command
 { id, type: "attach", tab, filter: { exact: [method], wild: [domain] }, setup: [{ method, params?, session? }] }
 { id, type: "detach", tab }
-{ id, type: "tabs.list" }                    // → { tabs: [{ tab, url, title }] }
+{ id, type: "tabs.list" }                    // → { tabs: [{ tab, url, title, status, active }] }
 { id, type: "tabs.open",     url }           // → { tab }
 { id, type: "tabs.close",    tab }           // → {}
 { id, type: "tabs.activate", tab, focus }    // → { tab }
@@ -376,7 +376,7 @@ POST /act      {browser?, tab, actions:[{ref?, method, args?, elementHash?, fing
 ```
 
 Every other capability is a `/run` command: tab operations are `tabs`, `tab`,
-`open` and `close`; raw CDP is the `cdp` step; extra events are the `events`
+`open`, `activate` and `close`; raw CDP is the `cdp` step; extra events are the `events`
 step; a screenshot is `shot`. Any other path is 404 `NOT_FOUND`.
 
 **Tabs.** `tab` is a handle (`t7`), or Chrome's tab id in the selected
@@ -406,8 +406,11 @@ attachment.
   once: its handle, its attachment, and all its state. It does not wait for the
   `detached` push. A command queued or in flight on that tab fails with
   `UNKNOWN_TAB`, and so does the next command to it.
-
-The wire also has `tabs.activate`; no command sends it.
+- `activate [t7] [--focus]` selects the tab in its window (`tabs.activate`) and
+  makes it the script's current tab. Only `--focus` raises the window, because
+  that takes OS focus from the person who uses the browser. A tab's `active` (in
+  `tabs` output, `*active`) is Chrome's: the selected tab of its window, so a
+  browser with two windows has two.
 
 ## /run
 
@@ -427,7 +430,8 @@ against one browser session. `steps` is the same command list already parsed
 unquoted token that starts with `#` ends the line). Arguments split on spaces;
 `"double quotes"` group, with `\"` and `\\` escapes. Flags are `--name value` or
 `--name`; an unknown flag is an error. `eval <js>` and `cdp <Method> [json]` take
-the rest of the line verbatim. The whole script is parsed, and every tab-scoped
+the rest of the line verbatim, so their flags come first (`cdp --frame f1
+Runtime.evaluate {...}`). The whole script is parsed, and every tab-scoped
 step checked for a current tab, before anything is sent: a problem is 400
 `BAD_SCRIPT` with `errors: [{line, col, message}]`, and nothing runs.
 
@@ -436,7 +440,7 @@ step checked for a current tab, before anything is sent: a problem is 400
 clears it. It lives in the script. The daemon holds no current tab between
 scripts.
 
-**Commands** (this daemon): `browsers`, `tabs`, `tab`, `open`, `close`, `goto`,
+**Commands** (this daemon): `browsers`, `tabs`, `tab`, `open`, `activate`, `close`, `goto`,
 `back`, `forward`, `reload`, `snap`, `find`, `get text|value|html|attr|url|title`,
 `click`, `hover`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `scroll`,
 `dialog accept|dismiss`, `wait`, `net`, `eval`, `shot`, `events +sel -sel`,
@@ -529,7 +533,10 @@ true, waitForDebuggerOnStart: false}`), then a command addressed to the session
 it announces (`Target.attachedToTarget` carries the `sessionId`):
 `DOM.getDocument` with that `sessionId` answers the iframe's own document, and
 only that. The daemon does this itself: snapshots, refs (`f1e33`) and input reach
-into these frames. The `cdp` step addresses the tab's own session only.
+into these frames. The `cdp` step addresses the tab's own session, or with
+`--frame f1` (`frame: 1` in a JSON step) the session of the out-of-process frame
+whose refs are `f1eNNN`. The ordinal comes from a snapshot; a frame no capture
+saw, or one whose session has since detached, is 404 `NOT_FOUND`.
 
 `chrome.debugger.sendCommand` takes a `DebuggerSession` (Chrome 125+), so it
 honours the `sessionId` and does not ignore it. A bogus one answers

@@ -198,12 +198,13 @@ dist/               build output, gitignored, publish only
   A condition not met in time is 504 `WAIT_TIMEOUT`; `TIMEOUT` stays "a command
   got no answer".
 - **Tab operations use `chrome.tabs`, not the debugger.** The `open`, `close`,
-  `tabs` and `tab /re/ --open` steps send `tabs.*` wire commands; a new one is a
+  `activate`, `tabs` and `tab /re/ --open` steps send `tabs.*` wire commands; a new one is a
   command in `wire.ts` and a handler in the extension's `COMMANDS` table (the
   types force both). The `tabs.*` wire commands run on the browser lane even when
   they name a tab, so a close never waits behind a hung command in that tab. A
   successful close forgets the tab at once (`Browser.forget`) and does not wait
-  for the `detached` push. The wire still has `tabs.activate`; no step sends it.
+  for the `detached` push. `activate` raises the window only with `--focus`
+  (that takes the person's OS focus).
 - **Chrome's error text is read once, in the extension.** `classifyChromeError`
   turns it into an `ExtErr` kind next to the API that raised it (`No tab with id`
   and `No tab with given id` → `no_tab`, attach's `already attached` →
@@ -675,7 +676,8 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   daemon shifts them by the host's box.
 - **A tab attachment does not reach into out-of-process iframes.** Anything
   cross-site (payments, embedded logins, ad slots) needs
-  `Target.setAutoAttach{flatten:true}` and a `sessionId` on the command. Key
+  `Target.setAutoAttach{flatten:true}` and a `sessionId` on the command. The
+  daemon does both; raw CDP reaches such a frame with `cdp --frame f1`. Key
   long-lived state on `targetId`, not `sessionId`; the sessionId changes on
   reattach.
 - **`Runtime.evaluate` through `chrome.debugger` bypasses page CSP.** That is the

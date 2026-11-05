@@ -33,6 +33,7 @@ export type Step =
   | { cmd: "tab"; tab?: TabHandle; url?: string; open?: string; browser?: string }
   | { cmd: "open"; url: string; browser?: string; wait?: false }
   | { cmd: "close"; tab?: TabHandle }
+  | { cmd: "activate"; tab?: TabHandle; focus?: boolean }
   | ({ cmd: "goto"; url: string } & SettleFlags)
   | ({ cmd: "back" } & SettleFlags)
   | ({ cmd: "forward" } & SettleFlags)
@@ -62,7 +63,8 @@ export type Step =
   | { cmd: "eval"; js: string; max?: number }
   | { cmd: "shot"; ref?: Ref; full?: boolean; out?: string }
   | { cmd: "events"; add?: string[]; remove?: string[] }
-  | { cmd: "cdp"; method: string; params?: Record<string, unknown> }
+  /** `frame`: the n of an out-of-process frame's refs (`f1e33` → 1); the command goes to its session. */
+  | { cmd: "cdp"; method: string; params?: Record<string, unknown>; frame?: number }
   | { cmd: "detach" };
 
 export type StepCmd = Step["cmd"];
@@ -85,6 +87,8 @@ export interface TabSummary {
   url: string;
   title: string;
   status: "loading" | "complete" | "unloaded";
+  /** The selected tab of its window. */
+  active: boolean;
   attached: boolean;
 }
 
@@ -117,6 +121,7 @@ export interface StepResults {
   tab: { tab: TabSummary; opened: boolean; loadMs?: number | null };
   open: { tab: TabSummary; loadMs: number | null };
   close: { closed: TabHandle };
+  activate: { tab: TabSummary };
   goto: ActReceipt;
   back: ActReceipt;
   forward: ActReceipt;

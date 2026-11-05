@@ -70,6 +70,7 @@ export function summary(tab: Tab): TabSummary {
     url: tab.info.url,
     title: tab.info.title,
     status: tab.info.status,
+    active: tab.info.active,
     attached: tab.attachment !== null,
   };
 }
@@ -560,7 +561,7 @@ async function openTab(
 }
 
 function tabLine(t: TabSummary): string {
-  return `${t.tab} ${t.browser} ${t.url} ${q(t.title)}${t.attached ? " *attached" : ""}`;
+  return `${t.tab} ${t.browser} ${t.url} ${q(t.title)}${t.active ? " *active" : ""}${t.attached ? " *attached" : ""}`;
 }
 
 async function tabsOf(ctx: Ctx, browser: string | undefined): Promise<Tab[]> {
@@ -629,6 +630,13 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
     ctx.touched.delete(tab);
     if (ctx.current === tab) ctx.current = null;
     return { result: { closed: tab.handle }, note: tab.handle };
+  },
+  async activate(ctx, s) {
+    const tab = s.tab ? handleOf(ctx, s.tab) : use(ctx);
+    await tab.browser.activateTab(tab, s.focus === true);
+    ctx.current = tab;
+    ctx.touched.add(tab);
+    return { result: { tab: summary(tab) }, note: tabLine(summary(tab)) };
   },
   goto: (ctx, s) =>
     act(ctx, s, async (cdp) => {
@@ -856,7 +864,22 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
     };
   },
   async cdp(ctx, s) {
-    const result = await use(ctx).cdp(s.method, s.params ?? {}, { lease: ctx.lease });
+    const tab = use(ctx);
+    let sessionId: string | undefined;
+    if (s.frame !== undefined) {
+      await tab.ready();
+      const targetId = tab.refs.frameTarget(s.frame);
+      sessionId = (targetId && tab.sessionOf(targetId)) || undefined;
+      if (!sessionId)
+        throw new BooeyError(
+          "NOT_FOUND",
+          `f${s.frame} is not an out-of-process frame of this tab now; take a snapshot`,
+        );
+    }
+    const result = await tab.cdp(s.method, s.params ?? {}, {
+      lease: ctx.lease,
+      ...(sessionId ? { sessionId } : {}),
+    });
     const json = JSON.stringify(result) ?? "undefined";
     const { text } = capped(json, READ_MAX);
     return { result: { result }, ...shown(text) };

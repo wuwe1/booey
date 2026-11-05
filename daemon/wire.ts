@@ -23,6 +23,8 @@ export interface WireTab {
   title: string;
   /** chrome.tabs status; `unloaded` is a discarded tab. */
   status: "loading" | "complete" | "unloaded";
+  /** The selected tab of its window (one per window). */
+  active: boolean;
 }
 
 /**

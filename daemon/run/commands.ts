@@ -157,6 +157,15 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     args: [{ name: "tab", kind: "handle", optional: true }],
     needsTab: (s) => !s.tab,
   },
+  activate: {
+    usage: "activate [t7] [--focus]",
+    summary:
+      "select a tab in its window (the current one when omitted); it becomes current; --focus also raises the window",
+    examples: ["activate", "activate t7 --focus"],
+    args: [{ name: "tab", kind: "handle", optional: true }],
+    flags: { focus: "bool" },
+    needsTab: (s) => !s.tab,
+  },
   goto: {
     usage: "goto <url>",
     summary: "navigate the current tab and wait for the load",
@@ -456,17 +465,27 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     }),
   },
   cdp: {
-    usage: "cdp <Domain.method> [json]",
-    summary: "raw CDP on the tab (escape hatch); the rest of the line is the params",
-    examples: ["cdp Page.getNavigationHistory", 'cdp Runtime.evaluate {"expression":"1+1"}'],
+    usage: "cdp [--frame f1] <Domain.method> [json]",
+    summary:
+      "raw CDP on the tab (escape hatch), or in out-of-process frame f1's session; the rest of the line is the params",
+    examples: [
+      "cdp Page.getNavigationHistory",
+      'cdp Runtime.evaluate {"expression":"1+1"}',
+      'cdp --frame f1 Runtime.evaluate {"expression":"location.href"}',
+    ],
     args: [
       { name: "method", kind: "string" },
       { name: "params", kind: "rest", optional: true },
     ],
-    toStep: ({ method, params }) => {
+    flags: { frame: "string" },
+    toStep: ({ method, params, frame }) => {
       if (!/^[A-Za-z]+\.[A-Za-z]+$/.test(String(method)))
         throw new SpecError(`want Domain.method, got ${String(method)}`, "method");
-      if (params === undefined) return { method: method as string };
+      const at = frame === undefined ? null : /^f([1-9]\d*)$/.exec(String(frame));
+      if (frame !== undefined && !at)
+        throw new SpecError(`--frame wants a frame like f1, got ${String(frame)}`, "frame");
+      const where = at ? { frame: Number(at[1]) } : {};
+      if (params === undefined) return { method: method as string, ...where };
       let parsed: unknown;
       try {
         parsed = JSON.parse(params as string);
@@ -475,11 +494,12 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
         throw new SpecError("params must be a JSON object", "params");
-      return { method: method as string, params: parsed as Record<string, unknown> };
+      return { method: method as string, params: parsed as Record<string, unknown>, ...where };
     },
     toRaw: (s) => ({
       method: s.method,
       params: s.params === undefined ? undefined : JSON.stringify(s.params),
+      frame: s.frame === undefined ? undefined : `f${s.frame}`,
     }),
   },
   detach: {

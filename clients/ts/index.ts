@@ -282,6 +282,8 @@ export interface BooeyTab {
   run(script: string | Step[]): Promise<RunResult>;
   /** One step on this tab; resolves with its typed result, throws BooeyError when it fails. */
   do<S extends Step>(step: S): Promise<ResultOf<S>>;
+  /** Select this tab in its window; `focus` also raises the window (takes OS focus). */
+  activate(opts?: { focus?: boolean }): Promise<TabSummary>;
   snap(opts?: {
     ref?: string;
     max?: number;
@@ -409,6 +411,10 @@ class Tab implements BooeyTab {
     const s = r.steps[0];
     if (s && "ok" in s && s.ok) return s.result as ResultOf<S>;
     throw stepError(r);
+  }
+
+  async activate(opts: { focus?: boolean } = {}) {
+    return (await this.do({ cmd: "activate", ...(opts.focus ? { focus: true } : {}) })).tab;
   }
 
   snap(opts: Parameters<BooeyTab["snap"]>[0] = {}) {

@@ -76,6 +76,12 @@ export class RefTable {
     return n;
   }
 
+  /** The out-of-process frame with ordinal `n` (its targetId), if a capture ever saw it. */
+  frameTarget(n: number): string | undefined {
+    for (const [targetId, ordinal] of this.ordinals) if (ordinal === n) return targetId;
+    return undefined;
+  }
+
   frameNavigated(frameId: string, loaderId: string): void {
     this.frames.set(frameId, loaderId);
   }
@@ -190,7 +196,7 @@ export class RefTable {
     if (this.frames.get(entry.frameId) !== entry.loaderId) throw stale();
     if (entry.frame === 0)
       return { ref, node: entry.node, session: null, oopif: null, id: entry.id };
-    const targetId = [...this.ordinals].find(([, n]) => n === entry.frame)?.[0];
+    const targetId = this.frameTarget(entry.frame);
     const session = targetId ? sessionOf(targetId) : null;
     if (!targetId || !session) throw stale();
     return { ref, node: entry.node, session, oopif: targetId, id: entry.id };

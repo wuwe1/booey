@@ -374,6 +374,25 @@ try {
     chromeId(bg),
   );
   ok("the opened tab is not its window's active tab", active === false, String(active));
+  ok(
+    "...and tabs says so",
+    (await b.tabs()).find((t) => t.tab === bg.handle)?.active === false,
+    JSON.stringify(await b.tabs()),
+  );
+  const shownActive = await bg.activate();
+  const nowActive = await extWorker()?.evaluate(
+    async (id) => (await chrome.tabs.get(id)).active,
+    chromeId(bg),
+  );
+  const listed = await b.tabs();
+  ok(
+    "activate selects the tab in Chrome, and tabs shows it as the only active one in its window",
+    shownActive.active === true &&
+      nowActive === true &&
+      listed.find((t) => t.tab === bg.handle)?.active === true &&
+      listed.find((t) => t.tab === l3.handle)?.active === false,
+    JSON.stringify({ shownActive, nowActive, listed }),
+  );
   const [goRef] = refOf((await bg.snap()).text, "button", "Go");
   await act(bg, [{ ref: goRef, method: "click" }]);
   ok(
@@ -386,9 +405,9 @@ try {
   // /run on real Chromium: open the bench shop page, snap, click a ref, settle, read.
   const fixtures = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
-    if (url.pathname === "/shop.html") {
+    if (["/shop.html", "/oopif.html", "/oopif-frame.html"].includes(url.pathname)) {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-      res.end(readFileSync(join(ROOT, "test/fixtures/bench/shop.html")));
+      res.end(readFileSync(join(ROOT, "test/fixtures/bench", url.pathname)));
     } else if (url.pathname === "/api/reviews") {
       const n = Number(url.searchParams.get("page"));
       setTimeout(() => {
@@ -653,6 +672,35 @@ try {
     );
     await runReq({ tab: poll.body.tab?.tab, script: "close" });
     await runReq({ tab: shopTab, script: "close" });
+
+    // bench S8's fixture: the frame comes from localhost inside a 127.0.0.1 page,
+    // another site, so Chrome runs it in its own renderer.
+    const oopif = await b.open(`${site}/oopif.html`);
+    const framed = await until(async () => {
+      const t = (await oopif.snap()).text;
+      return /f1e\d+ button "Send feedback"/.test(t) ? t : null;
+    });
+    ok("the cross-site frame's button gets an f1 ref", !!framed, framed ?? "");
+    const inFrame = (expression) =>
+      oopif.do({ cmd: "cdp", frame: 1, method: "Runtime.evaluate", params: { expression } });
+    const where = await inFrame("location.href");
+    ok(
+      "cdp --frame f1 evaluates in the out-of-process frame",
+      where.result?.result?.value ===
+        `http://localhost:${fixtures.address().port}/oopif-frame.html`,
+      JSON.stringify(where),
+    );
+    const sendRef = refIn(framed ?? "", /(f1e\d+) button "Send feedback"/);
+    await oopif.do({ cmd: "click", ref: sendRef });
+    const counted = await oopif.run(
+      'cdp --frame f1 Runtime.evaluate {"expression":"window.clicks"}',
+    );
+    ok(
+      "...where a frame-ref click landed (script form)",
+      counted.steps[0]?.result?.result?.result?.value === 1,
+      counted.text,
+    );
+    await oopif.do({ cmd: "close" });
   } finally {
     fixtures.close();
   }
