@@ -794,7 +794,22 @@ try {
     lines[3],
     '✓ click e12 --no-settle  button "fetch"  dispatched',
   );
+  chk(
+    `a click that requested no navigation pays no 150ms grace (${settled.body.steps[1].result.settle.ms}ms)`,
+    settled.body.steps[1].result.settle.ms < 150,
+    true,
+  );
   await wait(150);
+  // Its Page.frameRequestedNavigation arrives only ahead of the tab's next
+  // answer (the barrier's), and the navigation starts 120ms in: past the quiet
+  // window, so only the barrier tells settle to wait for it.
+  const slowNav = await run("snap\nclick e14");
+  chkc(
+    "a click whose navigation starts 120ms later: navigated →, seen through the barrier",
+    slowNav.body.text.split("\n").find((l) => l.startsWith("✓ click e14")) ?? slowNav.body.text,
+    "navigated →",
+  );
+  await wait(100);
   await sendA(1001, "Test.page", { name: "base" });
 
   // The lease: a run holds its tab; another run's action waits, its reads do not.
@@ -1413,7 +1428,8 @@ try {
 
   console.log(`\n===== RESULT PASS=${pass} FAIL=${fail} =====`);
 } catch (e) {
-  console.log("HARNESS ERROR:", e.message);
+  // fetch says only "fetch failed"; the reason (reset, refused) is its cause.
+  console.log("HARNESS ERROR:", e.message, e.cause ?? "");
   fail++;
 } finally {
   cleanup();

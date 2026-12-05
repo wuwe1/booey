@@ -184,13 +184,15 @@ function outcome(r: ActReceipt): string {
 }
 
 /**
- * An input step: resolve the ref, mark, dispatch, settle. A dialog the input
- * opens ends the dispatch: Chrome answers that input only once the dialog closes.
+ * An input step: resolve the ref, mark, dispatch, barrier, settle. A dialog the
+ * input opens ends the dispatch: Chrome answers that input only once the dialog
+ * closes. `expectNav`: the step navigates by itself (goto, back, forward, reload).
  */
 async function act(
   ctx: Ctx,
   s: SettleFlags & { ref?: string },
   perform: (cdp: CdpCall, el: ResolvedRef | null) => Promise<void>,
+  expectNav = false,
 ): Promise<Done<ActReceipt>> {
   const tab = use(ctx);
   await tab.ready();
@@ -210,11 +212,17 @@ async function act(
   } finally {
     stop.done = true;
   }
+  // The input's answer can arrive before the Page.frameRequestedNavigation its
+  // handler caused (Chromium; Playwright's inputActionEpilogue). One more
+  // renderer round trip on the session lines them up, so settle knows whether
+  // a navigation was asked for and skips the grace when none was. Skipped
+  // under a dialog, which holds Page.enable until it closes.
+  if (settles && !w.dialog) await cdpOf(tab, ctx.lease)("Page.enable", {}).catch(() => {});
   const settle = settles
     ? await settleAfter(
         w,
         mark,
-        { ...SETTLE, capMs: typeof s.settle === "number" ? s.settle : SETTLE.capMs },
+        { ...SETTLE, capMs: typeof s.settle === "number" ? s.settle : SETTLE.capMs, expectNav },
         ctx.signal,
       )
     : null;
@@ -637,13 +645,18 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
     return { result: { tab: summary(tab) }, note: tabLine(summary(tab)) };
   },
   goto: (ctx, s) =>
-    act(ctx, s, async (cdp) => {
-      const r = await cdp("Page.navigate", { url: s.url });
-      if (r?.errorText) throw new BooeyError("NAV_FAILED", `${s.url}: ${r.errorText}`);
-    }),
-  back: (ctx, s) => act(ctx, s, (cdp) => history(cdp, -1)),
-  forward: (ctx, s) => act(ctx, s, (cdp) => history(cdp, 1)),
-  reload: (ctx, s) => act(ctx, s, async (cdp) => void (await cdp("Page.reload", {}))),
+    act(
+      ctx,
+      s,
+      async (cdp) => {
+        const r = await cdp("Page.navigate", { url: s.url });
+        if (r?.errorText) throw new BooeyError("NAV_FAILED", `${s.url}: ${r.errorText}`);
+      },
+      true,
+    ),
+  back: (ctx, s) => act(ctx, s, (cdp) => history(cdp, -1), true),
+  forward: (ctx, s) => act(ctx, s, (cdp) => history(cdp, 1), true),
+  reload: (ctx, s) => act(ctx, s, async (cdp) => void (await cdp("Page.reload", {})), true),
   async snap(ctx, s) {
     const snap = await use(ctx).snapshot({
       ...(s.ref ? { scope: s.ref } : {}),

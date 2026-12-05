@@ -1,9 +1,11 @@
 // settle — what an action did to the page, decided daemon-side from events the
 // attachment already receives (BASE_EVENTS). No client polling.
 //
-// After an action: wait up to navGraceMs for a main-frame navigation to start; if
-// one started, wait for its load; then wait until neither the load nor any
-// request has been going for quietMs. All of it within capMs; running out is a fact (`quiet: false`),
+// After an action: if the action asked for a navigation (goto, back, reload) or
+// the page requested one (Page.frameRequestedNavigation, seen by the barrier the
+// action sends after its input), wait up to navGraceMs for it to start; if one
+// started, wait for its load; then wait until neither the load nor any request
+// has been going for quietMs. An action that requested none pays no grace. All of it within capMs; running out is a fact (`quiet: false`),
 // not a failure. These are browser-process events, so a throttled background
 // tab cannot stall it.
 //
@@ -53,6 +55,7 @@ export function dialogOpenError(what: string, d: Dialog): BooeyError {
 /** Counters a settle compares against, taken before the action is dispatched. */
 export interface Mark {
   at: number;
+  requested: number;
   starts: number;
   commits: number;
   sameDoc: number;
@@ -100,6 +103,8 @@ export class PageWatch {
    * own request saw no request at all, only the load ending.
    */
   loadEnded = 0;
+  /** Main-frame navigations the page asked for in this tab (Page.frameRequestedNavigation). */
+  requested = 0;
   /** Main-frame navigations: started, committed, within the document. */
   starts = 0;
   commits = 0;
@@ -148,6 +153,11 @@ export class PageWatch {
 
   private foldPage(method: string, p: any): void {
     switch (method) {
+      case "Page.frameRequestedNavigation":
+        // A new tab or a download is not this tab's navigation.
+        if (!this.isMain(p.frameId) || (p.disposition && p.disposition !== "currentTab")) return;
+        this.requested++;
+        return;
       case "Page.frameStartedLoading":
         if (!this.isMain(p.frameId)) return;
         this.loading = true;
@@ -197,6 +207,7 @@ export class PageWatch {
   mark(): Mark {
     return {
       at: Date.now(),
+      requested: this.requested,
       starts: this.starts,
       commits: this.commits,
       sameDoc: this.sameDoc,
@@ -209,12 +220,20 @@ const aborted = (signal?: AbortSignal) => signal?.aborted === true;
 
 /**
  * The one settle loop. `quietFrom` is the earliest moment the quiet window may
- * have begun; `graceMs` how long to give a navigation to start.
+ * have begun; `graceMs` how long to give a navigation to start once one is
+ * expected (`expectNav`) or the page requested one since the mark.
  */
 async function settle(
   w: PageWatch,
   mark: Mark,
-  o: { quietFrom: number; countFrom: number; graceMs: number; quietMs: number; capMs: number },
+  o: {
+    quietFrom: number;
+    countFrom: number;
+    graceMs: number;
+    expectNav: boolean;
+    quietMs: number;
+    capMs: number;
+  },
   signal?: AbortSignal,
 ): Promise<SettleReceipt> {
   const t0 = Date.now();
@@ -223,7 +242,8 @@ async function settle(
   for (;;) {
     const now = Date.now();
     const started = w.starts > mark.starts || w.commits > mark.commits || w.sameDoc > mark.sameDoc;
-    const graceEnd = started ? 0 : t0 + o.graceMs;
+    const pending = o.expectNav || w.requested > mark.requested;
+    const graceEnd = started || !pending ? 0 : t0 + o.graceMs;
     const quietAt = Math.max(w.net.lastActivity, w.loadEnded, o.quietFrom) + o.quietMs;
     const busy = w.loading || w.net.busySince(o.countFrom);
     if (w.dialog) break;
@@ -235,12 +255,17 @@ async function settle(
     const until = busy ? deadline : Math.min(deadline, Math.max(graceEnd, quietAt));
     await w.pulse.next(until - now);
   }
+  // A commit is a new document. Chrome also reports a history.pushState as a
+  // start (measured), so a start counts as a new document only when no
+  // same-document navigation explains it.
   const navigated =
-    w.commits > mark.commits || w.starts > mark.starts
+    w.commits > mark.commits
       ? { url: w.url, sameDocument: false }
       : w.sameDoc > mark.sameDoc
         ? { url: w.url, sameDocument: true }
-        : null;
+        : w.starts > mark.starts
+          ? { url: w.url, sameDocument: false }
+          : null;
   return {
     navigated,
     requests: w.net.started - mark.requests,
@@ -251,19 +276,26 @@ async function settle(
 }
 
 /**
- * After an action dispatched with `mark` taken just before it. Only requests
- * started after the mark keep it busy: a long poll the page had open before the
- * action is not the action's doing.
+ * After an action dispatched with `mark` taken just before it, and its barrier
+ * answered. Only requests started after the mark keep it busy: a long poll the
+ * page had open before the action is not the action's doing. `expectNav`: the
+ * action itself navigates (goto, back, forward, reload), so its start gets the
+ * grace even before any event says so.
  */
 export function settleAfter(
   w: PageWatch,
   mark: Mark,
-  o: SettleOpts,
+  o: SettleOpts & { expectNav: boolean },
   signal?: AbortSignal,
 ): Promise<SettleReceipt> {
   const quietFrom = Date.now();
-  const { navGraceMs: graceMs, quietMs, capMs } = o;
-  return settle(w, mark, { quietFrom, countFrom: mark.requests, graceMs, quietMs, capMs }, signal);
+  const { navGraceMs: graceMs, quietMs, capMs, expectNav } = o;
+  return settle(
+    w,
+    mark,
+    { quietFrom, countFrom: mark.requests, graceMs, expectNav, quietMs, capMs },
+    signal,
+  );
 }
 
 /**
@@ -277,7 +309,12 @@ export function waitIdle(
   o: { quietMs: number; capMs: number },
   signal?: AbortSignal,
 ): Promise<SettleReceipt> {
-  return settle(w, w.mark(), { quietFrom: w.quietFrom, countFrom: 0, graceMs: 0, ...o }, signal);
+  return settle(
+    w,
+    w.mark(),
+    { quietFrom: w.quietFrom, countFrom: 0, graceMs: 0, expectNav: false, ...o },
+    signal,
+  );
 }
 
 /** Until the main frame's load ended (or capMs). Whether it did. */

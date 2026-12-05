@@ -448,7 +448,12 @@ try {
       res.writeHead(200, { "content-type": "text/html" });
       res.end(
         `<title>nav</title><a id=go href="/shop.html">To the shop</a>` +
-          `<button id=al onclick="alert('hi there');this.textContent='alerted'">Alert</button>`,
+          `<button id=al onclick="alert('hi there');this.textContent='alerted'">Alert</button>` +
+          `<form action="/shop.html"><button>Form GET</button></form>` +
+          `<form method=post action="/shop.html"><button>Form POST</button></form>` +
+          `<button onclick="location.href='/shop.html'">Assign location</button>` +
+          `<button onclick="history.pushState({}, '', '#pushed')">Push state</button>` +
+          `<button>Plain</button>`,
       );
     } else {
       res.writeHead(204);
@@ -526,6 +531,40 @@ try {
         followed.body.text?.includes(`${site}/shop.html`),
       followed.body.text,
     );
+    // Settle gives a navigation its 150ms to start only when the page requested
+    // one (Page.frameRequestedNavigation). That event can trail the input's
+    // answer; the Page.enable barrier after the input must bring it in first,
+    // through chrome.debugger, the extension and the WS. Every way a click
+    // navigates still says so, and a click that navigates nowhere does not wait.
+    for (const [button, want] of [
+      ["Form GET", `navigated → ${site}/shop.html?`],
+      ["Form POST", `navigated → ${site}/shop.html`],
+      ["Assign location", `navigated → ${site}/shop.html`],
+      ["Push state", `navigated in page → ${site}/nav.html#pushed`],
+    ]) {
+      const at = await runReq({ tab: shopTab, script: `goto ${site}/nav.html\nsnap` });
+      const ref = refIn(
+        at.body.steps?.[1]?.result?.text ?? "",
+        new RegExp(`(e\\d+) button "${button}"`),
+      );
+      const r = await runReq({ tab: shopTab, script: `click ${ref}` });
+      ok(
+        `run: a click on "${button}" reports ${want.split(" →")[0]}`,
+        r.body.text?.includes(want),
+        r.body.text,
+      );
+    }
+    {
+      const at = await runReq({ tab: shopTab, script: `goto ${site}/nav.html\nsnap` });
+      const ref = refIn(at.body.steps?.[1]?.result?.text ?? "", /(e\d+) button "Plain"/);
+      const r = await runReq({ tab: shopTab, script: `click ${ref}` });
+      const ms = r.body.steps?.[0]?.result?.settle?.ms;
+      ok(
+        `run: a click that navigates nowhere settles without the 150ms grace (${ms}ms)`,
+        r.body.text?.includes("quiet") && ms < 150,
+        r.body.text,
+      );
+    }
 
     const thrown = await runReq({ tab: shopTab, script: 'eval throw new Error("boom")' });
     ok(

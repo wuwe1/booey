@@ -191,9 +191,16 @@ dist/               build output, gitignored, publish only
   `PageWatch` folds base events into the main frame's load state, navigations,
   the requests in flight (`NetTracker`, numbered so a settle counts only those
   that started after its mark), and an open dialog; every event fires its
-  `Pulse`. After an action: up to 150ms for a navigation to start, its load if
-  one did, then 100ms with no request in flight, capped at 5s (`--settle ms`,
-  `--no-settle`). The receipt says what happened (`navigated →`, `+N req`,
+  `Pulse`. After an action: a `Page.enable` barrier (the input's answer can beat
+  the `Page.frameRequestedNavigation` it caused; Playwright's
+  `inputActionEpilogue`), then up to 150ms for a navigation to start only if the
+  step navigates itself (`goto`, `back`, `forward`, `reload`) or the page
+  requested one; its load if one did; then 100ms with no request in flight,
+  capped at 5s (`--settle ms`, `--no-settle`). A plain click settles in about
+  100ms. That the barrier brings the request in first, through chrome.debugger,
+  the extension and the WS, is checked on real Chromium (anchor, form GET/POST,
+  `location.href`, `pushState`); Chrome reports a `pushState` as a load start
+  too, so a commit, not a start, makes a navigation a new document. The receipt says what happened (`navigated →`, `+N req`,
   `dom changed` from a per-document MutationObserver counter, `quiet`). An open
   dialog ends the dispatch and the settle at once. A quiet window never begins
   before the last load ended (`PageWatch.loadEnded`). `wait --idle` dates it from
@@ -370,7 +377,7 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=247` (protocol) and `PASS=67`
+`npm test` runs two suites in order. Expect `PASS=249` (protocol) and `PASS=67`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=20`) because it builds a tarball — see
 Distribution. It also checks that the client's published `.d.ts` closure (heal
@@ -388,7 +395,7 @@ capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=70`). The Chromium is the build of the pinned `playwright-core`
+(`PASS=75`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
 overrides), so the browser moves only when package-lock moves. CI's `e2e` job
 runs it on every push, and dependabot proposes a `playwright-core` bump weekly:
@@ -535,7 +542,10 @@ sessions holds the frame its own setup announced"; answering a CDP refusal with 
 200 `ok:false` fails "422 CDP_ERROR" and the no-`ok:false` sweep; a hand edit
 to `wire.gen.js` fails `gen:check`; dropping `Network.getCookies` from
 `ANSWERS_DURING_DIALOG` and adding `Runtime.evaluate` fails "what Chrome answers
-while an alert is open is ANSWERS_DURING_DIALOG"; dropping the loaderId check fails "a ref from before a
+while an alert is open is ANSWERS_DURING_DIALOG"; no `Page.enable` barrier in
+`act` fails "a click whose navigation starts 120ms later: navigated →, seen
+through the barrier"; a grace on every action fails "a click that requested no
+navigation pays no 150ms grace"; dropping the loaderId check fails "a ref from before a
 navigation is 409 STALE_REF"; skipping the hit test fails "a covered element is
 409 NOT_INTERACTABLE"; clicking where the snapshot saw the element (by position)
 fails "an identical twin inserted before the target: the original is clicked";
@@ -606,8 +616,10 @@ inserts an identical button with a new id (a navigation, `Test.navigate`, a
 navigating button 20ms after its click, or `Page.navigate`, pushes Chrome's
 sequence: `frameStartedLoading`, `frameNavigated`, then DOMContentLoaded, load
 and `frameStoppedLoading`), `PAGES.settle` has a button that does nothing, one
-that starts two requests (80ms each), and one that changes the DOM (the
-`PAGE_EXPR` counter the mock answers), `PAGES.redesign` rebuilds the add-cart
+that starts two requests (80ms each), one that changes the DOM (the
+`PAGE_EXPR` counter the mock answers), and one that navigates 120ms after its
+click (a navigating click's `Page.frameRequestedNavigation` goes out only just
+before the tab's next answer, the way Chrome can let it trail the input's), `PAGES.redesign` rebuilds the add-cart
 button as a new node with a churned class beside a promo (heal's fuzzy level), `Test.cover` lays `div#cookie-banner`
 over the add-cart button, and `Test.clicks` reports what a click hit and what
 text was inserted. The `DOM.*` methods answer by backendNodeId in Chrome's shapes

@@ -328,9 +328,13 @@ the base events, with no polling. The attachment's page watch
 navigations, the requests in flight (WebSocket and EventSource excluded; a new
 main-frame document retires the old one's), and an open dialog.
 
-**After an action** (every command marked "settles", unless `--no-settle`): wait
-up to 150ms for a main-frame navigation to start; if one did, wait for its load;
-then wait until neither the load nor any request that started after the action
+**After an action** (every command marked "settles", unless `--no-settle`): send
+one more command on the tab's session (`Page.enable`, a barrier: Chrome can
+answer an input before the `Page.frameRequestedNavigation` it caused, and the
+barrier's answer comes after it). If the action is a navigation itself (`goto`,
+`back`, `forward`, `reload`) or the page requested a main-frame navigation in
+this tab, wait up to 150ms for it to start; otherwise wait for none. If one
+started, wait for its load; then wait until neither the load nor any request that started after the action
 has been going for 100ms. All of it within 5000ms (`--settle ms`). Running out is
 a fact (`quiet: false`, "still busy at the 5000ms cap"), not a failure. An open
 dialog ends the settle at once. The receipt states the outcome:
@@ -340,7 +344,10 @@ SettleReceipt { navigated: {url, sameDocument} | null, requests, dialog, quiet, 
 ActReceipt    { target?: {ref, tag, role, name, attrs, tagPath}, settle: SettleReceipt | null, dom: boolean | null }
 ```
 
-`requests` counts the requests started since the action. `dom` comes from one
+`navigated.sameDocument` is true for a navigation within the document
+(`history.pushState`, a fragment) and false for a new document. A navigation
+the page starts later than 150ms after the action, with no request in flight
+in between, is not waited for. `requests` counts the requests started since the action. `dom` comes from one
 MutationObserver counter per document, read before and after the action (null
 when unknown, with `--no-settle`, or when the action navigated).
 

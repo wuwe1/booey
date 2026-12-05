@@ -87,6 +87,7 @@ export const BASE_EVENTS: readonly string[] = [
   "Network.responseReceived",
   "Page.domContentEventFired",
   "Page.frameNavigated",
+  "Page.frameRequestedNavigation",
   "Page.frameStartedLoading",
   "Page.frameStoppedLoading",
   "Page.javascriptDialogClosed",

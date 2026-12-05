@@ -718,6 +718,7 @@ U8 期间 e2e「一直在 fetch 的页面永远不 idle」7 次里有 1 次拿�
   已经连着的 frame 再通告一次 `attachedToTarget`，没在真 Chromium 上量过。
 - **CLI 每个进程约 65ms**，没达到 rationale 里 CLI ≤ 200 / ≤ 400ms 场景目标（S1-cli 252ms、S6-cli 525ms）。
 - **每个动作有 150ms 的导航起始等待下限**：没有导航的点击也要等满 150ms 才知道「不会导航」。
+  （2026-12-05 修订：已去掉，见 §14.1。）
 - **Network 和 frame session 总是开着**：WS 消息更多（S6 的 e→d 从 7 条到 20 条），换来 settle、`net` 和 OOPIF
   不需要先订阅。没有关闭开关，等量到问题再加。
 - **焦点模拟在 Playwright 下无法证明有必要**：Playwright 自己对每个页面模拟焦点，后台 tab 读到的
@@ -731,3 +732,33 @@ U8 期间 e2e「一直在 fetch 的页面永远不 idle」7 次里有 1 次拿�
   载入；失败后 `reload` 能恢复；再发一次 `Target.setAutoAttach` 不能。所以是 attach 落在导航中途时和子 frame 的
   建立撞上了，但到底是 booey 的 setup、Chrome，还是 Playwright 自己的 auto-attach（它也连着每个页面）卡住了
   子 frame 的导航，未查明。真实用户浏览器里没有 Playwright，影响未知。
+
+## 14. 2026-12-05 修订：Chrome 行为由真 Chromium 把关，settle 不再付 150ms
+
+### 14.1 settle：先看页面有没有请求导航，再决定等不等
+
+§13.8 记的风险：每个动作至少等 150ms 看导航会不会开始。照 Playwright 的做法改：订阅
+`Page.frameRequestedNavigation`（只认主 frame、`disposition: currentTab`），动作之后在 tab 会话上再发一次
+`Page.enable` 当顺序屏障——Chromium 可能先答输入、后发这个事件（Playwright PR #1282 把锚点、表单
+GET/POST 的用例从 `it.fail(CHROMIUM)` 改成通过，靠的就是这一个往返）。屏障答回之前没看到请求，且动作本身不是
+`goto`/`back`/`forward`/`reload`，就不给导航宽限，直接进 100ms 安静窗口。
+
+实测（Chromium 159，e2e）：锚点、表单 GET、表单 POST、`location.href`、`pushState` 都照样报导航；
+不导航的点击 settle 从 ≥150ms 降到约 106ms（mock 上 151ms → 101ms）。顺带发现 Chrome 把 `pushState`
+也报成一次 `frameStartedLoading`，旧代码因此把它报成新文档；现在按提交判断。
+
+**放弃的**：handler 里 `setTimeout` 延迟 0–150ms、期间又不发请求的导航不再被等到（Playwright 同样不等）。
+它若在安静窗口内开始，仍会被看到。
+
+**拒掉的**：按元素类型判断（是不是链接、是不是提交按钮）。任何元素的 handler 都能改 `location`，
+猜错就悄悄漏掉导航；看事件不用猜。
+
+### 14.2 Chrome 实测行为不再只写在注释里
+
+- e2e 进了 CI（Linux，Chromium 跟 `playwright-core` 精确版本走，dependabot 每周提升级）。此前 e2e
+  用借来的 playwright-core 和缓存里最新的 Chromium，在 main 上已经红了，没人知道。
+- `ANSWERS_DURING_DIALOG` 每次 e2e 都在真 Chrome 上重测（单独一个 tab，放在最后：放在中间时，对话框
+  关闭后才执行的探针让跨站 iframe 那条检查 14 次失败 4 次）。Chromium 159 与表一致。
+- 跨站 iframe 偶发停在 about:blank（§13.8）现在会让 CI 偶尔变红：本机 8 次里 1 次。没有加重试，
+  记在 issue #6。
+

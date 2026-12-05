@@ -137,8 +137,13 @@ interface MockEl {
   attrs: Record<string, string>;
   name: string;
   rect: [number, number, number, number];
-  /** A click navigates the tab (a new document, announced like Chrome does). */
-  navigates?: boolean;
+  /**
+   * A click navigates the tab (a new document, announced like Chrome does),
+   * starting 20ms later, or this many ms later. Like Chrome, the click's answer
+   * can beat its Page.frameRequestedNavigation: that event goes out only just
+   * before the tab's next command is answered (or the navigation starts).
+   */
+  navigates?: boolean | number;
   /** A click starts this many requests, each finishing FETCH_MS later. */
   fetches?: number;
   /** A click changes the DOM (the MutationObserver counter moves). */
@@ -212,6 +217,15 @@ const PAGES: Record<string, MockEl[]> = {
       name: "mutate",
       rect: [120, 220, 96, 36],
       mutates: true,
+    },
+    {
+      // Starts its navigation after settle's 100ms quiet window: only the
+      // barrier's Page.frameRequestedNavigation tells settle to wait for it.
+      backend: 14,
+      attrs: { id: "slow-nav", type: "button" },
+      name: "slow-nav",
+      rect: [120, 280, 96, 36],
+      navigates: 120,
     },
   ],
   form: [
@@ -510,12 +524,22 @@ function emit(tabId: number, method: string, params: object): void {
   if (subscribed(tabId, method)) send({ type: "event", tab: tid(tabId), method, params });
 }
 
+/** Page.frameRequestedNavigation a click caused, not yet delivered (see MockEl.navigates). */
+const requestedNav = new Map<number, object>();
+function flushRequested(tabId: number): void {
+  const p = requestedNav.get(tabId);
+  if (!p) return;
+  requestedNav.delete(tabId);
+  emit(tabId, "Page.frameRequestedNavigation", p);
+}
+
 /**
  * The main frame's document changed: a new loaderId, announced the way Chrome
  * does (started loading, committed, then DOMContentLoaded, load, stopped
  * loading a little later). The commit is pushed before this returns.
  */
 function navigate(tabId: number, to: MockEl[]): void {
+  flushRequested(tabId);
   loaderId = `LOADER-${++loaderSeq}`;
   page = to;
   mutations = 0;
@@ -805,6 +829,7 @@ function resultFor(m: any): any {
 function runCdp(tab: number, call: CdpCall): any {
   const m: any = { tabId: tab, method: call.method, params: call.params, sessionId: call.session };
   debuggee(tab);
+  if (!m.method.startsWith("Test.")) flushRequested(tab);
   if (dialog?.tab === tab && !m.sessionId && !m.method.startsWith("Test."))
     if (!BROWSER_SIDE.has(m.method))
       return new Promise((resolve, reject) =>
@@ -998,7 +1023,16 @@ function runCdp(tab: number, call: CdpCall): any {
       const ly = y - IFRAME_BOX[1] - IFRAME_BORDER;
       if (inside(lx, ly, FRAME_INPUT)) clicks.push("frame-input");
     }
-    if (el?.navigates) setTimeout(() => navigate(m.tabId, page), 20);
+    if (el?.navigates) {
+      requestedNav.set(m.tabId, {
+        frameId: "MAIN",
+        reason: "anchorClick",
+        url: FAKE_TABS[0]!.url,
+        disposition: "currentTab",
+      });
+      const tab = m.tabId;
+      setTimeout(() => navigate(tab, page), el.navigates === true ? 20 : el.navigates);
+    }
     if (el?.mutates) mutations++;
     for (let i = 0; i < (el?.fetches ?? 0); i++) {
       const requestId = `MOCK-${nextRequest++}`;
