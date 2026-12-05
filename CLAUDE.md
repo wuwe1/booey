@@ -23,6 +23,10 @@ source of truth.
 
 ## Commands
 
+Node comes from the flake's devShell (`flake.nix`, pinned by `flake.lock`).
+direnv loads it when you `cd` into the repo (`.envrc`: `use flake`); nothing is
+installed globally. Without direnv: `nix develop`.
+
 ```sh
 npm install                                      # `ws` (runtime) + typescript/biome/@types/{node,chrome} (dev)
 npm run check                                     # THE gate: version:check + gen:check + typecheck + lint + unit + test + test:pack

@@ -10,3 +10,6 @@ dist/
 # extension zips: `booey ext zip` (booey-ext-*.zip) and the release workflow (booey-extension-*.zip)
 booey-ext*.zip
 extension/booey.json
+
+# direnv: the devShell from flake.nix
+.direnv/

@@ -249,6 +249,9 @@ Package entry points:
 
 No build step: Node 22.18 or later runs the `.ts` files directly (type stripping).
 
+The repo's `flake.nix` gives a devShell with that Node: with direnv it loads on `cd`
+(`.envrc`), otherwise run `nix develop`.
+
 ```sh
 npm install
 node daemon/server.ts 9224          # or: node cli/booey.ts daemon start (any command starts it)
