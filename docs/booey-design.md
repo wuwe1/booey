@@ -762,3 +762,19 @@ GET/POST 的用例从 `it.fail(CHROMIUM)` 改成通过，靠的就是这一个�
 - 跨站 iframe 偶发停在 about:blank（§13.8）现在会让 CI 偶尔变红：本机 8 次里 1 次。没有加重试，
   记在 issue #6。
 
+### 14.3 名字：派生仍是默认，Chrome 的 AX 树成了逃生口，两边由真 Chromium 对照
+
+§13.2 删掉 AX 路径时，只在 Chromium 145 录好的 fixture 上对照过一次（548 个全对）。现在：
+- `test:e2e` 每次都在钉住的 Chromium 上现场对照 `snap --fp` 和 `snap --fp --ax`：新增
+  `test/fixtures/aria.html`（label/for、aria-labelledby、placeholder、title、alt、fieldset/legend、
+  sr-only、role=button/switch/tab/option/menuitem、listbox、表格、dialog、aria-hidden），加上 shop、twins。
+  Chromium 159：574 个 ref 全部一致，`--ax` 下 ref 集合不变。变异（`nameOf` 不认 `aria-label`）列出 10 处不一致。
+- `snap --ax`：可见性、可交互性、ref 仍是派生的，只有名字（截断到 100 字）和 ARIA 角色取自
+  `Accessibility.getFullAXTree`。派生的名字在某个网站算错时，agent 有一条一定走得通的路。
+  `--ax` 下 `img` 读作 Chrome 的 `image`（ARIA 1.3）。
+- 真实网站不进测试（会变、不封闭）：`scripts/ax-diff.mjs <tab>` 在自己的浏览器里打出差异，
+  值得留下的写进 aria.html。
+
+真实使用里有 26 次 agent 退到坐标点击，起因是 find/snap 找不到弹层里的元素。那是"漏了节点"，
+不是"名字算错"，`--ax` 不解决；要把那几种弹层录进 fixture 再看。
+

@@ -212,6 +212,7 @@ async function act(
   } finally {
     stop.done = true;
   }
+  const dispatched = Date.now();
   // The input's answer can arrive before the Page.frameRequestedNavigation its
   // handler caused (Chromium; Playwright's inputActionEpilogue). One more
   // renderer round trip on the session lines them up, so settle knows whether
@@ -222,7 +223,12 @@ async function act(
     ? await settleAfter(
         w,
         mark,
-        { ...SETTLE, capMs: typeof s.settle === "number" ? s.settle : SETTLE.capMs, expectNav },
+        {
+          ...SETTLE,
+          capMs: typeof s.settle === "number" ? s.settle : SETTLE.capMs,
+          expectNav,
+          dispatched,
+        },
         ctx.signal,
       )
     : null;
@@ -665,6 +671,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
       ...(s.interactive ? { interactive: true } : {}),
       ...(s.new ? { new: true } : {}),
       ...(s.fp ? { fp: true } : {}),
+      ...(s.ax ? { ax: true } : {}),
     });
     const v = snap.viewport;
     return {

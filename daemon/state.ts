@@ -151,6 +151,8 @@ export interface SessionInfo {
 }
 
 export interface SnapshotOpts {
+  /** Roles and names from Chrome's accessibility tree, not derived (capture.ts AxNames). */
+  ax?: boolean;
   /** A ref (`e88`, `f1e33`): render only that element's subtree. */
   scope?: string;
   /** Character budget. */
@@ -639,7 +641,7 @@ export class Tab {
    * session pool), merged into a PageModel. The pins are read before the capture
    * is sent.
    */
-  async capture(): Promise<Captured> {
+  async capture(opts: { ax?: boolean } = {}): Promise<Captured> {
     await this.ready();
     const before = new Map(this.refs.frames);
     const frames: FrameSession[] = [];
@@ -652,13 +654,13 @@ export class Tab {
         url: s.url,
       });
     }
-    const input = await capturePage(this.cdpCall(), frames);
+    const input = await capturePage(this.cdpCall(), frames, opts);
     return { model: buildPageModel(input), pins: this.refs.pins(before, input.loaders ?? {}) };
   }
 
   /** Capture, render, and record the refs the text shows (page/refs.ts). */
   async snapshot(opts: SnapshotOpts = {}): Promise<Snapshot> {
-    const { model, pins } = await this.capture();
+    const { model, pins } = await this.capture({ ax: opts.ax === true });
     const scope = opts.scope === undefined ? undefined : scopeIndex(model, opts.scope);
     const r = render(model, {
       ...(scope === undefined ? {} : { scope }),

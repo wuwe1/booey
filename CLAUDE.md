@@ -113,6 +113,7 @@ lint/*.grit         biome GritQL rules (biome.json `overrides`); each message sa
 scripts/check-versions.mjs  package/manifest/protocol numbers agree (wire.ts + wire.gen.js)
 scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail when stale)
 scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
+scripts/ax-diff.mjs  a real tab: refs whose derived name differs from Chrome's (snap --fp vs --ax)
 tsconfig.extension.json  type-checks background.js (classic SW scripts) against wire.ts
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
@@ -278,8 +279,13 @@ dist/               build output, gitignored, publish only
   sends `DOMSnapshot.captureSnapshot` (tab session, and each OOPIF session from
   the pool), `Page.getLayoutMetrics`, and `DOM.getFrameOwner` through `cdp`, all
   unordered reads, then builds the model and the text itself
-  (`daemon/page/`). No AX tree: roles and names are derived in the daemon and
-  checked against Chrome's AX names on recorded fixtures (`test/capture.test.ts`).
+  (`daemon/page/`). No AX tree by default: roles and names are derived in the
+  daemon and checked against Chrome's AX names, on recorded fixtures
+  (`test/capture.test.ts`) and live in `test:e2e` (`snap --fp` against `snap --fp
+  --ax` on `test/fixtures/aria.html`, shop and twins). `snap --ax` is the escape
+  hatch: names and ARIA roles from `Accessibility.getFullAXTree`, the same refs.
+  A name a real page gets wrong: `node scripts/ax-diff.mjs t4`, then add the
+  pattern to `test/fixtures/aria.html`.
   OOPIFs splice under the host `DOM.getFrameOwner` names, never by URL. A
   `snap` result carries the text (and, with `--fp`, the fingerprints) only.
   Nothing is cached.
@@ -377,13 +383,13 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=249` (protocol) and `PASS=67`
+`npm test` runs two suites in order. Expect `PASS=251` (protocol) and `PASS=67`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=20`) because it builds a tarball — see
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (81, among
+pure-function unit tests (82, among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
@@ -395,7 +401,7 @@ capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=75`). The Chromium is the build of the pinned `playwright-core`
+(`PASS=79`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
 overrides), so the browser moves only when package-lock moves. CI's `e2e` job
 runs it on every push, and dependabot proposes a `playwright-core` bump weekly:
@@ -469,7 +475,8 @@ long-poll (three reads each answer within 20ms of the event, an unmatched
 filter answers empty when the wait runs out), the tab operations (open,
 activate and `*active` in `tabs`, close, 404 `UNKNOWN_TAB`), that every removed
 route (v7's and the v3 L3 one) is 404 `NOT_FOUND`, an action's `target` fingerprint and the parsed
-`step` on its outcome, `snap --fp` listing every ref (an OOPIF's too) past a cut
+`step` on its outcome, `snap --ax` taking names from the AX tree (the mock's
+carry " (ax)") with the same refs, `snap --fp` listing every ref (an OOPIF's too) past a cut
 text, and those refs resolving, `cdp --frame` in the fake OOPIF's session (404
 for a frame never seen or detached), reconnect (WS drop with the worker alive
 keeps the attachment, refs, and cursor with `truncated`; a navigation during the
@@ -542,7 +549,9 @@ sessions holds the frame its own setup announced"; answering a CDP refusal with 
 200 `ok:false` fails "422 CDP_ERROR" and the no-`ok:false` sweep; a hand edit
 to `wire.gen.js` fails `gen:check`; dropping `Network.getCookies` from
 `ANSWERS_DURING_DIALOG` and adding `Runtime.evaluate` fails "what Chrome answers
-while an alert is open is ANSWERS_DURING_DIALOG"; no `Page.enable` barrier in
+while an alert is open is ANSWERS_DURING_DIALOG"; a `nameOf` that ignores
+`aria-label` fails "contract: derived names equal Chrome's AX names" and lists
+each element with both names; no `Page.enable` barrier in
 `act` fails "a click whose navigation starts 120ms later: navigated →, seen
 through the barrier"; a grace on every action fails "a click that requested no
 navigation pays no 150ms grace"; dropping the loaderId check fails "a ref from before a
@@ -627,6 +636,8 @@ and with Chrome's errors (quads in viewport coordinates, a hit test in document
 coordinates, `scrollIntoViewIfNeeded` scrolls; a detached node has no quads and
 refuses `scrollIntoViewIfNeeded`); `PAGES.far` sits below the fold;
 `Runtime.callFunctionOn` answers each `PAGE_FN` by identity.
+`Accessibility.getFullAXTree` answers from the same model, each button's or
+input's name plus " (ax)" so a test can tell the two sources apart.
 `DOMSnapshot.captureSnapshot` is built from the same model (`daemon/test-mock-snapshot.ts`, Chrome's column
 shape); with a `sessionId` it answers the fake OOPIF's document, and
 `DOM.getFrameOwner` names the main frame's iframe as its host. `Test.strayEvent`

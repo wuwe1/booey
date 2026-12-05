@@ -193,7 +193,7 @@ ref that a snapshot of the page showed (see Refs).
 | `back` | go back in history | ✓ |
 | `forward` | go forward in history | ✓ |
 | `reload` | reload the current tab | ✓ |
-| `snap [ref] [--all] [--max N] [--new] [-i] [--fp]` | page text with refs; scoped to ref's subtree; --new only nodes new since the last snap; --fp also every ref in scope with its fingerprint (JSON result, for heal) |  |
+| `snap [ref] [--all] [--max N] [--new] [-i] [--fp] [--ax]` | page text with refs; scoped to ref's subtree; --new only nodes new since the last snap; --fp also every ref in scope with its fingerprint (JSON result, for heal); --ax roles and names from Chrome's accessibility tree (slower; when a name looks wrong) |  |
 | `find <text> [--role r] [--max N]` | refs whose name or text contains text, with their heading/landmark context |  |
 | `get text\|value\|html [ref] \| get attr <ref> <name> \| get url\|title` | read text, a value, HTML, an attribute, the URL, or the title |  |
 | `click <ref> [--double] [--right]` | click the element's visible centre, after a hit test | ✓ |
@@ -394,7 +394,17 @@ not move them (measured on Chromium). A child document's bounds are shifted by i
 host's content box into the main document's space. A node is in the viewport when
 its box meets the `Page.getLayoutMetrics` layout viewport.
 
-`snap [ref] [--all] [--max N] [--new] [-i] [--fp]` captures, renders, and records
+Roles and names are derived in the daemon from the capture (a subset of the ARIA
+and accname rules). `snap --ax` takes them from Chrome instead: it also sends
+`Accessibility.getFullAXTree` for each in-process frame (by `frameId`, on the
+tab's session) and on each out-of-process frame's session, and where Chrome has a
+node that is not ignored, its name (cut to 100 characters) replaces the derived
+one, and its role does too when it is an ARIA role (lowercase; not `generic` or
+`none`). Visibility, interactivity and refs stay derived, so `--ax` shows the same
+refs. It is the fallback when a derived name is wrong; `test:e2e` checks on every
+run that the two agree on the fixture pages.
+
+`snap [ref] [--all] [--max N] [--new] [-i] [--fp] [--ax]` captures, renders, and records
 the refs it shows. Its result:
 
 ```jsonc

@@ -589,6 +589,21 @@ try {
     `${fpResult?.cut !== null} ${JSON.stringify(fpResult?.refs?.map((r) => [r.ref, r.name, r.tagPath]))}`,
     'true [["e4","加入购物车","/html/body/button"],["f1e4","iframe 里的输入","/html/body/iframe/html/body/input"]]',
   );
+  const axSnap = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    script: "snap --ax --fp\nsnap --ax",
+  });
+  chk(
+    "snap --ax: names from Chrome's AX tree (the mock's carry \" (ax)\"), out-of-process frames too, the same refs",
+    JSON.stringify(axSnap.body.steps?.[0]?.result?.refs?.map((r) => [r.ref, r.name])),
+    '[["e4","加入购物车 (ax)"],["f1e4","iframe 里的输入 (ax)"]]',
+  );
+  chkc(
+    "...and the text shows them",
+    axSnap.body.steps?.[1]?.result?.text,
+    'button "加入购物车 (ax)"',
+  );
   const viaList = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
     "...and those refs resolve though the text showed none of them",

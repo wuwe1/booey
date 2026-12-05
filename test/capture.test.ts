@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
 import {
+  type AxNames,
   buildPageModel,
   CAPTURE_PARAMS,
   type CdpCall,
@@ -43,9 +44,16 @@ const load = (name: string): Recording =>
     ).toString(),
   );
 
-function modelOf(rec: Recording): PageModel {
+function axOf(rec: Recording): AxNames {
+  const one = (rows: Array<[number, string, string]>) =>
+    new Map(rows.map(([b, role, name]) => [b, [role, name] as [string, string]]));
+  return new Map([[0, one(rec.ax)], ...rec.oopifs.map((o, k) => [k + 1, one(o.ax)] as const)]);
+}
+
+function modelOf(rec: Recording, ax?: AxNames): PageModel {
   const lv = rec.metrics.cssLayoutViewport;
   return buildPageModel({
+    ...(ax ? { ax } : {}),
     main: rec.main,
     oopifs: rec.oopifs.map((o, k) => ({
       ordinal: k + 1,
@@ -160,6 +168,31 @@ test("derived names match Chrome's AX names on the interactive nodes", (t) => {
   );
   assert.deepEqual(misses, []);
   assert.equal(nonEmpty, total, "every interactive node gets a name");
+});
+
+// ---- snap --ax: Chrome's names, the same refs ----
+
+test("--ax takes names from Chrome's AX tree and keeps every ref", () => {
+  for (const name of FIXTURES) {
+    const rec = load(name);
+    const derived = models[name]!;
+    const ax = modelOf(rec, axOf(rec));
+    const refs = (m: PageModel) =>
+      m.nodes.filter((n) => n.interactive).map((n) => `${n.frame}-${n.node}`);
+    assert.deepEqual(refs(ax), refs(derived), `${name}: the same interactive nodes`);
+    const want = axOf(rec);
+    for (const n of ax.nodes) {
+      const a = want.get(n.frame)?.get(n.node);
+      if (a) assert.equal(n.name, a[1].replace(/\s+/g, " ").trim(), `${name} ${n.tag} ${n.node}`);
+    }
+    // A role --ax changes is Chrome's, and an ARIA one: never StaticText, generic, none.
+    ax.nodes.forEach((n, i) => {
+      if (n.role === derived.nodes[i]!.role) return;
+      assert.equal(n.role, want.get(n.frame)?.get(n.node)?.[0], `${name} ${n.node}`);
+      assert.match(n.role, /^[a-z]+$/);
+      assert.ok(n.role !== "generic" && n.role !== "none", `${name} ${n.node} ${n.role}`);
+    });
+  }
 });
 
 // ---- coverage on real Chromium (Q2) ----

@@ -427,9 +427,12 @@ try {
   // /run on real Chromium: open the bench shop page, snap, click a ref, settle, read.
   const fixtures = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
-    if (["/shop.html", "/oopif.html", "/oopif-frame.html"].includes(url.pathname)) {
+    if (["/shop.html", "/twins.html", "/oopif.html", "/oopif-frame.html"].includes(url.pathname)) {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(readFileSync(join(ROOT, "test/fixtures/bench", url.pathname)));
+    } else if (url.pathname === "/aria.html") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(readFileSync(join(ROOT, "test/fixtures/aria.html")));
     } else if (url.pathname === "/api/reviews") {
       const n = Number(url.searchParams.get("page"));
       setTimeout(() => {
@@ -772,6 +775,44 @@ try {
       counted.text,
     );
     await oopif.do({ cmd: "close" });
+
+    // The names the daemon derives, against Chrome's own on this Chromium: every
+    // ref `snap --fp` lists must carry the name `snap --fp --ax` reads from the AX
+    // tree. Recorded fixtures (test/capture.test.ts) pin one old Chrome; this runs
+    // on every playwright-core bump. A miss prints the element, both names.
+    {
+      const named = await b.open(`${site}/aria.html`);
+      const misses = [];
+      let compared = 0;
+      for (const path of ["/aria.html", "/shop.html", "/twins.html"]) {
+        if (path !== "/aria.html") await named.run(`goto ${site}${path}`);
+        const r = await named.run("snap --fp\nsnap --fp --ax");
+        const [derived, ax] = [0, 1].map((i) => r.steps?.[i]?.result?.refs ?? []);
+        const byRef = new Map(ax.map((x) => [x.ref, x]));
+        ok(
+          `contract: ${path} shows the same refs with and without --ax (${derived.length})`,
+          derived.length > 0 &&
+            derived.every((d) => byRef.has(d.ref)) &&
+            ax.length === derived.length,
+          `${derived.length} vs ${ax.length}`,
+        );
+        for (const d of derived) {
+          const a = byRef.get(d.ref);
+          if (!a) continue;
+          compared++;
+          if (a.name !== d.name)
+            misses.push(
+              `${path} ${d.ref} ${d.tag} ax=${JSON.stringify(a.name)} ours=${JSON.stringify(d.name)}`,
+            );
+        }
+      }
+      ok(
+        `contract: derived names equal Chrome's AX names (${compared} refs, ${ctx.browser()?.version() ?? ""})`,
+        compared > 50 && misses.length === 0,
+        `\n    ${misses.join("\n    ")}`,
+      );
+      await named.do({ cmd: "close" });
+    }
 
     // ANSWERS_DURING_DIALOG is measured here, not believed. With an alert open,
     // each candidate goes through the extension's own debugger session

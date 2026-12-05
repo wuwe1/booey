@@ -227,6 +227,8 @@ async function settle(
   w: PageWatch,
   mark: Mark,
   o: {
+    /** When the wait began: the action's dispatch ended. Grace and `ms` count from it. */
+    from: number;
     quietFrom: number;
     countFrom: number;
     graceMs: number;
@@ -236,7 +238,7 @@ async function settle(
   },
   signal?: AbortSignal,
 ): Promise<SettleReceipt> {
-  const t0 = Date.now();
+  const t0 = o.from;
   const deadline = t0 + o.capMs;
   let quiet = true;
   for (;;) {
@@ -277,7 +279,8 @@ async function settle(
 
 /**
  * After an action dispatched with `mark` taken just before it, and its barrier
- * answered. Only requests started after the mark keep it busy: a long poll the
+ * answered. Grace, quiet window and `ms` count from `dispatched`, the moment its
+ * dispatch ended: the barrier's round trip is part of the wait, not before it. Only requests started after the mark keep it busy: a long poll the
  * page had open before the action is not the action's doing. `expectNav`: the
  * action itself navigates (goto, back, forward, reload), so its start gets the
  * grace even before any event says so.
@@ -285,15 +288,14 @@ async function settle(
 export function settleAfter(
   w: PageWatch,
   mark: Mark,
-  o: SettleOpts & { expectNav: boolean },
+  o: SettleOpts & { expectNav: boolean; dispatched: number },
   signal?: AbortSignal,
 ): Promise<SettleReceipt> {
-  const quietFrom = Date.now();
-  const { navGraceMs: graceMs, quietMs, capMs, expectNav } = o;
+  const { navGraceMs: graceMs, quietMs, capMs, expectNav, dispatched: from } = o;
   return settle(
     w,
     mark,
-    { quietFrom, countFrom: mark.requests, graceMs, expectNav, quietMs, capMs },
+    { from, quietFrom: from, countFrom: mark.requests, graceMs, expectNav, quietMs, capMs },
     signal,
   );
 }
@@ -312,7 +314,7 @@ export function waitIdle(
   return settle(
     w,
     w.mark(),
-    { quietFrom: w.quietFrom, countFrom: 0, graceMs: 0, expectNav: false, ...o },
+    { from: Date.now(), quietFrom: w.quietFrom, countFrom: 0, graceMs: 0, expectNav: false, ...o },
     signal,
   );
 }

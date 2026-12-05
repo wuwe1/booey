@@ -46,6 +46,7 @@ export type Step =
       new?: boolean;
       interactive?: boolean;
       fp?: boolean;
+      ax?: boolean;
     }
   | { cmd: "find"; text: string; role?: string; max?: number }
   | {

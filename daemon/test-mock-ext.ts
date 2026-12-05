@@ -75,6 +75,7 @@ import {
   layoutMetricsOf,
   type MockBox,
   type MockElement,
+  type MockText,
 } from "./test-mock-snapshot.ts";
 import {
   type CdpCall,
@@ -665,6 +666,37 @@ function frameDoc(tabId: number) {
   };
 }
 
+/**
+ * Accessibility.getFullAXTree in Chrome's shape over a mock document. A button
+ * or input's AX name is its derived name plus " (ax)", so a test can tell which
+ * source a `snap --ax` name came from; text runs are Chrome's internal
+ * StaticText role, which must never replace a derived one.
+ */
+function axTreeOf(doc: { html: MockElement }) {
+  const nodes: object[] = [];
+  const walk = (el: MockElement | MockText): void => {
+    if ("text" in el) {
+      nodes.push(axNode(el.backend, "StaticText", el.text));
+      return;
+    }
+    const text = (el.children ?? []).map((c) => ("text" in c ? c.text : "")).join("");
+    if (el.tag === "button") nodes.push(axNode(el.backend, "button", `${text} (ax)`));
+    else if (el.tag === "input")
+      nodes.push(axNode(el.backend, "textbox", `${el.attrs?.placeholder ?? ""} (ax)`));
+    else nodes.push(axNode(el.backend, "generic", ""));
+    for (const c of el.children ?? []) walk(c);
+  };
+  walk(doc.html);
+  return { nodes };
+}
+const axNode = (backend: number, role: string, name: string) => ({
+  nodeId: String(backend),
+  ignored: false,
+  role: { type: "role", value: role },
+  name: { type: "computedString", value: name },
+  backendDOMNodeId: backend,
+});
+
 let nextFakeTabId = 2001;
 const FRESH_ONLY_TAB: WireTab = {
   tab: tid(1999),
@@ -948,6 +980,8 @@ function runCdp(tab: number, call: CdpCall): any {
       send({ type: "event", tab: m.tabId, method: "Page.loadEventFired", params: {} });
     return captureSnapshotOf(mainDoc());
   }
+  if (m.method === "Accessibility.getFullAXTree")
+    return axTreeOf(m.sessionId ? frameDoc(m.tabId) : mainDoc());
   if (m.method === "Page.getLayoutMetrics")
     return m.sessionId
       ? layoutMetricsOf(300, 150, 150)

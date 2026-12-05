@@ -127,6 +127,13 @@ export interface OopifCapture {
   raw: RawSnapshot;
 }
 
+/**
+ * Chrome's own accessibility tree, per renderer ordinal (0: the tab's renderer,
+ * in-process child frames included): backendNodeId → [role, name]. Only with
+ * `snap --ax`: the fallback when the daemon's derived names are wrong.
+ */
+export type AxNames = Map<number, Map<number, [role: string, name: string]>>;
+
 export interface CaptureInput {
   main: RawSnapshot;
   oopifs: OopifCapture[];
@@ -137,6 +144,8 @@ export interface CaptureInput {
    * ahead of its captureSnapshot (refs are pinned to these; see page/refs.ts).
    */
   loaders?: Record<string, string>;
+  /** Present with `snap --ax`: roles and names come from here where Chrome has a node. */
+  ax?: AxNames;
 }
 
 // ---- I/O: what the daemon sends ----
@@ -168,7 +177,11 @@ export interface FrameSession {
  * Up to MAX_OOPIF_FRAMES frames are captured in the same burst; past the cap the
  * owners decide which (largest visible host first), at the cost of one more round.
  */
-export async function capturePage(cdp: CdpCall, frames: FrameSession[]): Promise<CaptureInput> {
+export async function capturePage(
+  cdp: CdpCall,
+  frames: FrameSession[],
+  opts: { ax?: boolean } = {},
+): Promise<CaptureInput> {
   const treeOf = (sessionId?: string) =>
     cdp("Page.getFrameTree", {}, sessionId).then(
       (r) => r?.frameTree,
@@ -226,7 +239,62 @@ export async function capturePage(cdp: CdpCall, frames: FrameSession[]): Promise
     metrics: viewportOf(metrics),
     skippedFrames: { capped, failed },
     loaders,
+    ...(opts.ax ? { ax: await axNamesOf(cdp, mainTree, oopifs, frames) } : {}),
   };
+}
+
+/**
+ * Accessibility.getFullAXTree for every frame captured: each in-process frame by
+ * frameId on the tab's session (they share its backendNodeIds), each OOPIF on its
+ * own. Ignored nodes are left out. A frame Chrome refuses keeps derived names.
+ */
+async function axNamesOf(
+  cdp: CdpCall,
+  mainTree: any,
+  oopifs: OopifCapture[],
+  frames: FrameSession[],
+): Promise<AxNames> {
+  const ax: AxNames = new Map();
+  const into = (ordinal: number, r: any): void => {
+    const m = ax.get(ordinal) ?? new Map<number, [string, string]>();
+    ax.set(ordinal, m);
+    for (const n of r?.nodes ?? []) {
+      if (n.ignored || typeof n.backendDOMNodeId !== "number") continue;
+      m.set(n.backendDOMNodeId, [String(n.role?.value ?? ""), String(n.name?.value ?? "")]);
+    }
+  };
+  const tree = (params: object, sessionId?: string) =>
+    cdp("Accessibility.getFullAXTree", params, sessionId).catch(() => null);
+  const session = new Map(frames.map((f) => [f.ordinal, f.sessionId]));
+  const oopifIds = new Set(oopifs.map((o) => o.frameId));
+  const inProcess = Object.keys(loadersOf(mainTree, {})).filter((id) => !oopifIds.has(id));
+  const [mains, outs] = await Promise.all([
+    Promise.all(inProcess.map((frameId) => tree({ frameId }))),
+    Promise.all(oopifs.map((o) => tree({}, session.get(o.ordinal)))),
+  ]);
+  for (const r of mains) into(0, r);
+  for (const [i, o] of oopifs.entries()) into(o.ordinal, outs[i]);
+  return ax;
+}
+
+/**
+ * Chrome's roles that are ARIA roles: lowercase words. Its internal ones
+ * (StaticText, RootWebArea, LabelText) and generic/none say nothing an agent
+ * reads, so the derived role stays.
+ */
+const isAriaRole = (r: string): boolean => /^[a-z]+$/.test(r) && r !== "generic" && r !== "none";
+
+/**
+ * `snap --ax`: names (and ARIA roles) from Chrome's AX tree where it has a node.
+ * Visibility, interactivity and refs stay derived, so both modes show the same refs.
+ */
+function applyAx(nodes: PageNode[], ax: AxNames): void {
+  for (const n of nodes) {
+    const a = ax.get(n.frame)?.get(n.node);
+    if (!a) continue;
+    n.name = cap(collapse(a[1]), NAME_CAP);
+    if (isAriaRole(a[0])) n.role = a[0];
+  }
 }
 
 function viewportOf(m: any): PageModel["viewport"] {
@@ -632,6 +700,7 @@ export function buildPageModel(input: CaptureInput): PageModel {
 
   const vp = input.metrics;
   derive(nodes, scratch, ids, vp);
+  if (input.ax) applyAx(nodes, input.ax);
   return {
     url: frames[0]!.url,
     title: S[mainDoc?.title ?? -1] ?? "",
