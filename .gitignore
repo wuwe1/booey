@@ -13,3 +13,6 @@ extension/booey.json
 
 # direnv: the devShell from flake.nix
 .direnv/
+# bin/booey: the flake's node, a GC root (nix build .#node)
+.node
+.node.lock

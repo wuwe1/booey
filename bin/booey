@@ -1,0 +1,14 @@
+#!/bin/sh
+# booey from this checkout, as it is right now. Link it onto PATH once:
+#   ln -s ~/repos/booey/bin/booey ~/.local/bin/booey
+# and every caller runs the working tree, edits included. Node is the flake's
+# (pinned by flake.lock): built once into .node, a GC root, and again whenever
+# flake.lock differs from the copy taken at that build (.node.lock).
+self=$(readlink -f "$0")
+root=${self%/bin/booey}
+node="$root/.node"
+if [ ! -x "$node/bin/node" ] || ! cmp -s "$root/flake.lock" "$node.lock"; then
+  nix build "$root#node" --out-link "$node" >&2 || exit 1
+  cp "$root/flake.lock" "$node.lock"
+fi
+exec "$node/bin/node" "$root/cli/booey.ts" "$@"

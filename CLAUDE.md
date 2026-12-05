@@ -25,7 +25,11 @@ source of truth.
 
 Node comes from the flake's devShell (`flake.nix`, pinned by `flake.lock`).
 direnv loads it when you `cd` into the repo (`.envrc`: `use flake`); nothing is
-installed globally. Without direnv: `nix develop`.
+installed globally. Without direnv: `nix develop`. Agents in other repos call
+`booey` through a link to `bin/booey` (`ln -s ~/repos/booey/bin/booey
+~/.local/bin/booey`): it runs this working tree with the flake's node (`nix build
+.#node` into `.node`, a GC root, rebuilt when `flake.lock` changes), so an edit
+here is live for every caller at once.
 
 ```sh
 npm install                                      # `ws` (runtime) + typescript/biome/@types/{node,chrome} (dev)
@@ -103,6 +107,7 @@ extension/          MV3: background.js (identity + WS client + debugger bridge; 
                     port.js (resolvePort; booey.json port beats DEFAULT_PORT 9224),
                     offscreen-heartbeat.{html,js}, popup.{html,js}, manifest.json
 cli/booey.ts        argv → client.run (one-line sugar too), plus daemon / ext / doctor
+bin/booey           the linked launcher: this checkout's cli/booey.ts with the flake's node
 cli/exit.ts         the CLI's one way out: exit once stdout/stderr flushed
 lint/*.grit         biome GritQL rules (biome.json `overrides`); each message says the fix
 scripts/check-versions.mjs  package/manifest/protocol numbers agree (wire.ts + wire.gen.js)

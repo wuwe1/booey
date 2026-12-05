@@ -67,6 +67,13 @@ npm install github:wuwe1/booey#v4.0.0
 npm install @wuwe1/booey
 ```
 
+Or link a checkout onto your PATH: every caller then runs the working tree as it
+is now, edits included, with the flake's Node (built once into `.node`, needs nix):
+
+```sh
+ln -s ~/repos/booey/bin/booey ~/.local/bin/booey
+```
+
 An install from the git tag builds the package itself in `prepare`. pnpm blocks
 dependency build scripts by default, so that install fails outright. Allow this
 one package to build:
