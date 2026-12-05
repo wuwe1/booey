@@ -194,7 +194,7 @@ try {
   const snap = await shop.snap();
   chk("snap(): ref, role, quoted name", snap.text.split("\n")[0], 'e4 button "加入购物车"');
   chk("...with the page's url", snap.url, "https://seller.shopee.tw/portal/product/list");
-  const tight = await shop.snap({ max: 5 });
+  const tight = await shop.snap({ chars: 5 });
   chk("a snap over budget prints its cut", tight.text, "… 3 more lines (all: true)");
   chk("...and reports it", tight.cut?.lines, 3);
   const scope = await rejection("snap of a scope not on the page", shop.snap({ ref: "e999" }));

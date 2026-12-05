@@ -581,7 +581,7 @@ try {
   const fpSnap = await jpost("/run", {
     browser: "shopee-A",
     tab: 1001,
-    steps: [{ cmd: "snap", max: 10, fp: true }],
+    steps: [{ cmd: "snap", chars: 10, fp: true }],
   });
   const fpResult = fpSnap.body.steps?.[0]?.result;
   chk(
@@ -603,6 +603,36 @@ try {
     "...and the text shows them",
     axSnap.body.steps?.[1]?.result?.text,
     'button "加入购物车 (ax)"',
+  );
+  const found = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    script: '# x\nfind 加入\nfind 加入 --chars 5\nfind "not on this page"',
+  });
+  const foundLines = found.body.text?.split("\n").filter((l) => /^. find/.test(l));
+  chk(
+    'find counts every match, also the ones its budget cut (never "0 matches" for a cut one)',
+    JSON.stringify(foundLines),
+    JSON.stringify([
+      "✓ find 加入  1 match",
+      "✓ find 加入 --chars 5  1 match, 0 shown (--chars N shows more)",
+      '✓ find "not on this page"  0 matches',
+    ]),
+  );
+  chk(
+    "...and the result names the control it matched",
+    `${found.body.steps?.[0]?.result?.refs} ${found.body.steps?.[0]?.result?.text?.split("  in ")[0]}`,
+    '1 e4 button "加入购物车"',
+  );
+  const oldMax = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    script: "find 加入 --max 5",
+  });
+  chkc(
+    "the old --max is 400 BAD_SCRIPT naming its new spelling and why",
+    `${oldMax.status} ${oldMax.body.code} ${oldMax.body.error}`,
+    "400 BAD_SCRIPT line 1 col 9: --max is now --chars (a character budget, not a count of items)",
   );
   const viaList = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
@@ -1060,8 +1090,8 @@ try {
     `${unknownReq.status} ${unknownReq.body.code}`,
     "404 NOT_FOUND",
   );
-  const cutNet = await run("net --filter /api/mock/ --bodies --max 120");
-  chkc("net over its budget says what it cut", cutNet.body.text, "more chars (--max N)");
+  const cutNet = await run("net --filter /api/mock/ --bodies --chars 120");
+  chkc("net over its budget says what it cut", cutNet.body.text, "more chars (--chars N)");
   chk("...and flags it", cutNet.body.steps?.[0]?.result?.cut, true);
   chkc(
     "net without a filter lists every request since the attach",
@@ -1288,7 +1318,7 @@ try {
       "400000",
       "-t",
       hA,
-      "eval --max 300000 BIG 200000",
+      "eval --chars 300000 BIG 200000",
     );
     let parsed = null;
     try {

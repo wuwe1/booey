@@ -282,7 +282,8 @@ export interface BooeyTab {
   activate(opts?: { focus?: boolean }): Promise<TabSummary>;
   snap(opts?: {
     ref?: string;
-    max?: number;
+    /** Character budget for the text. */
+    chars?: number;
     all?: boolean;
     interactive?: boolean;
     new?: boolean;
@@ -425,13 +426,13 @@ class Tab implements BooeyTab {
         ? code
         : `(${code.toString()})(${args.map((a) => JSON.stringify(a) ?? "undefined").join(",")})`;
     // biome-ignore lint/suspicious/noExplicitAny: the overloads type the value
-    return (await this.do({ cmd: "eval", js, max: WHOLE })).value as any;
+    return (await this.do({ cmd: "eval", js, chars: WHOLE })).value as any;
   }
 
   async capture(urlRe: RegExp, during: () => Promise<unknown>, opts: { idleCapMs?: number } = {}) {
     const since = Date.now();
     await during();
-    const net: Step = { cmd: "net", filter: urlRe.source, bodies: true, max: WHOLE };
+    const net: Step = { cmd: "net", filter: urlRe.source, bodies: true, chars: WHOLE };
     let r = await this.run([
       { cmd: "wait", cond: { idle: true }, timeout: opts.idleCapMs ?? 15_000 },
       net,

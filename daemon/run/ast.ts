@@ -42,19 +42,19 @@ export type Step =
       cmd: "snap";
       ref?: Ref;
       all?: boolean;
-      max?: number;
+      chars?: number;
       new?: boolean;
       interactive?: boolean;
       fp?: boolean;
       ax?: boolean;
     }
-  | { cmd: "find"; text: string; role?: string; max?: number }
+  | { cmd: "find"; text: string; role?: string; chars?: number }
   | {
       cmd: "get";
       what: "text" | "value" | "html" | "attr" | "url" | "title";
       ref?: Ref;
       name?: string;
-      max?: number;
+      chars?: number;
     }
   | ({ cmd: "click"; ref: Ref; double?: boolean; right?: boolean } & SettleFlags)
   | ({ cmd: "hover"; ref: Ref } & SettleFlags)
@@ -66,10 +66,10 @@ export type Step =
   | ({ cmd: "uncheck"; ref: Ref } & SettleFlags)
   | ({ cmd: "scroll"; ref?: Ref; dir?: "up" | "down"; px?: number } & SettleFlags)
   | ({ cmd: "dialog"; accept: boolean; text?: string } & SettleFlags)
-  | { cmd: "wait"; cond: WaitCond; timeout?: number; max?: number }
-  | { cmd: "net"; filter?: string; bodies?: boolean; max?: number }
-  | { cmd: "net"; body: string; max?: number }
-  | { cmd: "eval"; js: string; max?: number }
+  | { cmd: "wait"; cond: WaitCond; timeout?: number; chars?: number }
+  | { cmd: "net"; filter?: string; bodies?: boolean; chars?: number }
+  | { cmd: "net"; body: string; chars?: number }
+  | { cmd: "eval"; js: string; chars?: number }
   | { cmd: "shot"; ref?: Ref; full?: boolean; out?: string }
   | { cmd: "events"; add?: string[]; remove?: string[] }
   /** `frame`: the n of an out-of-process frame's refs (`f1e33` → 1); the command goes to its session. */
@@ -114,7 +114,7 @@ export interface ActReceipt {
 /** A budget cut: how many lines were left out, and how to see them. */
 export type Cut = { lines: number; hint: string } | null;
 
-/** A response body as a step reports it: cut to `max`, the cut said. */
+/** A response body as a step reports it: cut to `chars`, the cut said. */
 export interface ResponseBody {
   body: string | null;
   base64: boolean;

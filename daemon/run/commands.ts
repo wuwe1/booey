@@ -92,6 +92,16 @@ function regexFlag(src: string, at: string): string {
   return src;
 }
 
+/**
+ * Flags (and JSON fields) that were renamed: an old spelling fails with the new
+ * one and why, so a caller that learned the old grammar fixes it in one step.
+ * `--max` read as a count of items (`find X --max 5` cut every match by its
+ * 5-character budget); it was always a character budget.
+ */
+export const RENAMED: Readonly<Record<string, string>> = {
+  max: "--max is now --chars (a character budget, not a count of items)",
+};
+
 export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
   browsers: {
     usage: "browsers",
@@ -195,42 +205,45 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     settle: true,
   },
   snap: {
-    usage: "snap [ref] [--all] [--max N] [--new] [-i] [--fp] [--ax]",
+    usage: "snap [ref] [--all] [--chars N] [--new] [-i] [--fp] [--ax]",
     summary:
       "page text with refs; scoped to ref's subtree; --new only nodes new since the last snap; --fp also every ref in scope with its fingerprint (JSON result, for heal); --ax roles and names from Chrome's accessibility tree (slower; when a name looks wrong)",
     examples: [
       "snap",
-      "snap e88 --all --max 20000 --new --interactive",
+      "snap e88 --all --chars 20000 --new --interactive",
       "snap --interactive --fp",
       "snap --ax",
     ],
     args: [{ name: "ref", ...REF, optional: true }],
-    flags: { all: "bool", max: "int", new: "bool", interactive: "bool", fp: "bool", ax: "bool" },
+    flags: { all: "bool", chars: "int", new: "bool", interactive: "bool", fp: "bool", ax: "bool" },
     alias: { "-i": "interactive" },
   },
   find: {
-    usage: "find <text> [--role r] [--max N]",
+    usage: "find <text> [--role r] [--chars N]",
     summary: "refs whose name or text contains text, with their heading/landmark context",
-    examples: ['find "Add to cart" --role button --max 2000'],
+    examples: ['find "Add to cart" --role button --chars 2000'],
     args: [{ name: "text", kind: "string" }],
-    flags: { role: "string", max: "int" },
+    flags: { role: "string", chars: "int" },
   },
   get: {
     usage: "get text|value|html [ref] | get attr <ref> <name> | get url|title",
     summary: "read text, a value, HTML, an attribute, the URL, or the title",
-    examples: ["get text e15 --max 500", "get attr e14 href", "get title", "get html"],
+    examples: ["get text e15 --chars 500", "get attr e14 href", "get title", "get html"],
     args: [
       { name: "what", kind: ["text", "value", "html", "attr", "url", "title"] },
       { name: "ref", ...REF, optional: true },
       { name: "name", kind: "string", optional: true },
     ],
-    flags: { max: "int" },
+    flags: { chars: "int" },
     toStep: (raw) => {
       const what = raw.what as StepOf<"get">["what"];
       if (what === "attr" && (raw.ref === undefined || raw.name === undefined))
         throw new SpecError("get attr needs <ref> <name>", "what");
-      if ((what === "url" || what === "title") && (raw.ref !== undefined || raw.max !== undefined))
-        throw new SpecError(`get ${what} takes no ref and no --max`, "ref");
+      if (
+        (what === "url" || what === "title") &&
+        (raw.ref !== undefined || raw.chars !== undefined)
+      )
+        throw new SpecError(`get ${what} takes no ref and no --chars`, "ref");
       if (what !== "attr" && raw.name !== undefined)
         throw new SpecError(`get ${what} takes at most a ref`, "name");
       return raw as Fields<"get">;
@@ -342,7 +355,7 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
   },
   wait: {
     usage:
-      "wait <ms> | wait <ref> | wait --text s | --gone s | --url re | --response re [--max N] | --idle  [--timeout ms]",
+      "wait <ms> | wait <ref> | wait --text s | --gone s | --url re | --response re [--chars N] | --idle  [--timeout ms]",
     summary:
       "wait for one condition (default timeout 10s): a fixed time, a ref visible, body text shown or gone, the URL, a response, or no load and no request for 100ms",
     examples: [
@@ -351,7 +364,7 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
       'wait --text "Added to cart"',
       "wait --gone Loading --timeout 3000",
       "wait --url /cart",
-      "wait --response /api/cart --max 1000",
+      "wait --response /api/cart --chars 1000",
       "wait --idle --timeout 3000",
     ],
     args: [{ name: "target", kind: "string", optional: true }],
@@ -359,7 +372,7 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
       idle: "bool",
       ...Object.fromEntries(WAIT_FLAGS.map((k) => [k, "string" as const])),
       timeout: "int",
-      max: "int",
+      chars: "int",
     },
     needsTab: (s) => !("ms" in s.cond),
     toStep: (raw) => {
@@ -376,11 +389,11 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
           given[1] ?? "target",
         );
       const k = given[0]!;
-      if (raw.max !== undefined && k !== "response")
-        throw new SpecError("--max goes with --response (it caps the body)", "max");
+      if (raw.chars !== undefined && k !== "response")
+        throw new SpecError("--chars goes with --response (it caps the body)", "chars");
       const rest = {
         ...(raw.timeout === undefined ? {} : { timeout: raw.timeout as number }),
-        ...(raw.max === undefined ? {} : { max: raw.max as number }),
+        ...(raw.chars === undefined ? {} : { chars: raw.chars as number }),
       };
       if (k === "idle") return { cond: { idle: true }, ...rest };
       if (k !== "target") {
@@ -402,41 +415,41 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     },
   },
   net: {
-    usage: "net [--filter re] [--bodies] [--max N] | net body <requestId> [--max N]",
+    usage: "net [--filter re] [--bodies] [--chars N] | net body <requestId> [--chars N]",
     summary:
       "the requests seen since the attach (the last 500): id, status, method, type, url; --bodies adds each response body; net body prints one",
-    examples: ["net", "net --filter /api/ --bodies", "net body 1234.56 --max 20000"],
+    examples: ["net", "net --filter /api/ --bodies", "net body 1234.56 --chars 20000"],
     args: [
       { name: "sub", kind: ["body"], optional: true },
       { name: "id", kind: "string", optional: true },
     ],
-    flags: { filter: "string", bodies: "bool", max: "int" },
+    flags: { filter: "string", bodies: "bool", chars: "int" },
     toStep: ({ sub, id, ...rest }) => {
-      const max = rest.max === undefined ? {} : { max: rest.max as number };
+      const chars = rest.chars === undefined ? {} : { chars: rest.chars as number };
       if (sub === undefined) {
         if (rest.filter !== undefined) regexFlag(String(rest.filter), "filter");
         return {
           ...(rest.filter === undefined ? {} : { filter: rest.filter as string }),
           ...(rest.bodies ? { bodies: true } : {}),
-          ...max,
+          ...chars,
         };
       }
       if (id === undefined) throw new SpecError("net body needs <requestId>", "sub");
       if (rest.filter !== undefined || rest.bodies)
         throw new SpecError("--filter and --bodies go with net, not net body", "sub");
-      return { body: id as string, ...max };
+      return { body: id as string, ...chars };
     },
     toRaw: (s) =>
       "body" in s
-        ? { sub: "body", id: s.body, max: s.max }
-        : { filter: s.filter, bodies: s.bodies, max: s.max },
+        ? { sub: "body", id: s.body, chars: s.chars }
+        : { filter: s.filter, bodies: s.bodies, chars: s.chars },
   },
   eval: {
-    usage: "eval [--max N] <js>",
+    usage: "eval [--chars N] <js>",
     summary: "run JS in the page (the rest of the line); prints the JSON result",
-    examples: ["eval document.title", "eval --max 200 [...document.links].map((a) => a.href)"],
+    examples: ["eval document.title", "eval --chars 200 [...document.links].map((a) => a.href)"],
     args: [{ name: "js", kind: "rest" }],
-    flags: { max: "int" },
+    flags: { chars: "int" },
   },
   shot: {
     usage: "shot [ref] [--full] [--out path]",

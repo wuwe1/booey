@@ -3,7 +3,7 @@
 // version. The adapter is picked by the checkout's package major; a checkout with
 // no adapter is an error, never a skip.
 //
-// make({ lib, base, browser, rec, cli }) returns:
+// make({ lib, base, browser, rec, cli, root }) returns:
 //   browsers()                  -> connected browsers        uncounted setup only
 //   tabs()                      -> [{ tab, url }]            uncounted setup only
 //   open(url)                   -> tab                       new tab, ready to read
@@ -182,8 +182,11 @@ function v3({ lib, base, browser, rec, cli }) {
  * takes). Attach is implicit, Network is always recorded, settle and waits are
  * the daemon's, and cross-site frames are always reached.
  */
-function v4({ lib, base, browser, rec, cli }) {
+function v4({ lib, base, browser, rec, cli, root }) {
   const b = lib.booey({ port: Number(new URL(base).port), autoStart: false, browser });
+  // The character budget was `max` until it became `chars` (a count it never was).
+  const grammar = readFileSync(join(root, "daemon/run/commands.ts"), "utf8");
+  const whole = { [grammar.includes('chars: "int"') ? "chars" : "max"]: 50_000_000 };
   const ok = (r, what) => {
     if (!r.ok) throw new Error(`${what} failed: ${r.text}`);
     return r;
@@ -204,7 +207,7 @@ function v4({ lib, base, browser, rec, cli }) {
     open: (url) => rec.time("open", () => b.open(url)),
     findTab: (re) => rec.time("findTab", () => b.tab(re)),
     async eval(tab, fn) {
-      const r = await onTab(tab, [{ cmd: "eval", js: `(${fn})()`, max: 50_000_000 }], "eval");
+      const r = await onTab(tab, [{ cmd: "eval", js: `(${fn})()`, ...whole }], "eval");
       return r.steps[0].result.value;
     },
     async settle(tab) {
@@ -219,7 +222,7 @@ function v4({ lib, base, browser, rec, cli }) {
           { cmd: "eval", js: `(${trigger})()` },
           { cmd: "wait", cond: { response: re.source } },
           { cmd: "wait", cond: { idle: true } },
-          { cmd: "net", filter: re.source, bodies: true, max: 50_000_000 },
+          { cmd: "net", filter: re.source, bodies: true, ...whole },
         ],
         "capture",
       );

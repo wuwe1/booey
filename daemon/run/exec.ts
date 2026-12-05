@@ -145,7 +145,10 @@ async function evalRead(tab: Tab, lease: Lease, expression: string): Promise<unk
 /** Text cut to `max` characters, the cut said in words. */
 function capped(text: string, max: number): { text: string; cut: boolean } {
   if (text.length <= max) return { text, cut: false };
-  return { text: `${text.slice(0, max)}\n… ${text.length - max} more chars (--max N)`, cut: true };
+  return {
+    text: `${text.slice(0, max)}\n… ${text.length - max} more chars (--chars N)`,
+    cut: true,
+  };
 }
 
 /** A value on the ✓ line when it is short and one line, else under it. */
@@ -322,7 +325,7 @@ async function bodyOf(tab: Tab, lease: Ctx["lease"], rec: NetRecord, max: number
 function bodyText(b: Body, requestId: string): string {
   if (b.body === null) return `(no body: ${b.error})`;
   if (b.base64)
-    return `(binary body, ${b.body.length} base64 chars; net body ${requestId} --max N)`;
+    return `(binary body, ${b.body.length} base64 chars; net body ${requestId} --chars N)`;
   return b.body;
 }
 
@@ -666,7 +669,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
   async snap(ctx, s) {
     const snap = await use(ctx).snapshot({
       ...(s.ref ? { scope: s.ref } : {}),
-      ...(s.max ? { max: s.max } : {}),
+      ...(s.chars ? { max: s.chars } : {}),
       ...(s.all ? { all: true } : {}),
       ...(s.interactive ? { interactive: true } : {}),
       ...(s.new ? { new: true } : {}),
@@ -687,8 +690,12 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
     };
   },
   async find(ctx, s) {
-    const f = await use(ctx).find(s.text, s.role, s.max);
-    return { result: f, note: `${f.refs} match${f.refs === 1 ? "" : "es"}`, body: f.text };
+    const f = await use(ctx).find(s.text, s.role, s.chars);
+    // Count every match, not only the ones the budget let through: "0 matches"
+    // for a match the budget cut read as "not on the page".
+    const total = f.refs + (f.cut?.lines ?? 0);
+    const note = `${total} match${total === 1 ? "" : "es"}${f.cut ? `, ${f.refs} shown (--chars N shows more)` : ""}`;
+    return { result: f, note, body: f.text };
   },
   async get(ctx, s) {
     const tab = use(ctx);
@@ -718,7 +725,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
         }[s.what],
       );
     if (value == null) return { result: { value: null, cut: false }, note: "null" };
-    const { text, cut } = capped(String(value), s.max ?? READ_MAX);
+    const { text, cut } = capped(String(value), s.chars ?? READ_MAX);
     return { result: { value: text, cut }, ...shown(cut ? text : q(text)) };
   },
   click: (ctx, s) =>
@@ -764,14 +771,14 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
       t0,
       deadline: t0 + timeout,
       timeout,
-      max: s.max ?? READ_MAX,
+      max: s.chars ?? READ_MAX,
     });
   },
   async net(ctx, s) {
     const tab = use(ctx);
     const att = await tab.ensureAttached();
     const net = att.watch.net;
-    const max = s.max ?? READ_MAX;
+    const max = s.chars ?? READ_MAX;
     if ("body" in s) {
       const rec = net.records.get(s.body);
       if (!rec)
@@ -830,7 +837,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
     }
     const v = r?.result;
     const json = v?.type === "undefined" ? "undefined" : (JSON.stringify(v?.value) ?? "undefined");
-    const { text, cut } = capped(json, s.max ?? READ_MAX);
+    const { text, cut } = capped(json, s.chars ?? READ_MAX);
     return { result: { value: cut ? text : v?.value, cut }, ...shown(text) };
   },
   async shot(ctx, s) {

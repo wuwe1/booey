@@ -193,8 +193,8 @@ ref that a snapshot of the page showed (see Refs).
 | `back` | go back in history | ✓ |
 | `forward` | go forward in history | ✓ |
 | `reload` | reload the current tab | ✓ |
-| `snap [ref] [--all] [--max N] [--new] [-i] [--fp] [--ax]` | page text with refs; scoped to ref's subtree; --new only nodes new since the last snap; --fp also every ref in scope with its fingerprint (JSON result, for heal); --ax roles and names from Chrome's accessibility tree (slower; when a name looks wrong) |  |
-| `find <text> [--role r] [--max N]` | refs whose name or text contains text, with their heading/landmark context |  |
+| `snap [ref] [--all] [--chars N] [--new] [-i] [--fp] [--ax]` | page text with refs; scoped to ref's subtree; --new only nodes new since the last snap; --fp also every ref in scope with its fingerprint (JSON result, for heal); --ax roles and names from Chrome's accessibility tree (slower; when a name looks wrong) |  |
+| `find <text> [--role r] [--chars N]` | refs whose name or text contains text, with their heading/landmark context |  |
 | `get text\|value\|html [ref] \| get attr <ref> <name> \| get url\|title` | read text, a value, HTML, an attribute, the URL, or the title |  |
 | `click <ref> [--double] [--right]` | click the element's visible centre, after a hit test | ✓ |
 | `hover <ref>` | move the pointer over the element | ✓ |
@@ -206,9 +206,9 @@ ref that a snapshot of the page showed (see Refs).
 | `uncheck <ref>` | make a checkbox unchecked (clicks it if it is checked) | ✓ |
 | `scroll <ref> \| scroll up\|down [px]` | scroll an element into view, or the page by px (default one viewport) | ✓ |
 | `dialog accept [text] \| dialog dismiss` | answer the open JS dialog (text answers a prompt) | ✓ |
-| `wait <ms> \| wait <ref> \| wait --text s \| --gone s \| --url re \| --response re [--max N] \| --idle  [--timeout ms]` | wait for one condition (default timeout 10s): a fixed time, a ref visible, body text shown or gone, the URL, a response, or no load and no request for 100ms |  |
-| `net [--filter re] [--bodies] [--max N] \| net body <requestId> [--max N]` | the requests seen since the attach (the last 500): id, status, method, type, url; --bodies adds each response body; net body prints one |  |
-| `eval [--max N] <js>` | run JS in the page (the rest of the line); prints the JSON result |  |
+| `wait <ms> \| wait <ref> \| wait --text s \| --gone s \| --url re \| --response re [--chars N] \| --idle  [--timeout ms]` | wait for one condition (default timeout 10s): a fixed time, a ref visible, body text shown or gone, the URL, a response, or no load and no request for 100ms |  |
+| `net [--filter re] [--bodies] [--chars N] \| net body <requestId> [--chars N]` | the requests seen since the attach (the last 500): id, status, method, type, url; --bodies adds each response body; net body prints one |  |
+| `eval [--chars N] <js>` | run JS in the page (the rest of the line); prints the JSON result |  |
 | `shot [ref] [--full] [--out path]` | screenshot to a file; prints the path |  |
 | `events +sel -sel ...` | add or remove extra event selectors on the tab (Page/Network/Target are always on) |  |
 | `cdp [--frame f1] <Domain.method> [json]` | raw CDP on the tab (escape hatch), or in out-of-process frame f1's session; the rest of the line is the params |  |
@@ -243,9 +243,12 @@ The response then has the failed step's status, and its body is the error fields
 (`error`, `code`, `retriable`) together with the whole RunResult. Nothing is
 retried after it reached the page.
 
-**Budgets.** One `snap` or `find`: 6000 characters (`--max N`; `--all` means
-60000, and no budget goes above 60000). One `get`, `eval` or `cdp` value, one
-`net` step, one response body: 4000 (`--max N` where the command takes it). The whole transcript: `maxOut`
+**Budgets.** Every budget counts characters, never items. One `snap` or `find`:
+6000 characters (`--chars N`; `--all` means 60000, and no budget goes above
+60000). One `get`, `eval` or `cdp` value, one `net` step, one response body: 4000
+(`--chars N` where the command takes it). `find`'s receipt counts every match,
+also those the budget cut (`3 matches, 1 shown`). The flag was `--max` (the JSON
+field `max`) before; the old spelling is 400 `BAD_SCRIPT` naming the new one. The whole transcript: `maxOut`
 (30000). The run: `timeoutMs` (60000), then 504 `TIMEOUT`. One `wait`: 10000
 (`--timeout ms`). A cut is always printed, with how to see the rest.
 
@@ -285,7 +288,7 @@ waited for in the message. Nothing polls.
 | `wait <ms>` | that much time passed | a timer |
 | `wait --idle` | no load in progress and no request in flight for 100ms (see Settle) | events |
 | `wait --url re` | the main frame's URL matches (at once if it already does) | events |
-| `wait --response re [--max N]` | a response finished whose URL matches, to a request that started after the previous step began (after the wait began, when it is the first step); the result carries the record and its body (cut to `--max`, default 4000) | events |
+| `wait --response re [--chars N]` | a response finished whose URL matches, to a request that started after the previous step began (after the wait began, when it is the first step); the result carries the record and its body (cut to `--chars`, default 4000) | events |
 | `wait --text s` | the main frame's `document.body.innerText` contains `s` (case-sensitive) | page |
 | `wait --gone s` | it no longer does (at once if it never did) | page |
 | `wait <ref>` | the ref's element is attached, has a non-empty box, and is not `visibility:hidden` | page |
@@ -308,14 +311,14 @@ that tab waits behind it, as it would behind the run's lease.
 
 ### Requests
 
-`net [--filter re] [--bodies] [--max N]` lists the requests the attachment saw
+`net [--filter re] [--bodies] [--chars N]` lists the requests the attachment saw
 since it attached, the last 500, one line each: `<requestId> <status|pending|failed
 reason> <method> <type> <url>  <ms>`. A line above them says how many older ones
 were let go. Network is a base event, so there is nothing to subscribe first.
 `--filter` is a regex on the URL. `--bodies` puts each finished response's body
 under it (`Network.getResponseBody`); `net body <requestId>` prints one. A body
 Chrome no longer holds (an earlier document's, or after a detach) reads `(no
-body: <Chrome's reason>)`; a binary body is named, not printed. `--max` (default
+body: <Chrome's reason>)`; a binary body is named, not printed. `--chars` (default
 4000) caps each body and the step's whole text, and the cut is printed. The
 result carries the records with `body`, `base64`, `cut`, and `json` when the body
 parses. `net body` of a request never seen is 404 `NOT_FOUND`.
@@ -404,7 +407,7 @@ one, and its role does too when it is an ARIA role (lowercase; not `generic` or
 refs. It is the fallback when a derived name is wrong; `test:e2e` checks on every
 run that the two agree on the fixture pages.
 
-`snap [ref] [--all] [--max N] [--new] [-i] [--fp] [--ax]` captures, renders, and records
+`snap [ref] [--all] [--chars N] [--new] [-i] [--fp] [--ax]` captures, renders, and records
 the refs it shows. Its result:
 
 ```jsonc
@@ -1082,7 +1085,7 @@ await tab.do({ cmd: "click", ref: "e52" });   // throws BooeyError on failure
 - `BooeyTab`: `handle`; `info` (the latest `TabSummary` a result gave for it);
   `run`; `do(step)`, which resolves with `ResultOf<S>`, the step's typed result,
   and throws `BooeyError` with the step's `code`, `retriable`, `status` and the
-  `run`; `activate({focus?})`; `snap({ref?, max?, all?, interactive?, new?,
+  `run`; `activate({focus?})`; `snap({ref?, chars?, all?, interactive?, new?,
   fp?})`; `eval(fn, ...args)` or `eval(expression)` (the function ships as
   source with JSON args; a page exception throws `PAGE_ERROR`); `capture(urlRe,
   during, {idleCapMs?})`, which runs `during`, waits for `wait --idle` (at most

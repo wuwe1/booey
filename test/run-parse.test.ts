@@ -41,7 +41,7 @@ test("steps carry the shapes the executor reads", () => {
       "scroll down",
       "wait --idle",
       "wait e5 --timeout 300",
-      "wait --response api/cart --max 50",
+      "wait --response api/cart --chars 50",
       "events +console -dom",
       'cdp Page.navigate {"url": "https://a.example/#x"}',
     ].join("\n"),
@@ -55,7 +55,7 @@ test("steps carry the shapes the executor reads", () => {
     { cmd: "scroll", dir: "down" },
     { cmd: "wait", cond: { idle: true } },
     { cmd: "wait", cond: { ref: "e5" }, timeout: 300 },
-    { cmd: "wait", cond: { response: "api/cart" }, max: 50 },
+    { cmd: "wait", cond: { response: "api/cart" }, chars: 50 },
     { cmd: "events", add: ["console"], remove: ["dom"] },
     { cmd: "cdp", method: "Page.navigate", params: { url: "https://a.example/#x" } },
   ]);
@@ -93,10 +93,10 @@ test("comments and blank lines are skipped; a # inside a token or in eval stays"
 });
 
 test("flags may come before eval's JS; -i is --interactive", () => {
-  assert.deepEqual(steps("eval --max 10 a --max b").steps[0], {
+  assert.deepEqual(steps("eval --chars 10 a --chars b").steps[0], {
     cmd: "eval",
-    js: "a --max b",
-    max: 10,
+    js: "a --chars b",
+    chars: 10,
   });
   assert.deepEqual(steps("snap -i").steps[0], { cmd: "snap", interactive: true });
 });
@@ -129,7 +129,7 @@ test("parse errors carry line and column, every one of them, and nothing else is
 });
 
 test("more problems: too many args, a flag without its value, both settle flags", () => {
-  const errs = errors("click e1 e2\nsnap --max\nclick e1 --settle 5 --no-settle\nopen");
+  const errs = errors("click e1 e2\nsnap --chars\nclick e1 --settle 5 --no-settle\nopen");
   assert.deepEqual(
     errs.map((e) => [e.line, e.col]),
     [
@@ -185,12 +185,12 @@ test("help lists every command with its usage", () => {
   for (const spec of Object.values(COMMAND_SPECS)) assert.ok(help.includes(spec.usage), spec.usage);
 });
 
-test("wait takes exactly one condition; regexes are checked; --max goes with --response", () => {
+test("wait takes exactly one condition; regexes are checked; --chars goes with --response", () => {
   const errs = errors(
     [
       "wait",
       "wait --url (",
-      "wait --idle --max 5",
+      "wait --idle --chars 5",
       "wait 5s",
       'wait --text ""',
       "wait e5 --gone x",
@@ -202,7 +202,7 @@ test("wait takes exactly one condition; regexes are checked; --max goes with --r
   );
   assert.match(errs[0]!.message, /wait needs <ms>, <ref>, --text/);
   assert.match(errs[1]!.message, /bad regex \(/);
-  assert.match(errs[2]!.message, /--max goes with --response/);
+  assert.match(errs[2]!.message, /--chars goes with --response/);
   assert.match(errs[3]!.message, /want a number of ms or a ref like e52, got 5s/);
   assert.match(errs[4]!.message, /wait --text needs a value/);
   assert.match(errs[5]!.message, /wait takes one condition, got target and gone/);
@@ -224,9 +224,9 @@ test("wait takes exactly one condition; regexes are checked; --max goes with --r
 });
 
 test("net lists or prints one body; its flags do not mix", () => {
-  assert.deepEqual(steps("net --filter api --bodies\nnet body 12.3 --max 9").steps, [
+  assert.deepEqual(steps("net --filter api --bodies\nnet body 12.3 --chars 9").steps, [
     { cmd: "net", filter: "api", bodies: true },
-    { cmd: "net", body: "12.3", max: 9 },
+    { cmd: "net", body: "12.3", chars: 9 },
   ]);
   const errs = errors(
     ["net body", "net body 1 --bodies", "net --filter (", "net bodies"].join("\n"),
@@ -247,4 +247,15 @@ test("REST_COMMANDS (the CLI's one-line sugar reads it) is exactly the commands 
     .map(([cmd]) => cmd)
     .sort();
   assert.deepEqual(rest, [...REST_COMMANDS].sort());
+});
+
+test("a renamed flag says its new name and why, in a script and in JSON", () => {
+  const errs = errors('find "Add to cart" --max 5\nsnap --max 2000');
+  assert.equal(errs.length, 2);
+  for (const e of errs)
+    assert.match(e.message, /--max is now --chars \(a character budget, not a count/);
+  assert.equal(errs[0]!.col, 20);
+  const json = parseSteps([{ cmd: "eval", js: "1", max: 10 }]);
+  assert.ok("errors" in json);
+  assert.match(json.errors[0]!.message, /--max is now --chars.*field "max" is "chars"/);
 });

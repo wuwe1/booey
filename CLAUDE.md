@@ -383,19 +383,20 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=251` (protocol) and `PASS=67`
+`npm test` runs two suites in order. Expect `PASS=254` (protocol) and `PASS=67`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=20`) because it builds a tarball — see
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (82, among
+pure-function unit tests (83, among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
 window (not before the last load ends, not from the attach's start), and the /run grammar: every
 `COMMAND_SPECS` example round-trips script → steps → script and through JSON,
-parse errors carry line and column, and `wait` / `net` take one shape each; the
+parse errors carry line and column, a renamed flag (`--max`, now `--chars`)
+names its new spelling, and `wait` / `net` take one shape each; the
 generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
@@ -476,7 +477,8 @@ filter answers empty when the wait runs out), the tab operations (open,
 activate and `*active` in `tabs`, close, 404 `UNKNOWN_TAB`), that every removed
 route (v7's and the v3 L3 one) is 404 `NOT_FOUND`, an action's `target` fingerprint and the parsed
 `step` on its outcome, `snap --ax` taking names from the AX tree (the mock's
-carry " (ax)") with the same refs, `snap --fp` listing every ref (an OOPIF's too) past a cut
+carry " (ax)") with the same refs, `find` counting the matches its budget
+cut, `snap --fp` listing every ref (an OOPIF's too) past a cut
 text, and those refs resolving, `cdp --frame` in the fake OOPIF's session (404
 for a frame never seen or detached), reconnect (WS drop with the worker alive
 keeps the attachment, refs, and cursor with `truncated`; a navigation during the
@@ -553,7 +555,8 @@ while an alert is open is ANSWERS_DURING_DIALOG"; a `nameOf` that ignores
 `aria-label` fails "contract: derived names equal Chrome's AX names" and lists
 each element with both names; no `Page.enable` barrier in
 `act` fails "a click whose navigation starts 120ms later: navigated →, seen
-through the barrier"; a grace on every action fails "a click that requested no
+through the barrier"; a `find` receipt that counts only the
+lines shown fails "find counts every match"; a grace on every action fails "a click that requested no
 navigation pays no 150ms grace"; dropping the loaderId check fails "a ref from before a
 navigation is 409 STALE_REF"; skipping the hit test fails "a covered element is
 409 NOT_INTERACTABLE"; clicking where the snapshot saw the element (by position)

@@ -331,10 +331,11 @@ async function startSide(root, name, mode, ctx) {
         browser,
         rec,
         cli: (args) => cli(rec, args, browser),
+        root,
       }),
     /** Setup/cleanup ops: they dial the daemon directly and are never counted. */
     direct: (browser) =>
-      make({ lib, base: `http://127.0.0.1:${daemonPort}`, browser, rec: UNTIMED }),
+      make({ lib, base: `http://127.0.0.1:${daemonPort}`, browser, rec: UNTIMED, root }),
   };
   const cli = async (rec, args, browser) => {
     rec.procs++;

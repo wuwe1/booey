@@ -17,6 +17,7 @@ import {
   type CommandSpec,
   type FlagKind,
   type Raw,
+  RENAMED,
   SpecError,
 } from "./commands.ts";
 
@@ -188,6 +189,8 @@ function parseLine(line: string): Step | null {
     if (flagName !== null) {
       const kind = flags[flagName];
       if (!kind) {
+        const renamed = RENAMED[flagName];
+        if (renamed) throw new SpecErrorAt(renamed, tok.col);
         const known = Object.keys(flags).map((f) => `--${f}`);
         throw new SpecErrorAt(
           `${cmd} has no flag ${tok.text}${known.length ? `; flags: ${known.join(" ")}` : ""}`,
@@ -276,7 +279,12 @@ function checkStep(input: unknown): Step {
     if (v === undefined) continue;
     const arg = args.get(k);
     const flag = flags[k];
-    if (!arg && !flag) throw new SpecError(`${cmd} has no field ${JSON.stringify(k)}`);
+    if (!arg && !flag)
+      throw new SpecError(
+        RENAMED[k]
+          ? `${RENAMED[k]}: field "${k}" is "chars"`
+          : `${cmd} has no field ${JSON.stringify(k)}`,
+      );
     if (flag === "bool") {
       if (typeof v !== "boolean") throw new SpecError(`${k}: want true or false`);
       if (!v) delete raw[k];

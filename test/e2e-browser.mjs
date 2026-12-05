@@ -676,7 +676,7 @@ try {
 
     const listed = await runReq({
       tab: shopTab,
-      script: "net --filter /api/reviews --bodies --max 20000",
+      script: "net --filter /api/reviews --bodies --chars 20000",
     });
     const allReviews = listed.body.steps?.[0]?.result?.records ?? [];
     const reviews = allReviews.slice(-5);

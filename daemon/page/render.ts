@@ -350,7 +350,7 @@ export function findLines(
     shown.push(i);
   });
   if (!out.length && !dropped) out.push(`nothing interactive matches ${q(text)}`);
-  const cut = dropped ? { lines: dropped, hint: "--max N, or narrow it with --role" } : null;
+  const cut = dropped ? { lines: dropped, hint: "--chars N, or narrow it with --role" } : null;
   if (cut) out.push(`… ${dropped} more match${dropped === 1 ? "" : "es"} (${cut.hint})`);
   return { text: out.join("\n"), shown, cut };
 }
