@@ -54,7 +54,7 @@ import {
   RefTable,
   refOf,
 } from "./page/refs.ts";
-import { findLines, type Rendered, render } from "./page/render.ts";
+import { findLines, matchesOf, type Rendered, render } from "./page/render.ts";
 import { dialogOpenError, PAGE_EXPR, PageWatch } from "./page/settle.ts";
 import type { TabHandle } from "./run/ast.ts";
 import {
@@ -696,10 +696,40 @@ export class Tab {
     return { text: r.text, refs: r.shown.length, cut: r.cut };
   }
 
+  /**
+   * An action's `--find`: the one element `find` would list, by ref. Every match
+   * is remembered, so the refs an AMBIGUOUS_MATCH lists work in the next step.
+   */
+  async locate(text: string, role: string | undefined): Promise<Ref> {
+    const { model, pins } = await this.capture();
+    const hits = matchesOf(model, text, role);
+    this.refs.remember(
+      model,
+      pins,
+      hits.map((h) => h.index),
+    );
+    if (hits.length === 1) return refOf(model.nodes[hits[0]!.index]!);
+    const what = `${JSON.stringify(text)}${role ? ` --role ${role}` : ""}`;
+    if (!hits.length)
+      throw new BooeyError(
+        "NO_MATCH",
+        `nothing visible and interactive matches ${what}; snap to see the page, or wait --text first`,
+      );
+    const shown = hits.slice(0, LOCATE_LIST).map((h) => `  ${h.line}`);
+    if (hits.length > LOCATE_LIST) shown.push(`  … ${hits.length - LOCATE_LIST} more`);
+    throw new BooeyError(
+      "AMBIGUOUS_MATCH",
+      `${hits.length} elements match ${what}; act on one by ref, or narrow it with --role:\n${shown.join("\n")}`,
+    );
+  }
+
   private log(msg: string): void {
     this.registry.log(`[${this.browser.name}] ${msg}`);
   }
 }
+
+/** How many candidates an AMBIGUOUS_MATCH lists. */
+const LOCATE_LIST = 10;
 
 // ---- Browser ----
 

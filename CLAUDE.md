@@ -178,7 +178,10 @@ dist/               build output, gitignored, publish only
   sent; a problem is 400 `BAD_SCRIPT` with line and column. The current tab is
   script-local (`-t`, `open`, `tab`); the daemon holds none between scripts. A
   failed step stops the run; the response has its status and still carries the
-  whole `RunResult`. Nothing is retried after it reached the page.
+  whole `RunResult`. Nothing is retried after it reached the page. An action
+  names its element by ref or by `--find` (`Tab.locate`: the one match of
+  `matchesOf`, the rule `find` prints by; then the ref path as usual). Keep one
+  matching rule; do not add a second locator syntax.
 - **A run leases each tab it acts on** (`sched.ts`). Its first exclusive command
   on a tab takes the lane's lease until the run ends; another caller's exclusive
   CDP command is stepped over in the queue for up to `BOOEY_LEASE_WAIT_MS`
@@ -282,7 +285,8 @@ dist/               build output, gitignored, publish only
   (`daemon/page/`). No AX tree by default: roles and names are derived in the
   daemon and checked against Chrome's AX names, on recorded fixtures
   (`test/capture.test.ts`) and live in `test:e2e` (`snap --fp` against `snap --fp
-  --ax` on `test/fixtures/aria.html`, shop and twins). `snap --ax` is the escape
+  --ax` on `test/fixtures/aria.html`, shop and twins; then `fill --find` and
+  `check --find` there, and a `--find` two buttons match). `snap --ax` is the escape
   hatch: names and ARIA roles from `Accessibility.getFullAXTree`, the same refs.
   A name a real page gets wrong: `node scripts/ax-diff.mjs t4`, then add the
   pattern to `test/fixtures/aria.html`.
@@ -383,26 +387,27 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=254` (protocol) and `PASS=67`
+`npm test` runs two suites in order. Expect `PASS=260` (protocol) and `PASS=69`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=20`) because it builds a tarball — see
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (83, among
+pure-function unit tests (84, among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
 window (not before the last load ends, not from the attach's start), and the /run grammar: every
 `COMMAND_SPECS` example round-trips script → steps → script and through JSON,
 parse errors carry line and column, a renamed flag (`--max`, now `--chars`)
-names its new spelling, and `wait` / `net` take one shape each; the
+names its new spelling, an action takes a ref or `--find` (never both, `--find`
+first), and `wait` / `net` take one shape each; the
 generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=79`). The Chromium is the build of the pinned `playwright-core`
+(`PASS=81`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
 overrides), so the browser moves only when package-lock moves. CI's `e2e` job
 runs it on every push, and dependabot proposes a `playwright-core` bump weekly:
@@ -478,7 +483,8 @@ activate and `*active` in `tabs`, close, 404 `UNKNOWN_TAB`), that every removed
 route (v7's and the v3 L3 one) is 404 `NOT_FOUND`, an action's `target` fingerprint and the parsed
 `step` on its outcome, `snap --ax` taking names from the AX tree (the mock's
 carry " (ax)") with the same refs, `find` counting the matches its budget
-cut, `snap --fp` listing every ref (an OOPIF's too) past a cut
+cut, `click --find` (one match acts and names its ref; none 404 `NO_MATCH`;
+several 400 `AMBIGUOUS_MATCH` listing refs that then work), `snap --fp` listing every ref (an OOPIF's too) past a cut
 text, and those refs resolving, `cdp --frame` in the fake OOPIF's session (404
 for a frame never seen or detached), reconnect (WS drop with the worker alive
 keeps the attachment, refs, and cursor with `truncated`; a navigation during the
@@ -513,7 +519,7 @@ status, `retriable` and run), `eval` (function with args, expression,
 `PAGE_ERROR`), `snap` (cut, scope 404, `new`, a cross-site frame), `capture`
 (only responses that started after the call), `events()` (a `truncated` gap
 first over an overflowed ring, parks until the next event, a `reset` gap for
-another boot's cursor), `activate()`, L3 heal (`record`; an exact `replay`; a
+another boot's cursor), `activate()`, L3 heal (`record`, also of a `click --find`; an exact `replay`; a
 replay after the mock's `redesign` page heals, says `migrated`, and the migrated
 cache then hits exactly; twins stop with `needsInference`), `AMBIGUOUS_BROWSER`, and the
 daemon process: `UNREACHABLE` with `autoStart: false`, auto-start on a free port
@@ -556,7 +562,9 @@ while an alert is open is ANSWERS_DURING_DIALOG"; a `nameOf` that ignores
 each element with both names; no `Page.enable` barrier in
 `act` fails "a click whose navigation starts 120ms later: navigated →, seen
 through the barrier"; a `find` receipt that counts only the
-lines shown fails "find counts every match"; a grace on every action fails "a click that requested no
+lines shown fails "find counts every match"; a `locate` that remembers no
+candidate fails "...and those refs work in the next run"; a `record` that keeps
+`--find` fails "record of a click --find keeps neither"; a grace on every action fails "a click that requested no
 navigation pays no 150ms grace"; dropping the loaderId check fails "a ref from before a
 navigation is 409 STALE_REF"; skipping the hit test fails "a covered element is
 409 NOT_INTERACTABLE"; clicking where the snapshot saw the element (by position)

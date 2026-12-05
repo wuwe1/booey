@@ -25,7 +25,7 @@
 
 import { createHash } from "node:crypto";
 import type { Ref } from "../../daemon/page/refs.ts";
-import type { ActReceipt, BooeyTab, Fingerprint, RunResult, Step } from "./index.ts";
+import type { ActReceipt, BooeyTab, Fingerprint, RunResult, Step, Target } from "./index.ts";
 
 export type { Fingerprint };
 
@@ -52,11 +52,13 @@ const ACTIONS: ReadonlySet<string> = new Set<ActionCmd>([
   "scroll",
 ]);
 type ActionStep = Extract<Step, { cmd: ActionCmd }>;
-type WithoutRef<T> = T extends unknown ? Omit<T, "ref"> : never;
-export type CachedStep = WithoutRef<ActionStep>;
+/** How the step named its element: a ref, or `--find` (with `--role`). The fingerprint replaces both. */
+type TargetKey = "ref" | "find" | "role";
+type WithoutTarget<T> = T extends unknown ? Omit<T, TargetKey> : never;
+export type CachedStep = WithoutTarget<ActionStep>;
 
 export interface CachedAction {
-  /** The step without its ref. */
+  /** The step without its ref or `--find`: replay names the element by ref. */
   step: CachedStep;
   /** The element it acted on; null when it named none (`press`, `type` into the focus, `scroll down`). */
   fp: Fingerprint | null;
@@ -245,6 +247,11 @@ function withoutRef<T extends { ref?: unknown }>(x: T): Omit<T, "ref"> {
   return rest;
 }
 
+function withoutTarget(s: ActionStep): CachedStep {
+  const { ref: _r, find: _f, role: _o, ...rest } = s as ActionStep & Target;
+  return rest as CachedStep;
+}
+
 /**
  * Run cached actions in order, each on its element found again (see the top of
  * this file). The page's fingerprints come from one `snap --fp`, taken again
@@ -300,7 +307,7 @@ export function record(run: RunResult): CachedAction[] {
     if (!("ok" in o) || !o.ok || !ACTIONS.has(o.step.cmd)) continue;
     const target = (o.result as ActReceipt).target;
     out.push({
-      step: withoutRef(o.step as ActionStep & { ref?: Ref }) as CachedStep,
+      step: withoutTarget(o.step as ActionStep) as CachedStep,
       fp: target ? withoutRef(target) : null,
     });
   }

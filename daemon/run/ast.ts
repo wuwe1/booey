@@ -27,6 +27,18 @@ export type WaitCond =
   | { ref: Ref }
   | { response: string };
 
+/**
+ * An action's element: a ref a snapshot showed, or `find` (with `role`), the
+ * one element `find` would list. Exactly one of `ref` and `find`; the grammar
+ * checks it (`targetStep` in commands.ts). Flat, not a union, so the grammar's
+ * `Omit<Step, "cmd">` keeps every field.
+ */
+export interface Target {
+  ref?: Ref;
+  find?: string;
+  role?: string;
+}
+
 export type Step =
   | { cmd: "browsers" }
   | { cmd: "tabs"; browser?: string }
@@ -56,14 +68,14 @@ export type Step =
       name?: string;
       chars?: number;
     }
-  | ({ cmd: "click"; ref: Ref; double?: boolean; right?: boolean } & SettleFlags)
-  | ({ cmd: "hover"; ref: Ref } & SettleFlags)
-  | ({ cmd: "fill"; ref: Ref; text: string; submit?: boolean } & SettleFlags)
+  | ({ cmd: "click"; double?: boolean; right?: boolean } & Target & SettleFlags)
+  | ({ cmd: "hover" } & Target & SettleFlags)
+  | ({ cmd: "fill"; text: string; submit?: boolean } & Target & SettleFlags)
   | ({ cmd: "type"; text: string; ref?: Ref } & SettleFlags)
   | ({ cmd: "press"; key: string } & SettleFlags)
-  | ({ cmd: "select"; ref: Ref; option: string } & SettleFlags)
-  | ({ cmd: "check"; ref: Ref } & SettleFlags)
-  | ({ cmd: "uncheck"; ref: Ref } & SettleFlags)
+  | ({ cmd: "select"; option: string } & Target & SettleFlags)
+  | ({ cmd: "check" } & Target & SettleFlags)
+  | ({ cmd: "uncheck" } & Target & SettleFlags)
   | ({ cmd: "scroll"; ref?: Ref; dir?: "up" | "down"; px?: number } & SettleFlags)
   | ({ cmd: "dialog"; accept: boolean; text?: string } & SettleFlags)
   | { cmd: "wait"; cond: WaitCond; timeout?: number; chars?: number }

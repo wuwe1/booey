@@ -119,7 +119,10 @@ test("parse errors carry line and column, every one of them, and nothing else is
   const at = errs.map((e) => `${e.line}:${e.col}`);
   assert.deepEqual(at, ["2:1", "3:10", "4:7", "5:9", "6:5", "7:6", "8:19", "9:7"]);
   assert.match(errs[0]!.message, /unknown command "frobnicate"; commands: browsers/);
-  assert.match(errs[1]!.message, /click has no flag --dubble; flags: --double --right --settle/);
+  assert.match(
+    errs[1]!.message,
+    /click has no flag --dubble; flags: --find --role --double --right --settle/,
+  );
   assert.match(errs[2]!.message, /want a ref like e52/);
   assert.match(errs[3]!.message, /unterminated quote/);
   assert.match(errs[4]!.message, /get attr needs <ref> <name>/);
@@ -258,4 +261,52 @@ test("a renamed flag says its new name and why, in a script and in JSON", () => 
   const json = parseSteps([{ cmd: "eval", js: "1", max: 10 }]);
   assert.ok("errors" in json);
   assert.match(json.errors[0]!.message, /--max is now --chars.*field "max" is "chars"/);
+});
+
+test("an action names its element by ref or by --find (with --role), never both", () => {
+  assert.deepEqual(
+    steps(
+      [
+        'click --find "Add to cart" --role button',
+        "fill --find Email a@b.example --submit",
+        'select --find "Sort by" "Price: high"',
+        "check --find Remember",
+      ].join("\n"),
+    ).steps.slice(0, 2),
+    [
+      { cmd: "click", find: "Add to cart", role: "button" },
+      { cmd: "fill", find: "Email", text: "a@b.example", submit: true },
+    ],
+  );
+  const errs = errors(
+    [
+      "click e5 --find Save",
+      "click --role button",
+      "click",
+      'fill "a@b" --find Email',
+      'click --find ""',
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    errs.map((e) => e.line),
+    [1, 2, 3, 4, 5],
+  );
+  assert.match(errs[0]!.message, /give a ref or --find, not both/);
+  assert.match(errs[1]!.message, /--role goes with --find/);
+  assert.match(errs[2]!.message, /click needs <ref>; usage: click <ref>\|--find text/);
+  assert.match(
+    errs[3]!.message,
+    /want a ref like e52.*\(or --find <text>, before the other arguments\)/,
+  );
+  assert.match(errs[4]!.message, /--find needs some text/);
+  const json = parseSteps([
+    { cmd: "click", find: "Save" },
+    { cmd: "click", ref: "e1", find: "Save" },
+    { cmd: "hover" },
+  ]);
+  assert.ok("errors" in json);
+  assert.deepEqual(
+    json.errors.map((e) => e.line),
+    [2, 3],
+  );
 });

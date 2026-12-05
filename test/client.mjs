@@ -308,6 +308,19 @@ try {
     `${hit.ok} ${hit.migrated} ${await clicks()}`,
     'true false ["add-cart"]',
   );
+  const byFind = record(await shop.run("click --find 加入 --role button"));
+  chk(
+    "record of a click --find keeps neither --find nor --role: the fingerprint names the element",
+    JSON.stringify(byFind.map((a) => [a.step, a.fp?.attrs.id])),
+    JSON.stringify([[{ cmd: "click" }, "add-cart"]]),
+  );
+  await clicks();
+  const byFindAgain = await replay(shop, byFind);
+  chk(
+    "...and it replays by ref",
+    `${byFindAgain.ok} ${byFindAgain.migrated} ${await clicks()}`,
+    'true false ["add-cart"]',
+  );
   await testPage("redesign");
   const healed = await replay(shop, cached);
   const healedTarget = healed.results[0]?.steps[0]?.result?.target;

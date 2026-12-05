@@ -811,6 +811,26 @@ try {
         compared > 50 && misses.length === 0,
         `\n    ${misses.join("\n    ")}`,
       );
+
+      // An action names its element by --find, no snapshot first: one match acts.
+      await named.run(`goto ${site}/aria.html`);
+      const found = await named.run(
+        'fill --find "Display name" Grace\ncheck --find Weekly --role radio\neval [document.getElementById("name").value, document.querySelectorAll("input[type=radio]")[1].checked]',
+      );
+      ok(
+        "fill --find and check --find act on the one match",
+        found.ok && JSON.stringify(found.steps[2]?.result?.value) === '["Grace",true]',
+        found.text,
+      );
+      const several = await named.run("click --find Delete --role button");
+      ok(
+        "click --find matching two buttons is AMBIGUOUS_MATCH, listing both",
+        !several.ok &&
+          several.steps[0]?.error?.code === "AMBIGUOUS_MATCH" &&
+          /button "Delete"/.test(several.text) &&
+          /button "Delete project"/.test(several.text),
+        several.text,
+      );
       await named.do({ cmd: "close" });
     }
 

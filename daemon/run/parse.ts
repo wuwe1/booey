@@ -154,6 +154,16 @@ class Cursor {
   }
 }
 
+/** The arg's stand-in flag was given (`--find` for `<ref>`): the arg is not taken. */
+function insteadOf(a: ArgSpec, raw: Raw): boolean {
+  return a.orFlags !== undefined && raw[a.orFlags[0]!] !== undefined;
+}
+
+/** Any stand-in flag was given: the arg is not required (toStep says what is missing). */
+function standIn(a: ArgSpec, raw: Raw): boolean {
+  return a.orFlags?.some((f) => raw[f] !== undefined) ?? false;
+}
+
 class SpecErrorAt extends Error {
   readonly col: number;
   constructor(message: string, col: number) {
@@ -179,7 +189,7 @@ function parseLine(line: string): Step | null {
   const cols: Record<string, number> = {};
   let argAt = 0;
   for (;;) {
-    const next = spec.args[argAt];
+    let next = spec.args[argAt];
     const peek = cur.i;
     let tok = cur.token();
     if (!tok) break;
@@ -211,6 +221,7 @@ function parseLine(line: string): Step | null {
       raw[flagName] = v;
       continue;
     }
+    if (next && insteadOf(next, raw)) next = spec.args[++argAt];
     if (!next)
       throw new SpecErrorAt(`${cmd} takes no more arguments; usage: ${spec.usage}`, tok.col);
     if (next.kind === "rest") {
@@ -219,7 +230,12 @@ function parseLine(line: string): Step | null {
     }
     const v = fromToken(next.kind, tok.text);
     const why = checkKind(next.kind, v);
-    if (why) throw new SpecErrorAt(`${next.name}: ${why}`, tok.col);
+    if (why) {
+      const or = next.orFlags
+        ? ` (or --${next.orFlags[0]} <text>, before the other arguments)`
+        : "";
+      throw new SpecErrorAt(`${next.name}: ${why}${or}`, tok.col);
+    }
     cols[next.name] ??= tok.col;
     if (next.many) raw[next.name] = [...((raw[next.name] as unknown[]) ?? []), v];
     else {
@@ -227,7 +243,9 @@ function parseLine(line: string): Step | null {
       argAt++;
     }
   }
-  const missing = spec.args.find((a) => !a.optional && raw[a.name] === undefined);
+  const missing = spec.args.find(
+    (a) => !a.optional && raw[a.name] === undefined && !standIn(a, raw),
+  );
   if (missing)
     throw new SpecErrorAt(`${cmd} needs <${missing.name}>; usage: ${spec.usage}`, line.length + 1);
   try {
@@ -297,7 +315,9 @@ function checkStep(input: unknown): Step {
       if (why) throw new SpecError(`${k}: ${why}`);
     }
   }
-  const missing = spec.args.find((a) => !a.optional && raw[a.name] === undefined);
+  const missing = spec.args.find(
+    (a) => !a.optional && raw[a.name] === undefined && !standIn(a, raw),
+  );
   if (missing) throw new SpecError(`${cmd} needs ${missing.name}`);
   return build(cmd as StepCmd, spec, raw);
 }
@@ -330,11 +350,16 @@ function quote(text: string, spec: AnySpec): string {
 export function formatStep(step: Step): string {
   const spec = specOf(step.cmd)!;
   const raw = unbuild(spec, step);
+  // Stand-in flags in use go first: the positional after them must not read as the arg they replace.
+  const lead = new Set(spec.args.flatMap((a) => (insteadOf(a, raw) ? a.orFlags! : [])));
+  const first: string[] = [];
   const flags: string[] = [];
   for (const [name, kind] of Object.entries(flagsOf(spec))) {
     const v = raw[name];
     if (v === undefined || v === false) continue;
-    flags.push(kind === "bool" ? `--${name}` : `--${name} ${quote(String(v), spec)}`);
+    (lead.has(name) ? first : flags).push(
+      kind === "bool" ? `--${name}` : `--${name} ${quote(String(v), spec)}`,
+    );
   }
   const args: string[] = [];
   for (const a of spec.args) {
@@ -344,7 +369,7 @@ export function formatStep(step: Step): string {
     else for (const x of a.many ? (v as unknown[]) : [v]) args.push(quote(String(x), spec));
   }
   const hasRest = spec.args.some((a) => a.kind === "rest");
-  return [step.cmd, ...(hasRest ? [...flags, ...args] : [...args, ...flags])].join(" ");
+  return [step.cmd, ...first, ...(hasRest ? [...flags, ...args] : [...args, ...flags])].join(" ");
 }
 
 /** Static check: every tab-scoped step has a current tab before it runs. */

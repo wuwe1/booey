@@ -317,38 +317,53 @@ function contextOf(model: PageModel, i: number, heading: PageNode | null): strin
   return [landmark, h].filter(Boolean).join(" › ");
 }
 
+/** One `find` hit: the node and its line (the control, then where it sits). */
+export interface Match {
+  index: number;
+  line: string;
+}
+
 /**
- * `find`: visible interactive nodes whose name, text or value contains `text`
- * (any case), optionally of one role, one line each with where it sits.
+ * Visible interactive nodes whose name, text or value contains `text` (any
+ * case), optionally of one role, in page order. The one matching rule: `find`
+ * prints these, and an action's `--find` acts on the only one.
  */
-export function findLines(
-  model: PageModel,
-  text: string,
-  role: string | undefined,
-  budget = DEFAULT_BUDGET,
-): Rendered {
+export function matchesOf(model: PageModel, text: string, role: string | undefined): Match[] {
   const needle = text.toLowerCase();
-  const cap = Math.min(budget, ALL_BUDGET);
-  const out: string[] = [];
-  const shown: number[] = [];
+  const out: Match[] = [];
   let heading: PageNode | null = null;
-  let used = 0;
-  let dropped = 0;
   model.nodes.forEach((n, i) => {
     if (n.role === "heading" && n.visible && n.frame === 0) heading = n;
     if (!n.interactive || !n.visible || (role && n.role !== role)) return;
     const hay = `${n.name}\n${n.text ?? ""}\n${n.value ?? ""}`.toLowerCase();
     if (!hay.includes(needle)) return;
     const ctx = contextOf(model, i, heading);
-    const line = `${controlLine(n)}${ctx ? `  in ${ctx}` : ""}`;
-    if (used + line.length + 1 > cap) {
-      dropped++;
-      return;
-    }
-    used += line.length + 1;
-    out.push(line);
-    shown.push(i);
+    out.push({ index: i, line: `${controlLine(n)}${ctx ? `  in ${ctx}` : ""}` });
   });
+  return out;
+}
+
+/** `find`: every match, one line each, within the budget. */
+export function findLines(
+  model: PageModel,
+  text: string,
+  role: string | undefined,
+  budget = DEFAULT_BUDGET,
+): Rendered {
+  const cap = Math.min(budget, ALL_BUDGET);
+  const out: string[] = [];
+  const shown: number[] = [];
+  let used = 0;
+  let dropped = 0;
+  for (const m of matchesOf(model, text, role)) {
+    if (used + m.line.length + 1 > cap) {
+      dropped++;
+      continue;
+    }
+    used += m.line.length + 1;
+    out.push(m.line);
+    shown.push(m.index);
+  }
   if (!out.length && !dropped) out.push(`nothing interactive matches ${q(text)}`);
   const cut = dropped ? { lines: dropped, hint: "--chars N, or narrow it with --role" } : null;
   if (cut) out.push(`… ${dropped} more match${dropped === 1 ? "" : "es"} (${cut.hint})`);

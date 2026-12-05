@@ -38,6 +38,7 @@ import type {
   StepResults,
   TabHandle,
   TabSummary,
+  Target,
   WaitCond,
 } from "./ast.ts";
 
@@ -167,6 +168,12 @@ async function dialogOpens(w: PageWatch, stop: { done: boolean }): Promise<void>
 
 // ---- actions ----
 
+/** The step's element: its ref, or the one element `--find` matches (Tab.locate). */
+async function elementOf(tab: Tab, s: Target): Promise<ResolvedRef> {
+  const ref = s.find === undefined ? s.ref : await tab.locate(s.find, s.role);
+  return tab.refs.resolve(ref, (t) => tab.sessionOf(t));
+}
+
 function describe(el: ResolvedRef | null): ActReceipt["target"] | undefined {
   return el ? { ref: el.ref, ...el.fp } : undefined;
 }
@@ -190,17 +197,20 @@ function outcome(r: ActReceipt): string {
  * An input step: resolve the ref, mark, dispatch, barrier, settle. A dialog the
  * input opens ends the dispatch: Chrome answers that input only once the dialog
  * closes. `expectNav`: the step navigates by itself (goto, back, forward, reload).
+ * `resolved`: the step's element, when the caller already looked it up.
  */
 async function act(
   ctx: Ctx,
-  s: SettleFlags & { ref?: string },
+  s: SettleFlags & Target,
   perform: (cdp: CdpCall, el: ResolvedRef | null) => Promise<void>,
   expectNav = false,
+  resolved?: ResolvedRef,
 ): Promise<Done<ActReceipt>> {
   const tab = use(ctx);
   await tab.ready();
   const att = tab.attachment!;
-  const el = s.ref ? tab.refs.resolve(s.ref, (t) => tab.sessionOf(t)) : null;
+  const el =
+    resolved ?? (s.ref !== undefined || s.find !== undefined ? await elementOf(tab, s) : null);
   const w = att.watch;
   const settles = s.settle !== false;
   // An open dialog blocks the page: an evaluate would get no answer until it closes.
@@ -241,7 +251,9 @@ async function act(
     if (typeof after === "number" && after >= 0) dom = after > before;
   }
   const r: ActReceipt = { ...(el ? { target: describe(el) } : {}), settle, dom };
-  const what = r.target ? `${r.target.role || r.target.tag} ${q(r.target.name)}  ` : "";
+  // Found by --find: say which ref it was, so the next step can use it.
+  const picked = s.find !== undefined && r.target ? `→ ${r.target.ref} ` : "";
+  const what = r.target ? `${picked}${r.target.role || r.target.tag} ${q(r.target.name)}  ` : "";
   return { result: r, note: `${what}${outcome(r)}` };
 }
 
@@ -260,7 +272,7 @@ async function setChecked(
 ): Promise<Done<ActReceipt>> {
   const tab = use(ctx);
   await tab.ready();
-  const el = tab.refs.resolve(s.ref, (t) => tab.sessionOf(t));
+  const el = await elementOf(tab, s);
   const read = () =>
     withGroup(cdpOf(tab, ctx.lease, "shared"), (cdp) =>
       input.callOn(cdp, el, input.PAGE_FN.checked),
@@ -270,12 +282,13 @@ async function setChecked(
       result: { target: describe(el), settle: null, dom: null },
       note: `already ${on ? "checked" : "unchecked"}`,
     };
-  const done = await act(ctx, s, (cdp) => input.click(cdp, el, { waitMs: ACTIONABLE_MS }));
+  const click = (cdp: CdpCall) => input.click(cdp, el, { waitMs: ACTIONABLE_MS });
+  const done = await act(ctx, s, click, false, el);
   if (done.result.settle?.dialog) return done;
   if ((await read()) !== on)
     throw new BooeyError(
       "NOT_INTERACTABLE",
-      `${s.ref} did not become ${on ? "checked" : "unchecked"} when clicked`,
+      `${el.ref} did not become ${on ? "checked" : "unchecked"} when clicked`,
     );
   return done;
 }

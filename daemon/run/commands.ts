@@ -24,6 +24,12 @@ export interface ArgSpec {
   optional?: true;
   /** Takes every remaining token (the last arg only). */
   many?: true;
+  /**
+   * Flags that stand in for this arg: given the first, the arg is not taken
+   * (and not required). They lead the formatted line, so the next positional
+   * cannot be read as this one (`fill --find Email "a@b.c"`).
+   */
+  orFlags?: readonly string[];
 }
 
 export type FlagKind = "bool" | "int" | "string";
@@ -62,6 +68,20 @@ export interface CommandSpec<K extends StepCmd> {
 }
 
 const REF = { kind: "ref" } as const;
+/** An action's element: `<ref>`, or `--find text [--role r]` (ast.ts Target). */
+const TARGET = { name: "ref", kind: "ref", orFlags: ["find", "role"] } as const;
+const TARGET_FLAGS = { find: "string", role: "string" } as const;
+const TARGET_USAGE = "<ref>|--find text [--role r]";
+
+/** Exactly one of ref and --find; --role narrows --find only. */
+function targetStep<T>(raw: Raw): T {
+  if (raw.ref !== undefined && raw.find !== undefined)
+    throw new SpecError("give a ref or --find, not both", "find");
+  if (raw.role !== undefined && raw.find === undefined)
+    throw new SpecError("--role goes with --find", "role");
+  if (raw.find === "") throw new SpecError("--find needs some text", "find");
+  return raw as T;
+}
 const tabless = () => false;
 const HANDLE_RE = /^t\d+$/;
 const REGEX_ARG = /^\/(.+)\/$/;
@@ -250,30 +270,40 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     },
   },
   click: {
-    usage: "click <ref> [--double] [--right]",
-    summary: "click the element's visible centre, after a hit test",
-    examples: ["click e61", "click f1e33 --double --right --settle 1000"],
-    args: [{ name: "ref", ...REF }],
-    flags: { double: "bool", right: "bool" },
+    usage: `click ${TARGET_USAGE} [--double] [--right]`,
+    summary:
+      "click the element's visible centre, after a hit test; --find acts on the one element find would list (none or several fail)",
+    examples: [
+      "click e61",
+      "click f1e33 --double --right --settle 1000",
+      'click --find "Add to cart" --role button',
+    ],
+    args: [TARGET],
+    flags: { ...TARGET_FLAGS, double: "bool", right: "bool" },
     settle: true,
+    toStep: targetStep,
   },
   hover: {
-    usage: "hover <ref>",
+    usage: `hover ${TARGET_USAGE}`,
     summary: "move the pointer over the element",
-    examples: ["hover e14"],
-    args: [{ name: "ref", ...REF }],
+    examples: ["hover e14", "hover --find Account"],
+    args: [TARGET],
+    flags: TARGET_FLAGS,
     settle: true,
+    toStep: targetStep,
   },
   fill: {
-    usage: "fill <ref> <text> [--submit]",
+    usage: `fill ${TARGET_USAGE} <text> [--submit]`,
     summary: "focus, replace the value, fire input events; --submit presses Enter",
-    examples: ['fill e40 "usb hub"', 'fill e40 "" --submit --no-settle'],
-    args: [
-      { name: "ref", ...REF },
-      { name: "text", kind: "string" },
+    examples: [
+      'fill e40 "usb hub"',
+      'fill e40 "" --submit --no-settle',
+      "fill --find Email a@b.example --submit",
     ],
-    flags: { submit: "bool" },
+    args: [TARGET, { name: "text", kind: "string" }],
+    flags: { ...TARGET_FLAGS, submit: "bool" },
     settle: true,
+    toStep: targetStep,
   },
   type: {
     usage: "type <text> [ref]",
@@ -293,28 +323,31 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
     settle: true,
   },
   select: {
-    usage: "select <ref> <value-or-label>",
+    usage: `select ${TARGET_USAGE} <value-or-label>`,
     summary: "choose an option by value, then by label",
-    examples: ['select e70 "Price: high to low"'],
-    args: [
-      { name: "ref", ...REF },
-      { name: "option", kind: "string" },
-    ],
+    examples: ['select e70 "Price: high to low"', 'select --find "Sort by" "Price: high to low"'],
+    args: [TARGET, { name: "option", kind: "string" }],
+    flags: TARGET_FLAGS,
     settle: true,
+    toStep: targetStep,
   },
   check: {
-    usage: "check <ref>",
+    usage: `check ${TARGET_USAGE}`,
     summary: "make a checkbox or radio checked (clicks it if it is not)",
-    examples: ["check e80"],
-    args: [{ name: "ref", ...REF }],
+    examples: ["check e80", 'check --find "Remember me"'],
+    args: [TARGET],
+    flags: TARGET_FLAGS,
     settle: true,
+    toStep: targetStep,
   },
   uncheck: {
-    usage: "uncheck <ref>",
+    usage: `uncheck ${TARGET_USAGE}`,
     summary: "make a checkbox unchecked (clicks it if it is checked)",
     examples: ["uncheck e80"],
-    args: [{ name: "ref", ...REF }],
+    args: [TARGET],
+    flags: TARGET_FLAGS,
     settle: true,
+    toStep: targetStep,
   },
   scroll: {
     usage: "scroll <ref> | scroll up|down [px]",

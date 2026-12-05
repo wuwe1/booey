@@ -28,6 +28,11 @@ export const ERRORS = {
     when: "no `browser` given and more than one is connected, or the selector matched several",
   },
   AMBIGUOUS_TAB: { http: 400, retriable: false, when: "`tab /re/` matched several tabs" },
+  AMBIGUOUS_MATCH: {
+    http: 400,
+    retriable: false,
+    when: "an action's `--find` matched several elements; the message lists them with their refs (now usable)",
+  },
   NOT_FOUND: {
     http: 404,
     retriable: false,
@@ -43,6 +48,11 @@ export const ERRORS = {
     http: 404,
     retriable: false,
     when: "a malformed ref, or one no snapshot of this tab showed",
+  },
+  NO_MATCH: {
+    http: 404,
+    retriable: true,
+    when: "an action's `--find` matched no visible interactive element (it may not be rendered yet)",
   },
   TAB_DETACHED: {
     http: 409,

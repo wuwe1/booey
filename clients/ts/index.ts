@@ -34,6 +34,7 @@ import type {
   StepResults,
   TabHandle,
   TabSummary,
+  Target,
 } from "../../daemon/run/ast.ts";
 import { DEFAULT_PORT } from "../../daemon/wire.ts";
 
@@ -52,6 +53,7 @@ export type {
   StepResults,
   TabHandle,
   TabSummary,
+  Target,
 };
 
 // ---- errors ----

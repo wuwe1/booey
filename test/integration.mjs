@@ -673,6 +673,26 @@ try {
     `${malformed.status} ${malformed.body.code} ${JSON.stringify(await clicksA())}`,
     "400 BAD_SCRIPT []",
   );
+  const several = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    script: "click --find 购买 --no-settle",
+  });
+  chk(
+    "click --find with several matches is 400 AMBIGUOUS_MATCH and clicks none",
+    `${several.status} ${several.body.code} ${several.body.retriable} ${JSON.stringify(await clicksA())}`,
+    "400 AMBIGUOUS_MATCH false []",
+  );
+  chkc(
+    "...listing each with its ref",
+    several.body.error,
+    `3 elements match "购买"; act on one by ref, or narrow it with --role:\n  e7 button "购买"\n  e${twin} button "购买"\n  e8 button "购买"`,
+  );
+  chk(
+    "...and those refs work in the next run, though no snapshot showed the inserted one",
+    `${(await act(1001, [{ cmd: "click", ref: `e${twin}` }])).status} ${JSON.stringify(await clicksA())}`,
+    `200 ["#${twin}"]`,
+  );
 
   await sendA(1001, "Test.page", { name: "base" });
   const left = await act(1001, [{ cmd: "click", ref: "e8" }]);
@@ -680,6 +700,27 @@ try {
     "a ref whose node left the page is 409 STALE_REF",
     `${left.status} ${left.body.code} ${JSON.stringify(await clicksA())}`,
     "409 STALE_REF []",
+  );
+  const byFind = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    script: "click --find 加入 --role button --no-settle",
+  });
+  chk(
+    "click --find acts on the one match, with no snapshot first, and says which ref it was",
+    `${byFind.status} ${JSON.stringify(await clicksA())} ${byFind.body.text?.split("\n")[0]}`,
+    '200 ["add-cart"] ✓ click --find 加入 --role button --no-settle  → e4 button "加入购物车"  dispatched',
+  );
+  const noMatch = await act(1001, [{ cmd: "click", find: "购买" }]);
+  chk(
+    "...none is 404 NO_MATCH, retriable (it may not be rendered yet), and clicks nothing",
+    `${noMatch.status} ${noMatch.body.code} ${noMatch.body.retriable} ${JSON.stringify(await clicksA())}`,
+    "404 NO_MATCH true []",
+  );
+  chk(
+    "...--role narrows it (as a JSON step too)",
+    (await act(1001, [{ cmd: "click", find: "加入", role: "link" }])).body.code,
+    "NO_MATCH",
   );
 
   await snapA();

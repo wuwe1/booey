@@ -196,14 +196,14 @@ ref that a snapshot of the page showed (see Refs).
 | `snap [ref] [--all] [--chars N] [--new] [-i] [--fp] [--ax]` | page text with refs; scoped to ref's subtree; --new only nodes new since the last snap; --fp also every ref in scope with its fingerprint (JSON result, for heal); --ax roles and names from Chrome's accessibility tree (slower; when a name looks wrong) |  |
 | `find <text> [--role r] [--chars N]` | refs whose name or text contains text, with their heading/landmark context |  |
 | `get text\|value\|html [ref] \| get attr <ref> <name> \| get url\|title` | read text, a value, HTML, an attribute, the URL, or the title |  |
-| `click <ref> [--double] [--right]` | click the element's visible centre, after a hit test | ✓ |
-| `hover <ref>` | move the pointer over the element | ✓ |
-| `fill <ref> <text> [--submit]` | focus, replace the value, fire input events; --submit presses Enter | ✓ |
+| `click <ref>\|--find text [--role r] [--double] [--right]` | click the element's visible centre, after a hit test; --find acts on the one element find would list (none or several fail) | ✓ |
+| `hover <ref>\|--find text [--role r]` | move the pointer over the element | ✓ |
+| `fill <ref>\|--find text [--role r] <text> [--submit]` | focus, replace the value, fire input events; --submit presses Enter | ✓ |
 | `type <text> [ref]` | type into the focused element (or focus ref first) | ✓ |
 | `press <key>` | press a key or chord: Enter, Escape, Control+A, Shift+Tab | ✓ |
-| `select <ref> <value-or-label>` | choose an option by value, then by label | ✓ |
-| `check <ref>` | make a checkbox or radio checked (clicks it if it is not) | ✓ |
-| `uncheck <ref>` | make a checkbox unchecked (clicks it if it is checked) | ✓ |
+| `select <ref>\|--find text [--role r] <value-or-label>` | choose an option by value, then by label | ✓ |
+| `check <ref>\|--find text [--role r]` | make a checkbox or radio checked (clicks it if it is not) | ✓ |
+| `uncheck <ref>\|--find text [--role r]` | make a checkbox unchecked (clicks it if it is checked) | ✓ |
 | `scroll <ref> \| scroll up\|down [px]` | scroll an element into view, or the page by px (default one viewport) | ✓ |
 | `dialog accept [text] \| dialog dismiss` | answer the open JS dialog (text answers a prompt) | ✓ |
 | `wait <ms> \| wait <ref> \| wait --text s \| --gone s \| --url re \| --response re [--chars N] \| --idle  [--timeout ms]` | wait for one condition (default timeout 10s): a fixed time, a ref visible, body text shown or gone, the URL, a response, or no load and no request for 100ms |  |
@@ -510,6 +510,18 @@ newest 20000 refs.
 An action names its element by a ref that a snapshot of the page as it is now
 showed (see Refs). `press`, `type` without a ref, and `scroll up|down` go to
 whatever has focus, or to the page.
+
+**`--find`.** `click`, `hover`, `fill`, `select`, `check` and `uncheck` take
+`--find text [--role r]` in place of the ref: the element `find` would list (a
+visible interactive element whose name, text or value contains `text`, any case;
+of that role), found in a capture of the page as it is. Exactly one match acts,
+by its ref, as any ref does; the receipt names it (`→ e52 button "Add to
+cart"`). None is 404 `NO_MATCH` (retriable: it may not be rendered yet). Several
+is 400 `AMBIGUOUS_MATCH`, nothing runs, and the message lists up to 10 of them
+with their refs, which the next step can use. Never both a ref and `--find`;
+`--role` goes with `--find` only. `--find` comes before the other arguments
+(`fill --find Email a@b.example`), so the text is not read as a ref. An action
+cached by L3 (`record`) keeps neither: its fingerprint names the element.
 
 **Input is node-addressed** (`daemon/page/input.ts`). A pointer action (`click`,
 `click --double`, `hover`, and the click of `check` / `uncheck`) calls
@@ -966,10 +978,12 @@ its status and `retriable` from its code, so the two cannot disagree.
 | `BAD_SCRIPT` | 400 |  | `/run`: the script or steps did not parse, or a tab-scoped step has no current tab; nothing ran; `errors: [{line, col, message}]` |
 | `AMBIGUOUS_BROWSER` | 400 |  | no `browser` given and more than one is connected, or the selector matched several |
 | `AMBIGUOUS_TAB` | 400 |  | `tab /re/` matched several tabs |
+| `AMBIGUOUS_MATCH` | 400 |  | an action's `--find` matched several elements; the message lists them with their refs (now usable) |
 | `NOT_FOUND` | 404 |  | an unknown route; a `snap` scope not on the page; `back`/`forward` with no such history entry; `net body` of a request never seen; `cdp --frame` of a frame no snapshot showed, or whose session is gone |
 | `UNKNOWN_BROWSER` | 404 |  | the selector matched no browser |
 | `UNKNOWN_TAB` | 404 |  | no tab with that handle or id, or it closed; `tab /re/` matched none (without `--open`) |
 | `UNKNOWN_REF` | 404 |  | a malformed ref, or one no snapshot of this tab showed |
+| `NO_MATCH` | 404 | ✓ | an action's `--find` matched no visible interactive element (it may not be rendered yet) |
 | `TAB_DETACHED` | 409 | ✓ | the debugger went away mid-command (DevTools opened on the tab, or it closed) |
 | `STALE_REF` | 409 |  | the ref's document is gone (its frame navigated), or its node is |
 | `NOT_INTERACTABLE` | 409 | ✓ | the element has no box or something covers it (the message names the cover), `select` found no such option, or `shot <ref>` found no box |

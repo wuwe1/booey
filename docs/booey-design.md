@@ -792,3 +792,27 @@ GET/POST 的用例从 `it.fail(CHROMIUM)` 改成通过，靠的就是这一个�
 
 **拒掉的**：给 `find` 另加一个按条数的 `--limit`。按字符的预算是为了保护 agent 的上下文，按条数控制不了；
 多一个 flag 只会多一种混淆。
+
+## 16. 2026-12-06 修订：动作用 `--find` 指定元素，严格匹配
+
+真实使用里有 21 次是两次调用：先 `find` 找到元素，从输出里抠出 ref，再调用一次 `click`。现在
+`click --find "Add to cart" --role button` 一步完成。`hover`、`fill`、`select`、`check`、`uncheck` 同理。
+
+- **严格**：只有恰好一个匹配才动作。零个报 404 `NO_MATCH`（retriable，可能还没渲染出来）；多个报 400
+  `AMBIGUOUS_MATCH`，什么都不执行，并列出候选和各自的 ref（ref 已登记，下一步可以直接用）。先例：Playwright
+  的 locator 默认就是 strict mode，`getByRole` 匹配到多个就抛错、不替你挑；Vercel agent-browser 的
+  `find role button click --name Submit` 走的也是同一个思路。不挑第一个，是因为挑错了比停下来更糟：§13 的 twins
+  就是这种情形。
+- **一条匹配规则**：`find` 列出的、`--find` 动作的，都来自 `matchesOf`（`page/render.ts`）这一个函数。
+  `--find` 不另起一套定位器语法（CSS、XPath、`role=…[name=…]`）：agent 已经会读 `find` 的输出，`--find`
+  只是把"读输出、抠 ref"这一步省掉。
+- **找到之后照常走 ref 的路径**：`Tab.locate` 做一次 capture，把匹配登记进 RefTable，再按 ref 执行，
+  hit test、settle 和 fail closed 都和按 ref 动作一模一样。代价是每次多一次 capture，和一次 `snap` 相当。
+- **L3**：`record` 缓存 step 时把 `--find` 和 `--role` 也去掉，和去掉 ref 一样：指纹才是元素的身份，
+  `replay` 按 ref 重放。
+- **语法**：`ArgSpec.orFlags` 表示"这个位置参数可以用这几个 flag 代替"。parser 看到 `--find` 就不再收
+  `<ref>`；格式化时把它放在最前面，所以 `fill --find Email a@b.example` 能原样往返。`--find` 必须写在其他
+  参数前面；写在后面时，报错会说明这一点。
+
+**还没解决的**：有 26 次退到坐标点击，是因为弹层里的元素在 capture 里根本没出现。那是"漏了节点"，
+`--find` 也找不到；要先把那几种弹层录进 fixture 再看。
