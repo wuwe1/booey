@@ -388,12 +388,15 @@ capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=67`). The Chromium is the build of the pinned `playwright-core`
+(`PASS=70`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
 overrides), so the browser moves only when package-lock moves. CI's `e2e` job
 runs it on every push, and dependabot proposes a `playwright-core` bump weekly:
 each bump is a Chrome upgrade checked against what the code holds as measured.
-It runs /run against the bench shop page served locally: open,
+Last, in a tab of its own, it measures `ANSWERS_DURING_DIALOG` ("dialog probe"): with an alert open, each
+candidate method goes through the extension's session past the `DIALOG_OPEN`
+guard, and the set that answers within 1.5s must equal the table (the failure
+prints the set to paste). It runs /run against the bench shop page served locally: open,
 snap, a click whose receipt says `dom changed`, `get text`, a click that waits
 for its five requests, `goto` and a link click that report `navigated →`, eval
 throwing 422 `PAGE_ERROR` while raw `cdp Runtime.evaluate` keeps
@@ -530,7 +533,9 @@ marking a
 tab attached only after the wire `attach` answers fails "a fresh attach with
 sessions holds the frame its own setup announced"; answering a CDP refusal with a
 200 `ok:false` fails "422 CDP_ERROR" and the no-`ok:false` sweep; a hand edit
-to `wire.gen.js` fails `gen:check`; dropping the loaderId check fails "a ref from before a
+to `wire.gen.js` fails `gen:check`; dropping `Network.getCookies` from
+`ANSWERS_DURING_DIALOG` and adding `Runtime.evaluate` fails "what Chrome answers
+while an alert is open is ANSWERS_DURING_DIALOG"; dropping the loaderId check fails "a ref from before a
 navigation is 409 STALE_REF"; skipping the hit test fails "a covered element is
 409 NOT_INTERACTABLE"; clicking where the snapshot saw the element (by position)
 fails "an identical twin inserted before the target: the original is clicked";
@@ -652,6 +657,12 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   （`replay` / `record`），不内置 LLM、不内置 `key → CachedAction[]` 缓存 KV——调用方
   自己存、命中就重放、`needsInference` 时用自己的 LLM 重新推理、`record` 后写回。别把
   这几层拖回 daemon。
+- **Every measured Chrome behavior has three things**: one owner in the code
+  (a table or a function, written once), a check on real Chromium in
+  `test:e2e` that fails when Chrome changes, and an escape hatch for the caller
+  (`cdp`, `eval`, a flag). A constant that says "measured" without the second is
+  how it rots silently: CI runs e2e on every push, and a `playwright-core` bump
+  is a Chrome upgrade.
 - Match the style of the code around you (small functions, early returns, the
   same comment density).
 

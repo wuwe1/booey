@@ -14,6 +14,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { elementHash, record, replay } from "../clients/ts/heal.ts";
 import { booey } from "../clients/ts/index.ts";
 import { createDaemon } from "../daemon/create.ts";
+import { ANSWERS_DURING_DIALOG } from "../daemon/sched.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 let PASS = 0;
@@ -565,6 +566,7 @@ try {
       alerted.status === 200 && al[2]?.endsWith('"alerted"'),
       alerted.body.text,
     );
+
     // Condition waits on a real page: one MutationObserver promise in the page.
     await runReq({ tab: shopTab, script: `goto ${site}/shop.html` });
     const later = await runReq({
@@ -731,6 +733,112 @@ try {
       counted.text,
     );
     await oopif.do({ cmd: "close" });
+
+    // ANSWERS_DURING_DIALOG is measured here, not believed. With an alert open,
+    // each candidate goes through the extension's own debugger session
+    // (Browser.request, past Tab.cdp's DIALOG_OPEN guard) and answers within
+    // PROBE_MS or not; an error answer counts as an answer. The measured set must
+    // equal the table, so a Chrome that changed fails and prints the table it needs.
+    // Last, in a tab of its own that it closes: a probe Chrome holds until the
+    // dialog closes (focus, insertText, scroll) runs then, and must not land in
+    // another check's page.
+    {
+      const probeTab = await b.open(`${site}/nav.html`);
+      const probeSnap = await runReq({ tab: probeTab.handle, script: "snap" });
+      const alRef = refIn(probeSnap.body.steps?.[0]?.result?.text ?? "", /(e\d+) button "Alert"/);
+      const tab = daemon.registry.handles.get(probeTab.handle);
+      const node = Number(alRef.slice(1));
+      const PROBE_MS = 1500;
+      const answers = async (method, params) => {
+        try {
+          await tab.browser.request(
+            { type: "cdp", tab: tab.id, method, params },
+            { timeoutMs: PROBE_MS, order: "shared" },
+          );
+          return true;
+        } catch (e) {
+          if (e?.code === "TIMEOUT") return false;
+          throw e;
+        }
+      };
+      const openAlert = async () => {
+        await until(async () => !tab.attachment?.watch.loading);
+        await runReq({
+          tab: probeTab.handle,
+          script: 'eval setTimeout(() => alert("probe"), 0), 1',
+        });
+        return !!(await until(async () => tab.attachment?.watch.dialog));
+      };
+      const closeAlert = async () => {
+        if (tab.attachment?.watch.dialog)
+          await answers("Page.handleJavaScriptDialog", { accept: true });
+        await until(async () => !tab.attachment?.watch.dialog);
+      };
+      // Methods that leave the dialog open: sent together, in one dialog.
+      const open = {
+        "Browser.getVersion": {},
+        "DOM.describeNode": { backendNodeId: node },
+        "DOM.focus": { backendNodeId: node },
+        "DOM.getBoxModel": { backendNodeId: node },
+        "DOM.getContentQuads": { backendNodeId: node },
+        "DOM.getDocument": { depth: 0 },
+        "DOM.getFrameOwner": { frameId: tab.attachment?.watch.mainFrame },
+        "DOM.getNodeForLocation": { x: 1, y: 1 },
+        "DOM.resolveNode": { backendNodeId: node },
+        "DOM.scrollIntoViewIfNeeded": { backendNodeId: node },
+        "DOMSnapshot.captureSnapshot": { computedStyles: [] },
+        "Emulation.setFocusEmulationEnabled": { enabled: true },
+        "Input.dispatchKeyEvent": { type: "keyUp", key: "Shift" },
+        "Input.dispatchMouseEvent": { type: "mouseMoved", x: 1, y: 1 },
+        "Input.insertText": { text: "" },
+        "Network.enable": {},
+        "Network.getCookies": {},
+        "Network.getResponseBody": { requestId: "probe" },
+        "Page.bringToFront": {},
+        "Page.captureScreenshot": {},
+        "Page.enable": {},
+        "Page.getFrameTree": {},
+        "Page.getLayoutMetrics": {},
+        "Page.getNavigationHistory": {},
+        "Runtime.evaluate": { expression: "1" },
+        "Runtime.getProperties": { objectId: "probe" },
+        "Runtime.releaseObjectGroup": { objectGroup: "probe" },
+      };
+      // Methods that may close it: one dialog each.
+      const closing = {
+        "Page.handleJavaScriptDialog": async () => ({ accept: true }),
+        "Page.navigate": async () => ({ url: `${site}/nav.html` }),
+        "Page.reload": async () => ({}),
+        "Page.navigateToHistoryEntry": async () => {
+          const h = await tab.cdp("Page.getNavigationHistory", {});
+          return { entryId: h.entries[h.currentIndex - 1].id };
+        },
+      };
+      const measured = new Set();
+      const opened = [await openAlert()];
+      const got = await Promise.all(Object.entries(open).map(([m, p]) => answers(m, p)));
+      for (const [i, m] of Object.keys(open).entries()) if (got[i]) measured.add(m);
+      await closeAlert();
+      for (const [m, params] of Object.entries(closing)) {
+        opened.push(await openAlert());
+        if (await answers(m, await params())) measured.add(m);
+        await closeAlert();
+      }
+      const probed = new Set([...Object.keys(open), ...Object.keys(closing)]);
+      const want = [...measured].sort();
+      ok("dialog probe: every alert opened", opened.every(Boolean), JSON.stringify(opened));
+      ok(
+        "dialog probe: every ANSWERS_DURING_DIALOG entry is probed",
+        [...ANSWERS_DURING_DIALOG].every((m) => probed.has(m)),
+        [...ANSWERS_DURING_DIALOG].filter((m) => !probed.has(m)).join(", "),
+      );
+      ok(
+        "dialog probe: what Chrome answers while an alert is open is ANSWERS_DURING_DIALOG",
+        JSON.stringify(want) === JSON.stringify([...ANSWERS_DURING_DIALOG].sort()),
+        `Chrome ${ctx.browser()?.version() ?? ""} answers: new Set(${JSON.stringify(want)})`,
+      );
+      await probeTab.do({ cmd: "close" });
+    }
   } finally {
     fixtures.close();
   }

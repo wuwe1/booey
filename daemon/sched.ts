@@ -70,6 +70,8 @@ export const CDP_READS: ReadonlySet<string> = new Set([
  * Browser.getVersion get no answer until it closes. Tab.cdp refuses anything
  * else on the tab's own session with DIALOG_OPEN instead of letting it wait out
  * the command timeout. Page.navigate and Page.reload dismiss the dialog.
+ * test:e2e measures it again on every run ("dialog probe") and fails, printing
+ * the set Chrome now answers, when this table and Chrome disagree.
  */
 export const ANSWERS_DURING_DIALOG: ReadonlySet<string> = new Set([
   "Input.dispatchKeyEvent",
