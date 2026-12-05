@@ -761,6 +761,9 @@ function resultFor(m: any): any {
         const t = tabById(m.tabId);
         return { result: { type: "object", value: [t.url, t.title] } };
       }
+      // `BIG n` answers a string of n characters: output past a pipe's buffer.
+      const big = /^BIG (\d+)$/.exec(expr);
+      if (big) return { result: { type: "string", value: "x".repeat(Number(big[1])) } };
       // An expression containing THROW comes back shaped like a real page
       // exception, so a client's exceptionDetails handling can be exercised.
       if (expr.includes("THROW")) {

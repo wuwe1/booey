@@ -103,6 +103,8 @@ extension/          MV3: background.js (identity + WS client + debugger bridge; 
                     port.js (resolvePort; booey.json port beats DEFAULT_PORT 9224),
                     offscreen-heartbeat.{html,js}, popup.{html,js}, manifest.json
 cli/booey.ts        argv → client.run (one-line sugar too), plus daemon / ext / doctor
+cli/exit.ts         the CLI's one way out: exit once stdout/stderr flushed
+lint/*.grit         biome GritQL rules (biome.json `overrides`); each message says the fix
 scripts/check-versions.mjs  package/manifest/protocol numbers agree (wire.ts + wire.gen.js)
 scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail when stale)
 scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
@@ -363,7 +365,7 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=246` (protocol) and `PASS=67`
+`npm test` runs two suites in order. Expect `PASS=247` (protocol) and `PASS=67`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=20`) because it builds a tarball — see
 Distribution. It also checks that the client's published `.d.ts` closure (heal
@@ -476,7 +478,8 @@ for get, eval, cdp and click while a dialog is open, then `dialog dismiss`;
 `AMBIGUOUS_TAB`; open and close; `events +x -x`; a re-armed wait that lets go of
 the old document's call), a frame whose session detached leaving the snapshot,
 the CLI (`booey run` exits 1 on a failed step, 2 on `BAD_SCRIPT` printed once;
-the one-line sugar, its quoting, `--json`), and same-id reconnect.
+the one-line sugar, its quoting, `--json`, a 200KB `--json` result read whole
+through a pipe), and same-id reconnect.
 
 `test/client.mjs` drives `clients/ts` against the daemon and one mock browser
 (then two): `run` (failures as data, `BAD_SCRIPT` and an unknown starting tab
@@ -545,7 +548,9 @@ the previous step fails "as a first step waits for a new one" (answered at 1ms
 with an old response); a page-side wait that keeps its call in flight after a
 re-arm fails "a re-armed wait lets go of the old document's call" (3005ms); a
 `detachedFromTarget` that evicts nothing fails "a frame whose session detached
-leaves the snapshot". In the client suite, dropping the `truncated` or the
+leaves the snapshot"; a CLI that calls `process.exit` right after printing
+(macOS pipes take writes asynchronously) fails "CLI --json output past a pipe's
+64KB buffer arrives whole", and `lint/no-process-exit.grit` refuses it in `cli/`. In the client suite, dropping the `truncated` or the
 `reset` marker from `events()` fails its gap checks; in the pack suite, a client
 that exports a type from `state.ts` fails "the client's .d.ts closure never
 imports ws". Keep them that way. An assertion that passes under the bug it names is worse than none.

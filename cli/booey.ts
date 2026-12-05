@@ -21,6 +21,7 @@ import {
 } from "../clients/ts/index.ts";
 import { REST_COMMANDS, type StepCmd } from "../daemon/run/ast.ts";
 import { DEFAULT_PORT } from "../daemon/wire.ts";
+import { exit } from "./exit.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -36,9 +37,17 @@ const EXTENSION_DIR = firstExisting(
   resolve(HERE, "..", "..", "extension"),
 );
 
+/** A usage problem: printed as `booey: <message>` by start's handler, which exits with `code`. */
+class CliExit extends Error {
+  readonly code: number;
+  constructor(message: string, code: number) {
+    super(message);
+    this.code = code;
+  }
+}
+
 function fail(msg: string, code = 1): never {
-  console.error(`booey: ${msg}`);
-  process.exit(code);
+  throw new CliExit(msg, code);
 }
 
 // ---- global flags: taken out wherever they sit; everything else is the command's ----
@@ -73,8 +82,10 @@ function globals(argv: string[]): Global {
   return g;
 }
 
-const g = globals(process.argv.slice(2));
-const [cmd, ...args] = g.rest;
+// Set first thing in start(), before anything reads them.
+let g: Global = { port: DEFAULT_PORT, tab: undefined, browser: undefined, json: false, rest: [] };
+let cmd: string | undefined;
+let args: string[] = [];
 
 // ---- run ----
 
@@ -97,10 +108,11 @@ async function execute(script: string, opts: { timeoutMs?: number; maxOut?: numb
       for (const x of e.errors)
         console.error(`booey: ${e.code} line ${x.line} col ${x.col}: ${x.message}`);
     else console.error(`booey: ${e.code} ${e.message}`);
-    process.exit(e.code === "BAD_SCRIPT" ? 2 : 1);
+    process.exitCode = e.code === "BAD_SCRIPT" ? 2 : 1;
+    return;
   }
   console.log(g.json ? JSON.stringify(r) : r.text);
-  process.exit(r.ok ? 0 : 1);
+  process.exitCode = r.ok ? 0 : 1;
 }
 
 async function run(argv: string[]) {
@@ -319,11 +331,20 @@ const main: Record<string, () => Promise<void> | void> = {
   help: () => console.log(HELP),
 };
 
-if (!cmd || cmd === "-h" || cmd === "--help") {
-  console.log(HELP);
-  process.exit(0);
+async function start(): Promise<void> {
+  g = globals(process.argv.slice(2));
+  [cmd, ...args] = g.rest;
+  if (!cmd || cmd === "-h" || cmd === "--help") return console.log(HELP);
+  await (Object.hasOwn(main, cmd) ? main[cmd]!() : execute(sugarLine(cmd, args), {}));
 }
-Promise.resolve(Object.hasOwn(main, cmd) ? main[cmd]!() : execute(sugarLine(cmd, args), {})).catch(
-  (e) =>
-    fail(e instanceof BooeyError ? `${e.code} ${e.message}` : (e as Error)?.message || String(e)),
+
+// The one way out (cli/exit.ts): exit only once the output has flushed.
+start().then(
+  () => exit(Number(process.exitCode ?? 0)),
+  (e) => {
+    const msg =
+      e instanceof BooeyError ? `${e.code} ${e.message}` : (e as Error)?.message || String(e);
+    console.error(`booey: ${msg}`);
+    return exit(e instanceof CliExit ? e.code : 1);
+  },
 );

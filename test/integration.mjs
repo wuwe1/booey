@@ -1248,6 +1248,28 @@ try {
 
   // CLI: one line of sugar per command; -t / -b / --json are the CLI's.
   chkc("CLI sugar eval", cli("eval", "x", "-t", hA), '✓ eval x  "shopee-A (mock)"');
+  {
+    // macOS takes pipe writes asynchronously: exiting right after console.log
+    // kept only the pipe buffer's 64KB of a larger output.
+    const out = cli(
+      "run",
+      "--json",
+      "--max-out",
+      "400000",
+      "-t",
+      hA,
+      "eval --max 300000 BIG 200000",
+    );
+    let parsed = null;
+    try {
+      parsed = JSON.parse(out);
+    } catch {}
+    chk(
+      "CLI --json output past a pipe's 64KB buffer arrives whole",
+      `${out.length > 200000} ${parsed?.ok}`,
+      "true true",
+    );
+  }
   chkc("CLI sugar browsers lists B", cli("browsers"), "shopee-B");
   chkc("CLI sugar snap prints the agent text", cli("snap", "-t", hA), 'e4 button "加入购物车"');
   chkc("CLI sugar click acts on a ref the snap showed", cli("click", "e4", "-t", hA), "✓ click e4");

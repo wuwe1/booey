@@ -1,0 +1,8 @@
+// cli/: process.exit right after a write drops output. On macOS a pipe takes
+// stdout writes asynchronously, so exiting keeps only the pipe buffer's 64KB.
+`process.exit($code)` where {
+  register_diagnostic(
+    span = $code,
+    message = "Don't call process.exit in cli/: output past a pipe's 64KB buffer is lost. Use `return exit(code)` from cli/exit.ts, which waits for stdout and stderr to flush."
+  )
+}
