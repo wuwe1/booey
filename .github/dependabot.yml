@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # playwright-core pins the Chromium build test:e2e runs: each bump is a
+  # Chrome upgrade, gated by the e2e job.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    allow:
+      - dependency-name: playwright-core

@@ -48,7 +48,8 @@ node cli/booey.ts <command> [args] [-t t7] [-b label]  # one line: same as `run 
 node cli/booey.ts daemon start|stop|status [--port N]  # any command starts the daemon anyway
 node cli/booey.ts ext path                   # where to point "Load unpacked"
 node cli/booey.ts ext prepare --port N       # copy of extension/ with booey.json {port}; prints the dir
-npm run test:e2e                             # real headless Chromium + own daemon on a free port (fails w/o Playwright)
+npm run test:e2e                             # real headless Chromium + own daemon on a free port (CI runs it too)
+npx playwright-core install chromium         # once per playwright-core bump: the Chromium test:e2e runs
 node cli/booey.ts doctor                     # daemon/extension/protocol-version check
 ```
 
@@ -380,7 +381,12 @@ capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=67`). It runs /run against the bench shop page served locally: open,
+(`PASS=67`). The Chromium is the build of the pinned `playwright-core`
+(devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
+overrides), so the browser moves only when package-lock moves. CI's `e2e` job
+runs it on every push, and dependabot proposes a `playwright-core` bump weekly:
+each bump is a Chrome upgrade checked against what the code holds as measured.
+It runs /run against the bench shop page served locally: open,
 snap, a click whose receipt says `dom changed`, `get text`, a click that waits
 for its five requests, `goto` and a link click that report `navigated →`, eval
 throwing 422 `PAGE_ERROR` while raw `cdp Runtime.evaluate` keeps

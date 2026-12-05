@@ -8,9 +8,8 @@
 // getBoundingClientRect next to its captured bounds, with the page scrolled.
 //
 //   BOOEY_PLAYWRIGHT=<playwright-core entry> node test/record-capture.mjs
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -30,22 +29,15 @@ async function loadPlaywright() {
   return null;
 }
 
-function findChrome() {
+/**
+ * The Chromium build the pinned playwright-core was released with (package-lock
+ * fixes it, so the browser moves only in a reviewed diff); BOOEY_CHROME overrides.
+ * `npx playwright-core install chromium` downloads it.
+ */
+function findChrome(chromium) {
   if (process.env.BOOEY_CHROME) return process.env.BOOEY_CHROME;
-  const cache = join(homedir(), "Library/Caches/ms-playwright");
-  if (!existsSync(cache)) return null;
-  for (const d of readdirSync(cache)
-    .filter((n) => n.startsWith("chromium-"))
-    .sort()
-    .reverse()) {
-    const p = join(
-      cache,
-      d,
-      "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-    );
-    if (existsSync(p)) return p;
-  }
-  return null;
+  const p = chromium.executablePath();
+  return existsSync(p) ? p : null;
 }
 
 async function serve() {
@@ -118,8 +110,8 @@ async function record(page, url, { scrollY = 0, probe } = {}) {
 }
 
 const pw = await loadPlaywright();
-const chrome = findChrome();
-if (!pw || !chrome) {
+const chrome = pw && findChrome(pw.chromium);
+if (!chrome) {
   console.error(
     "record-capture: playwright-core or Chromium not found (BOOEY_PLAYWRIGHT / BOOEY_CHROME)",
   );

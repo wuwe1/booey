@@ -6,9 +6,9 @@
 //   node test/e2e-browser.mjs        (npm run test:e2e)
 //   BOOEY_CHROME=<binary> BOOEY_PLAYWRIGHT=<playwright-core entry> to override
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { elementHash, record, replay } from "../clients/ts/heal.ts";
@@ -34,35 +34,28 @@ async function loadPlaywright() {
   return null;
 }
 
-function findChrome() {
+/**
+ * The Chromium build the pinned playwright-core was released with (package-lock
+ * fixes it, so the browser moves only in a reviewed diff); BOOEY_CHROME overrides.
+ * `npx playwright-core install chromium` downloads it.
+ */
+function findChrome(chromium) {
   if (process.env.BOOEY_CHROME) return process.env.BOOEY_CHROME;
-  const cache = join(homedir(), "Library/Caches/ms-playwright");
-  if (!existsSync(cache)) return null;
-  for (const d of readdirSync(cache)
-    .filter((n) => n.startsWith("chromium-"))
-    .sort()
-    .reverse()) {
-    const p = join(
-      cache,
-      d,
-      "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-    );
-    if (existsSync(p)) return p;
-  }
-  return null;
+  const p = chromium.executablePath();
+  return existsSync(p) ? p : null;
 }
 
 const pw = await loadPlaywright();
-const chrome = findChrome();
-if (!pw || !chrome) {
+const chromium = pw && (pw.chromium ?? pw.default.chromium);
+const chrome = chromium && findChrome(chromium);
+if (!chrome) {
   console.error(
     `FAIL e2e-browser: ${!pw ? "playwright-core" : "Chromium"} not found. ` +
-      "Set BOOEY_PLAYWRIGHT=<playwright-core entry> / BOOEY_CHROME=<binary>, " +
-      "or install them (npx playwright install chromium).",
+      "Run `npm install` and `npx playwright-core install chromium`, " +
+      "or set BOOEY_PLAYWRIGHT=<playwright-core entry> / BOOEY_CHROME=<binary>.",
   );
   process.exit(1);
 }
-const { chromium } = pw.chromium ? pw : pw.default;
 
 const scratch = mkdtempSync(join(tmpdir(), "booey-e2e-"));
 const daemon = await createDaemon({ port: 0, log: () => {} });
