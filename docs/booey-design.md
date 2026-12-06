@@ -884,3 +884,34 @@ v4 其实已经是事件系统：CDP 本身就是事件流，settle、wait、ref
 1. 后台标签页开了 focus emulation 后，窗口被遮挡、最小化、在另一个 Space 时的 `visibilityState`、rAF、截图。
 2. 从后台标签页用 CDP 点击触发 `window.open` popup 窗口，是否激活 Chrome 应用。
 3. Meta+点击是否得到后台标签页。
+
+### 17.6 不打扰人：实测（2026-12-06，macOS，Chrome for Testing 1255，`scripts/measure-focus.mjs`）
+
+脚本用裸 Chromium（没有 Playwright 加的那些开关），开一个有界面的窗口 W1 当"人的窗口"、一个 W2 当"agent 的窗口"，用一个只读扩展读 `chrome.windows` / `chrome.tabs` 的焦点和活动标签页，用 `lsappinfo front` 读最前面的应用。Chrome 升级后可以重跑，对照这里的数。
+
+**1. 活性：只靠 focus emulation 就够了。** 每种情况各测一秒：
+
+| agent 标签页所处的情况 | 不开 emulation | 开 emulation |
+|---|---|---|
+| 后台标签页，窗口在最前 | hidden，rAF 0，计时器 8 | visible，rAF 61，计时器 209，截图 50ms |
+| 后台标签页，窗口被另一个 Chrome 窗口完全盖住 | hidden，0，8 | visible，62，219，42ms |
+| 窗口的活动标签页，窗口被人的窗口完全盖住 | hidden，0，8 | visible，61，216，35ms |
+| 窗口的活动标签页，窗口最小化 | hidden，0，8 | visible，61，214，41ms |
+| 后台标签页，窗口最小化 | hidden，0，8 | visible，62，219，50ms |
+
+17.5 里"最小化或被遮挡时可能不出帧"的推断不成立：开了 emulation，五种情况都和前台标签页一样。所以不需要靠专用窗口、窗口摆放来保活。emulation 由 attach 的 setup 发，它是保活的唯一来源，不能拿掉。
+
+**2. 扩展自己开标签页和窗口：**`tabs.create({active:false})`（开在 W1 或 W2）和 `windows.create({focused:false})` 在每一次测量里都没有改变焦点窗口、活动标签页或最前面的应用，人在 Chrome 里和在别的应用里都一样。`windows.create({state:"minimized"})` 反而会抢焦点：新窗口出来是正常状态，并且拿到焦点，人在别的应用时 Chrome 也被拉到前台。不要用它。
+
+**3. 页面自己开新标签页或窗口（agent 的点击触发的）：**
+- `target=_blank` 和 `window.open(url)`：在开它的标签页所在的窗口里开一个新标签页，并切成活动标签页，这个窗口拿到焦点。agent 标签页在 W1 里，人看着的标签页就被换掉了；在 W2 里，W2 就被提到 W1 前面。
+- `window.open(url, "_blank", "popup")`：开一个新的 popup 窗口，拿到焦点。
+- 按住 Meta 点击（`modifiers: 4`）：新标签页开在后台，活动标签页不变，**但开它的窗口仍然拿到焦点**。所以 Meta 只解决"换掉活动标签页"，不解决窗口焦点。
+- 人在别的应用时，以上几种多数次会把 Chrome 拉到最前（`Ghostty → Google Chrome for Testing`），但不是每一次：同样的 W1 `target=_blank`，一次拉到前台，一次没有。macOS 14 以后的 cooperative activation 允许系统拒绝应用自己激活，所以要当作"可能会"处理。
+- 只点击、不开新东西的对照组，没有任何焦点变化。
+
+**结论（修订 17.5 的"由此定下的做法"）：**
+- 抢焦点的唯一实测来源是**页面开出的新标签页和窗口**。booey 自己的命令（经扩展开标签页、开窗口，点击本身）不抢。
+- agent 的标签页放在 W1 里，页面开出的标签页会换掉人正在看的标签页；放在 agent 自己的窗口（`windows.create({focused:false})` 建）里，最坏只是 agent 窗口被提到前面。后者伤害小、也好修，所以 agent 标签页默认进 agent 窗口，不进人的窗口。
+- 预防：`a[target=_blank]` 的点击在 isolated world 的捕获阶段 `preventDefault`，把 href 交给扩展用 `tabs.create({active:false})` 开（`target=_blank` 从 Chrome 88 起默认 `noopener`，语义不变；页面看不到 isolated world）。`window.open` 拦不了（要改主世界的 `window.open`，页面看得到，OAuth 之类的 popup 还要 `opener`），只能修。
+- 修：`tabs.onCreated` 带 `openerTabId`，认领给 agent；在 Chrome 内部还原活动标签页和焦点窗口（mark 时 Chrome 在最前才还原窗口焦点）。人在别的应用、Chrome 被拉到前台，扩展修不了，写进回执。
