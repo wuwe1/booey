@@ -199,7 +199,7 @@ ref that a snapshot of the page showed (see Refs).
 | `click <ref>\|--find text [--role r] [--double] [--right]` | click the element's visible centre, after a hit test; --find acts on the one element find would list (none or several fail) | ✓ |
 | `hover <ref>\|--find text [--role r]` | move the pointer over the element | ✓ |
 | `fill <ref>\|--find text [--role r] <text> [--submit]` | focus, replace the value, fire input events; --submit presses Enter | ✓ |
-| `type <text> [ref]` | type into the focused element (or focus ref first) | ✓ |
+| `type <text> [ref]` | type into the focused element (or focus ref first, the caret at its end) | ✓ |
 | `press <key>` | press a key or chord: Enter, Escape, Control+A, Shift+Tab | ✓ |
 | `select <ref>\|--find text [--role r] <value-or-label>` | choose an option by value, then by label | ✓ |
 | `check <ref>\|--find text [--role r]` | make a checkbox or radio checked (clicks it if it is not) | ✓ |

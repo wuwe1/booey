@@ -78,12 +78,12 @@ export type Step =
   | ({ cmd: "click"; double?: boolean; right?: boolean } & Target & SettleFlags)
   | ({ cmd: "hover" } & Target & SettleFlags)
   | ({ cmd: "fill"; text: string; submit?: boolean } & Target & SettleFlags)
-  | ({ cmd: "type"; text: string; ref?: Ref } & SettleFlags)
+  | ({ cmd: "type"; text: string; ref?: Ref | StepRef } & SettleFlags)
   | ({ cmd: "press"; key: string } & SettleFlags)
   | ({ cmd: "select"; option: string } & Target & SettleFlags)
   | ({ cmd: "check" } & Target & SettleFlags)
   | ({ cmd: "uncheck" } & Target & SettleFlags)
-  | ({ cmd: "scroll"; ref?: Ref; dir?: "up" | "down"; px?: number } & SettleFlags)
+  | ({ cmd: "scroll"; ref?: Ref | StepRef; dir?: "up" | "down"; px?: number } & SettleFlags)
   | ({ cmd: "dialog"; accept: boolean; text?: string } & SettleFlags)
   | { cmd: "wait"; cond: WaitCond; timeout?: number; chars?: number }
   | { cmd: "net"; filter?: string; bodies?: boolean; chars?: number }

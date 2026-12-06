@@ -110,29 +110,6 @@ function cdpOf(tab: Tab, lease: Lease, order?: Order): CdpCall {
     });
 }
 
-let nextGroup = 1;
-
-/**
- * The remote objects DOM.resolveNode makes inside `fn` go in a group of their
- * own, released after: Chrome holds them until then.
- */
-async function withGroup<T>(cdp: CdpCall, fn: (cdp: CdpCall) => Promise<T>): Promise<T> {
-  const objectGroup = `booey-run-${nextGroup++}`;
-  const used = new Set<string | undefined>();
-  const grouped: CdpCall = (method, params, sessionId) => {
-    if (method !== "DOM.resolveNode") return cdp(method, params, sessionId);
-    used.add(sessionId);
-    return cdp(method, { ...params, objectGroup }, sessionId);
-  };
-  try {
-    return await fn(grouped);
-  } finally {
-    await Promise.all(
-      [...used].map((s) => cdp("Runtime.releaseObjectGroup", { objectGroup }, s).catch(() => {})),
-    );
-  }
-}
-
 /** A daemon-authored expression in the main world, by value, shared. */
 async function evalRead(tab: Tab, lease: Lease, expression: string): Promise<unknown> {
   const r = (await tab.cdp(
@@ -218,7 +195,7 @@ async function act(
     settles && !w.dialog ? await evalRead(tab, ctx.lease, PAGE_EXPR.arm).catch(() => null) : null;
   const mark: Mark = w.mark();
   const stop = { done: false };
-  const dispatch = withGroup(cdpOf(tab, ctx.lease), (cdp) => perform(cdp, el));
+  const dispatch = input.withGroup(cdpOf(tab, ctx.lease), (cdp) => perform(cdp, el));
   dispatch.catch(() => {});
   try {
     await Promise.race([dispatch, dialogOpens(w, stop).then(() => undefined)]);
@@ -274,7 +251,7 @@ async function setChecked(
   await tab.ready();
   const el = await elementOf(tab, s);
   const read = () =>
-    withGroup(cdpOf(tab, ctx.lease, "shared"), (cdp) =>
+    input.withGroup(cdpOf(tab, ctx.lease, "shared"), (cdp) =>
       input.callOn(cdp, el, input.PAGE_FN.checked),
     );
   if ((await read()) === on)
@@ -291,19 +268,6 @@ async function setChecked(
       `${el.ref} did not become ${on ? "checked" : "unchecked"} when clicked`,
     );
   return done;
-}
-
-async function scrollPage(cdp: CdpCall, dir: "up" | "down", px: number | undefined): Promise<void> {
-  const m = await cdp("Page.getLayoutMetrics", {});
-  const vp = m?.cssLayoutViewport ?? m?.layoutViewport ?? { clientWidth: 800, clientHeight: 600 };
-  const dy = (px ?? vp.clientHeight) * (dir === "up" ? -1 : 1);
-  await cdp("Input.dispatchMouseEvent", {
-    type: "mouseWheel",
-    x: vp.clientWidth / 2,
-    y: vp.clientHeight / 2,
-    deltaX: 0,
-    deltaY: dy,
-  });
 }
 
 // ---- waits ----
@@ -536,7 +500,7 @@ const WAITS: { [K in WaitKind]: Wait<K> } = {
             signal,
             ...(sessionId ? { sessionId } : {}),
           });
-        return withGroup(cdp, (c) =>
+        return input.withGroup(cdp, (c) =>
           input.callOn(c, el, WAIT_FN.shown, [left + 1000], { awaitPromise: true }),
         );
       },
@@ -718,7 +682,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
       value = await evalRead(tab, ctx.lease, s.what === "url" ? "location.href" : "document.title");
     else if (s.ref) {
       const el = tab.refs.resolve(s.ref, (t) => tab.sessionOf(t));
-      value = await withGroup(cdpOf(tab, ctx.lease, "shared"), (cdp) =>
+      value = await input.withGroup(cdpOf(tab, ctx.lease, "shared"), (cdp) =>
         input.callOn(
           cdp,
           el,
@@ -761,7 +725,7 @@ export const EXEC: { [K in StepCmd]: Exec<K> } = {
   check: (ctx, s) => setChecked(ctx, s, true),
   uncheck: (ctx, s) => setChecked(ctx, s, false),
   scroll: (ctx, s) =>
-    act(ctx, s, (cdp, el) => (el ? input.scrollTo(cdp, el) : scrollPage(cdp, s.dir!, s.px))),
+    act(ctx, s, (cdp, el) => (el ? input.scrollTo(cdp, el) : input.scrollPage(cdp, s.dir!, s.px))),
   async dialog(ctx, s) {
     const tab = use(ctx);
     const att = await tab.ensureAttached();

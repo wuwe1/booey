@@ -35,6 +35,21 @@ const PAGES = {
     <a id=spa href="/elsewhere" target=_blank onclick="event.preventDefault();document.getElementById('cart').textContent='routed'">Routed</a>
     <input type=file id=up aria-label="Upload">
   </main>`,
+  "/form": `<!doctype html><title>form</title><main>
+    <h1>Form</h1>
+    <label>Email <input id=email></label>
+    <textarea aria-label=Notes id=notes>hi</textarea>
+    <label>Size <select id=size><option value=s>Small</option><option value=m>Medium</option></select></label>
+    <label><input type=checkbox id=sub> Subscribe</label>
+    <button id=hov onmouseenter="out('hovered')">Hover me</button>
+    <p id=result>-</p>
+    <a id=tlink href="/terms" target=_blank>Read terms</a>
+    <div style="height:3000px"></div>
+    <script>
+      function out(t) { document.getElementById('result').textContent = t; }
+      document.addEventListener('keydown', (e) => { if (e.key === 'x') out('pressed x'); });
+    </script>
+  </main>`,
   "/next": "<!doctype html><title>next</title><h1>Next</h1>",
   "/terms": "<!doctype html><title>terms</title><h1>Terms</h1>",
 };
@@ -264,6 +279,60 @@ try {
   );
   const never = await run("click e99999", t);
   ok("a ref no snapshot showed is 404 UNKNOWN_REF", never.status === 404, never.body.text);
+
+  // ---- page actions: fill, type, select, check, hover, press, scroll ----
+  const formTab = (await run(`open ${site}/form`)).body.tab;
+  const formPage = () => ctx.pages().find((p) => p.url().endsWith("/form"));
+  const actions = [];
+  const act = async (script) => {
+    const r = await run(script, formTab);
+    actions.push(r);
+    return r;
+  };
+  await act('fill --find Email a@b.example\nfind Notes\ntype " there" $_');
+  ok(
+    "fill --find replaces the value; type $_ adds to what is there",
+    (await formPage().evaluate(() => [email.value, notes.value].join("|"))) ===
+      "a@b.example|hi there",
+    `${await formPage().evaluate(() => [email.value, notes.value].join("|"))}\n${actions.at(-1).body.text}`,
+  );
+  await act("select --find Size Medium");
+  ok("select picks the option by its label", (await formPage().evaluate(() => size.value)) === "m");
+  const checked = await act("check --find Subscribe\ncheck --find Subscribe");
+  ok(
+    "check clicks once; checking again says already checked",
+    (await formPage().evaluate(() => sub.checked)) &&
+      /already checked$/.test(checked.body.steps[1]?.result ?? ""),
+    checked.body.text,
+  );
+  await act("uncheck --find Subscribe");
+  ok("uncheck clears it", (await formPage().evaluate(() => sub.checked)) === false);
+  await act('hover --find "Hover me"');
+  ok(
+    "hover moves the pointer over it",
+    (await formPage().evaluate(() => result.textContent)) === "hovered",
+    `${await formPage().evaluate(() => [result.textContent, document.activeElement?.id, document.hasFocus()].join(" "))} ${actions.at(-1).body.text}`,
+  );
+  await act("press x");
+  ok(
+    "press sends the key to the page",
+    (await formPage().evaluate(() => result.textContent)) === "pressed x",
+    `${await formPage().evaluate(() => [result.textContent, document.activeElement?.id, document.hasFocus()].join(" "))} ${actions.at(-1).body.text}`,
+  );
+  await formPage().focus("#tlink");
+  const enter = await act("press Enter");
+  ok(
+    "Enter on a focused target=_blank link: the guard opens it behind",
+    / opened .*\/terms behind, in t\d+/.test(enter.body.steps[0]?.result ?? ""),
+    enter.body.text,
+  );
+  await act("scroll down 500");
+  ok("scroll down 500 scrolls the page", (await formPage().evaluate(() => scrollY)) === 500);
+  ok(
+    "every action succeeded and none needed a repair (the person was not disturbed)",
+    actions.every((r) => r.status === 200 && !r.body.steps.some((x) => x.repaired)),
+    actions.map((r) => r.body.text).join("\n"),
+  );
 
   // ---- the log ----
   const all = await facts();

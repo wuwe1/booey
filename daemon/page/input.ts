@@ -41,6 +41,8 @@ export const PAGE_FN = {
     "function(hit){for(let n=hit;n;n=n.parentNode||n.host)if(n===this)return true;return false}",
   selectAll:
     "function(){if(typeof this.select==='function'){this.select();return}const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r)}",
+  caretEnd:
+    "function(){try{if(typeof this.value==='string'&&typeof this.setSelectionRange==='function'){const n=this.value.length;this.setSelectionRange(n,n);return}}catch{}if(!this.isContentEditable)return;const r=document.createRange();r.selectNodeContents(this);r.collapse(false);const s=getSelection();s.removeAllRanges();s.addRange(r)}",
   checked: "function(){return !!this.checked}",
   text: "function(){return this.innerText??this.textContent}",
   value: "function(){return 'value' in this?String(this.value):null}",
@@ -325,9 +327,13 @@ export async function fill(cdp: CdpCall, el: ResolvedRef, text: string): Promise
   else await press(cdp, null, "Delete");
 }
 
-/** Type into the element (focused first), keeping what it holds. */
+/** Type into the element (focused first, the caret at its end), keeping what it holds. */
 export async function typeText(cdp: CdpCall, el: ResolvedRef | null, text: string): Promise<void> {
-  if (el) await onNode(cdp, el, "DOM.focus");
+  if (el) {
+    await onNode(cdp, el, "DOM.focus");
+    // DOM.focus leaves the caret at the start of a field never focused before.
+    await callOn(cdp, el, PAGE_FN.caretEnd);
+  }
   await cdp("Input.insertText", { text });
 }
 
@@ -440,4 +446,47 @@ export async function press(cdp: CdpCall, el: ResolvedRef | null, chord: string)
     held &= ~MODIFIER_BITS[m.key]!;
     await cdp("Input.dispatchKeyEvent", ev(m, "keyUp", held));
   }
+}
+
+// ---- shared by v4 and v5 actions ----
+
+let nextGroup = 1;
+
+/**
+ * The remote objects DOM.resolveNode makes inside `fn` go in a group of their
+ * own, released after: Chrome holds them until then.
+ */
+export async function withGroup<T>(cdp: CdpCall, fn: (cdp: CdpCall) => Promise<T>): Promise<T> {
+  const objectGroup = `booey-run-${nextGroup++}`;
+  const used = new Set<string | undefined>();
+  const grouped: CdpCall = (method, params, sessionId) => {
+    if (method !== "DOM.resolveNode") return cdp(method, params, sessionId);
+    used.add(sessionId);
+    return cdp(method, { ...params, objectGroup }, sessionId);
+  };
+  try {
+    return await fn(grouped);
+  } finally {
+    await Promise.all(
+      [...used].map((s) => cdp("Runtime.releaseObjectGroup", { objectGroup }, s).catch(() => {})),
+    );
+  }
+}
+
+/** Scroll the page a viewport (or `px`) up or down, with the wheel at its centre. */
+export async function scrollPage(
+  cdp: CdpCall,
+  dir: "up" | "down",
+  px: number | undefined,
+): Promise<void> {
+  const m = await cdp("Page.getLayoutMetrics", {});
+  const vp = m?.cssLayoutViewport ?? m?.layoutViewport ?? { clientWidth: 800, clientHeight: 600 };
+  const dy = (px ?? vp.clientHeight) * (dir === "up" ? -1 : 1);
+  await cdp("Input.dispatchMouseEvent", {
+    type: "mouseWheel",
+    x: vp.clientWidth / 2,
+    y: vp.clientHeight / 2,
+    deltaX: 0,
+    deltaY: dy,
+  });
 }

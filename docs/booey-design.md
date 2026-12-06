@@ -930,3 +930,12 @@ v4 其实已经是事件系统：CDP 本身就是事件流，settle、wait、ref
 - **`--find` 成了语法糖**：`click --find X` 就是 `find X` 加 `click $_`，规则只有一份（`matchesOf`），`onlyRef` 也只有一份。`find` 的结果是全部匹配的 ref，每个都像快照里的一样钉在文档上，所以 `AMBIGUOUS_MATCH` 列出来的 ref 下一步直接能用。
 - **v4 不跑引用**：语法是共享的，v4 的 daemon 遇到 `$N` 回 400 `BAD_SCRIPT`（"step references need v5"），不会把 `$1` 当成格式不对的 ref。
 - 目前只有动作的目标位能放引用。`wait <ref>`、`fill` 的文字、`get` 的结果等以后有了用例再加，加的时候在 `PRODUCES` 里登记产出类型，静态检查跟着就有。
+
+### 17.9 2026-12-06 实现：页面动作搬到 v5
+
+- **一个 `act`**：`click`、`hover`、`fill`、`type`、`press`、`select`、`check`/`uncheck`、`scroll` 都是 `act(ctx, s, perform)`：找元素（ref、`$N` 或 `--find`）→ 挂守卫 → mark → 发输入 → 摘守卫 → `Page.enable` 屏障 → settle，回执是"mark 以来发生了什么"。各命令只剩自己的 `perform`，和 v4 的 `EXEC` 表一样；输入本身沿用 v4 的 `daemon/page/input.ts`（`withGroup`、`scrollPage` 也挪到了那里，v4、v5 共用）。v5 的 `click` 原来没有释放 `DOM.resolveNode` 的对象，现在每个动作都包在 `withGroup` 里。
+- **守卫只挂在会产生 click 事件的动作上**：`click`、`check`/`uncheck`、`press`（在聚焦的链接上按 Enter 会触发 click，实测：不挂守卫时 e2e 里那个 `target=_blank` 链接在前台打开，不变量随后修复）、`fill --submit`。`hover`、`type`、`select`、`scroll` 不挂，省三次往返。
+- **对话框结束派发**：输入打开了 JS 对话框时，Chrome 要等对话框关掉才回这次输入；`act` 用日志上"mark 之后出现了对话框"和派发赛跑，和 v4 一样。
+- **`type <text> <ref>` 接在末尾**：`DOM.focus` 把光标留在从没聚焦过的字段开头，"hi" 加 " there" 得到 " therehi"（v5 e2e 发现，v4 同样如此）。现在 focus 之后把光标移到末尾（`PAGE_FN.caretEnd`），v4、v5 都改了。
+- **`activate`**（第 3 批，用户定的）：只能作用于 agent 窗口里的标签页，去掉 `--focus`。
+- **没覆盖的**：带 `target=_blank` 的表单提交（守卫只拦链接）仍在前台开标签页，靠不变量事后修复；#11。

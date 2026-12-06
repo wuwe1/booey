@@ -182,21 +182,13 @@ function bind(step: Step, values: Map<number, string[]>): Step {
   return { ...step, ref } as Step;
 }
 
-function exec(ctx: Ctx, step: Step): Promise<string | { text: string; refs: string[] }> {
-  switch (step.cmd) {
-    case "open":
-      return STEPS.open(ctx, step);
-    case "snap":
-      return STEPS.snap(ctx, step);
-    case "find":
-      return STEPS.find(ctx, step);
-    case "click":
-      return STEPS.click(ctx, step);
-    case "wait":
-      return STEPS.wait(ctx, step);
-    default:
-      throw new BooeyError("BAD_SCRIPT", `${step.cmd} is not in v5 yet`);
-  }
+type StepOut = string | { text: string; refs: string[] };
+
+/** The step's function in STEPS; the parse already refused a command v5 has not. */
+function exec(ctx: Ctx, step: Step): Promise<StepOut> {
+  if (!(step.cmd in STEPS)) throw new BooeyError("BAD_SCRIPT", `${step.cmd} is not in v5 yet`);
+  const run = STEPS[step.cmd as keyof typeof STEPS] as (ctx: Ctx, s: Step) => Promise<StepOut>;
+  return run(ctx, step);
 }
 
 /** The invariant, after every step: undo what landed on the person's windows unasked. */

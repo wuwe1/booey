@@ -495,7 +495,8 @@ function domMethod(m: any): any {
         const value = hit === self || self === 2 || (self === 3 && hit !== 2);
         return { result: { type: "boolean", value } };
       }
-      if (fn === PAGE_FN.selectAll) return { result: { type: "undefined" } };
+      if (fn === PAGE_FN.selectAll || fn === PAGE_FN.caretEnd)
+        return { result: { type: "undefined" } };
       if (fn === WAIT_FN.shown) {
         const shown = () => {
           const n = look(self);

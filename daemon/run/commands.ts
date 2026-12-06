@@ -307,7 +307,7 @@ export const COMMAND_SPECS: { [K in StepCmd]: CommandSpec<K> } = {
   },
   type: {
     usage: "type <text> [ref]",
-    summary: "type into the focused element (or focus ref first)",
+    summary: "type into the focused element (or focus ref first, the caret at its end)",
     examples: ['type "hello world"', "type abc e40"],
     args: [
       { name: "text", kind: "string" },

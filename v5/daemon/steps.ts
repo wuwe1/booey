@@ -1,4 +1,4 @@
-// The steps of the first slice: open, snap, click, wait (docs/booey-design.md §17.2).
+// The v5 steps (docs/booey-design.md §17.2).
 // Each is a composition of the three primitives over one browser: read the
 // world, mark, send, and wait on the log until a query holds. A receipt is the
 // query "what happened since the mark".
@@ -8,10 +8,11 @@ import { BooeyError, isCdpRefusal } from "../../daemon/errors.ts";
 import {
   buildPageModel,
   type CaptureInput,
+  type CdpCall,
   capturePage,
   type FrameSession,
 } from "../../daemon/page/capture.ts";
-import { click as clickAt } from "../../daemon/page/input.ts";
+import * as input from "../../daemon/page/input.ts";
 import { fingerprintOf, parseRef, type ResolvedRef, refOf } from "../../daemon/page/refs.ts";
 import { findLines, matchesOf, render } from "../../daemon/page/render.ts";
 import { textWaitExpr } from "../../daemon/page/wait.ts";
@@ -223,29 +224,67 @@ export function resolve(b: Browser, tab: TabId, ref: string): ResolvedRef {
 }
 
 /** `click <ref>`: hit-tested input on the element, then settle; the receipt says what followed. */
-export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
+type Perform = (cdp: CdpCall, el: ResolvedRef | null) => Promise<void>;
+
+/** The step's element: its ref (a `$N` run.ts already bound), or `--find`'s one match; null if it names none. */
+async function target(
+  ctx: Ctx,
+  s: { ref?: string; find?: string; role?: string },
+): Promise<{ ref: string; el: ResolvedRef } | null> {
+  const ref = s.find !== undefined ? await locate(ctx, s.find, s.role) : s.ref;
+  if (ref === undefined) return null;
+  if (ref.startsWith("$")) throw new BooeyError("INTERNAL", `unbound step reference ${ref}`);
+  return { ref, el: resolve(ctx.browser, tabOf(ctx), ref) };
+}
+
+/**
+ * An input step: find the element, arm the new-tab guard (`guard`: the action
+ * can click), mark, dispatch, disarm, barrier, settle; the receipt is what
+ * happened since the mark. A dialog the input opens ends the dispatch: Chrome
+ * answers that input only once the dialog closes.
+ */
+async function act(
+  ctx: Ctx,
+  s: { ref?: string; find?: string; role?: string; settle?: number | false },
+  perform: Perform,
+  o: { guard?: boolean; found?: { ref: string; el: ResolvedRef } | null } = {},
+): Promise<string> {
   const b = ctx.browser;
   const tab = tabOf(ctx);
   await b.attach(tab);
-  const ref = s.find !== undefined ? await locate(ctx, s.find, s.role) : s.ref;
-  if (ref === undefined || ref.startsWith("$"))
-    throw new BooeyError("INTERNAL", `click: unbound target ${String(ref)}`);
-  const el = resolve(b, tab, ref);
-  const frameId = b.world.tabs.get(tab)?.refs.get(ref)?.frameId;
-  const guard = frameId === undefined ? null : await arm(b, tab, frameId, el.session);
+  const found = o.found !== undefined ? o.found : await target(ctx, s);
+  const el = found?.el ?? null;
+  const t = b.world.tabs.get(tab);
+  const frameId = found ? t?.refs.get(found.ref)?.frameId : t?.page.main;
+  const session = el?.session ?? null;
+  const guard =
+    o.guard && frameId !== undefined && !t?.page.dialog
+      ? await arm(b, tab, frameId, session)
+      : null;
   const marked = stamp(b);
+  const stop = new AbortController();
+  const dispatch = input.withGroup(b.cdpOf(tab), (cdp) => perform(cdp, el));
+  dispatch.catch(() => {});
+  const dialog = b.log
+    .until(
+      () => {
+        const d = b.world.tabs.get(tab)?.page.dialog;
+        return d && d.seq > marked.seq ? true : undefined;
+      },
+      ACT_MS,
+      stop.signal,
+    )
+    .catch(() => false);
   let opened: string | null = null;
   try {
-    await clickAt(b.cdpOf(tab), el, {
-      waitMs: ACTIONABLE_MS,
-      ...(s.double ? { double: true } : {}),
-      ...(s.right ? { right: true } : {}),
-    });
+    await Promise.race([dispatch, dialog]);
   } finally {
-    if (guard !== null) opened = await disarm(b, tab, guard, el.session);
+    stop.abort();
+    if (guard !== null && !b.world.tabs.get(tab)?.page.dialog)
+      opened = await disarm(b, tab, guard, session);
   }
   const background = opened === null ? "" : await openBehind(ctx, opened);
-  const which = s.find !== undefined ? `${ref} ` : "";
+  const which = s.find !== undefined && found ? `${found.ref} ` : "";
   if (s.settle === false) return which + ["dispatched", background].filter(Boolean).join(", ");
   // The input's answer can beat the navigation request it caused; one round
   // trip on the tab's session brings it in first (Playwright's inputActionEpilogue).
@@ -258,6 +297,76 @@ export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
   );
   return which + [receipt(done), background].filter(Boolean).join(", ");
 }
+
+/** How long an input may take to be answered before a dialog it opened counts as its end. */
+const ACT_MS = 60_000;
+
+export const click = (ctx: Ctx, s: StepOf<"click">) =>
+  act(
+    ctx,
+    s,
+    (cdp, el) =>
+      input.click(cdp, el!, {
+        waitMs: ACTIONABLE_MS,
+        ...(s.double ? { double: true } : {}),
+        ...(s.right ? { right: true } : {}),
+      }),
+    { guard: true },
+  );
+
+export const hover = (ctx: Ctx, s: StepOf<"hover">) =>
+  act(ctx, s, (cdp, el) => input.hover(cdp, el!, { waitMs: ACTIONABLE_MS }));
+
+export const fill = (ctx: Ctx, s: StepOf<"fill">) =>
+  act(
+    ctx,
+    s,
+    async (cdp, el) => {
+      await input.fill(cdp, el!, s.text);
+      if (s.submit) await input.press(cdp, null, "Enter");
+    },
+    { guard: s.submit === true },
+  );
+
+export const type = (ctx: Ctx, s: StepOf<"type">) =>
+  act(ctx, s, (cdp, el) => input.typeText(cdp, el, s.text));
+
+export const press = (ctx: Ctx, s: StepOf<"press">) =>
+  act(ctx, s, (cdp) => input.press(cdp, null, s.key), { guard: true });
+
+export const select = (ctx: Ctx, s: StepOf<"select">) =>
+  act(ctx, s, (cdp, el) => input.selectOption(cdp, el!, s.option));
+
+export const scroll = (ctx: Ctx, s: StepOf<"scroll">) =>
+  act(ctx, s, (cdp, el) => (el ? input.scrollTo(cdp, el) : input.scrollPage(cdp, s.dir!, s.px)));
+
+/** `check` / `uncheck`: click only if it is not already so, then make sure it became so. */
+async function setChecked(ctx: Ctx, s: StepOf<"check" | "uncheck">, on: boolean): Promise<string> {
+  const b = ctx.browser;
+  await b.attach(tabOf(ctx));
+  const found = await target(ctx, s);
+  if (!found) throw new BooeyError("INTERNAL", `${s.cmd}: no target`);
+  const read = () =>
+    input.withGroup(b.cdpOf(tabOf(ctx)), (cdp) =>
+      input.callOn(cdp, found.el, input.PAGE_FN.checked),
+    );
+  const which = s.find !== undefined ? `${found.ref} ` : "";
+  if ((await read()) === on) return `${which}already ${on ? "checked" : "unchecked"}`;
+  const done = await act(ctx, s, (cdp, el) => input.click(cdp, el!, { waitMs: ACTIONABLE_MS }), {
+    guard: true,
+    found,
+  });
+  if (b.world.tabs.get(tabOf(ctx))?.page.dialog) return done;
+  if ((await read()) !== on)
+    throw new BooeyError(
+      "NOT_INTERACTABLE",
+      `${found.ref} did not become ${on ? "checked" : "unchecked"} when clicked`,
+    );
+  return done;
+}
+
+export const check = (ctx: Ctx, s: StepOf<"check">) => setChecked(ctx, s, true);
+export const uncheck = (ctx: Ctx, s: StepOf<"uncheck">) => setChecked(ctx, s, false);
 
 /** Arm the new-tab guard in the element's frame; its isolated world's context, or null. */
 async function arm(
@@ -421,5 +530,19 @@ export async function wait(ctx: Ctx, s: StepOf<"wait">): Promise<string> {
   throw new BooeyError("BAD_SCRIPT", `wait ${Object.keys(c)[0]} is not in v5 yet`);
 }
 
-export const STEPS = { open, snap, find, click, wait } as const;
+export const STEPS = {
+  open,
+  snap,
+  find,
+  click,
+  hover,
+  fill,
+  type,
+  press,
+  select,
+  check,
+  uncheck,
+  scroll,
+  wait,
+} as const;
 export type V5Cmd = keyof typeof STEPS;
