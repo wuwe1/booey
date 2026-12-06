@@ -246,10 +246,14 @@ const DAEMON_SCRIPT = ["ts", "js"]
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Where the daemon on `port` keeps its pid (written once it listens) and its log. */
+/**
+ * The files of the daemon on `port`: its pid (written once it listens), its log,
+ * and the CLI's last mark per tab (each CLI call is a process of its own).
+ */
 export const daemonFiles = (port: number) => ({
   pid: `/tmp/booey-${port}.pid`,
   log: `/tmp/booey-${port}.log`,
+  marks: `/tmp/booey-${port}.marks.json`,
 });
 
 const answers = (port: number) =>

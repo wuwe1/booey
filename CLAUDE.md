@@ -184,6 +184,11 @@ docs/SPEC.md        the contract (English); docs/design.md the reasons (Chinese)
   verb's signature from the kernel and the prelude into `sigs.gen.ts`; the
   methods' types derive from it. A Tab carries the previous call's `mark` as
   `since`. Its types never reach `ws` (`test:pack` walks the `.d.ts` closure).
+- **The CLI carries the event window across calls.** Each call is a process, so
+  it keeps each tab's last mark in `/tmp/booey-<port>.marks.json` and sends it as
+  `since` with `-t`. A kept mark refused with `DAEMON_RESTARTED` is dropped and
+  the call runs again: that refusal comes before any line runs. The daemon keeps
+  no "previous call"; a run with no `since` looks from its own start.
 - **The client starts the daemon** when the port refuses the connection
   (`/tmp/booey-<port>.log`). The daemon writes `/tmp/booey-<port>.pid` only once
   it listens, so a start that lost a race claims nothing.
@@ -228,7 +233,7 @@ install the git tag; `prepare` builds it.
 ## Testing
 
 `npm run check` runs everything below; all of it must be green before you say
-done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=130`, and
+done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=133`, and
 `test:pack` `PASS=18`, each with no failure.
 
 - **Unit, no browser.** `core.test.ts` feeds facts and checks the projection,
@@ -258,14 +263,18 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=130`, and
   the toolbar's looks; the popup (state, Stop → 409 `STOPPED`, pause → 423
   `PAUSED`, resume); the `/run` program interface (args, values, libs, `since`,
   `DAEMON_RESTARTED`, `/log` reset, leases and `TAB_BUSY`, the TTL, a caller that
-  went away); and the typed client on the same daemon.
+  went away); the typed client on the same daemon; and the CLI as separate
+  processes (an expect in the next call sees the previous call's request; a kept
+  mark from an earlier daemon is dropped).
 - **Assertions have teeth, checked by mutation.** A guard that never arms fails
   four checks (the page's tab comes to the front, the agent window takes focus).
   A lease released at each run's end fails the `TAB_BUSY` check. No line-boundary
   cancel fails the cancel check. A client that sends no `since` fails "an expect
-  in the next call still sees the click's response". The `Page.enable` barrier
-  has no check with teeth on real Chrome yet (issue #12). Keep them that way. An
-  assertion that passes under the bug it names is worse than none.
+  in the next call still sees the click's response". A CLI that keeps no mark
+  fails the CLI's next-call check; no retry after `DAEMON_RESTARTED` fails the
+  kept-mark check. The `Page.enable` barrier has no check with teeth on real
+  Chrome yet (issue #12). Keep them that way. An assertion that passes under the
+  bug it names is worse than none.
 - The e2e sets `BOOEY_LEASE_WAIT_MS=1500` so `TAB_BUSY` is reachable. Waits in
   tests use `setTimeout` polling or the log, never shell `sleep`.
 - There is no mock browser: a mock agrees only with its own assumptions. A
@@ -341,7 +350,8 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=130`, and
   `chrome.alarms` (30s floor; resurrection only).
 - **`windows.create({state: "minimized"})` takes focus** (measured). The agent
   window is created with `focused: false` instead.
-- PID and log files are per port: `/tmp/booey-<port>.{pid,log}`.
+- The daemon's files are per port: `/tmp/booey-<port>.{pid,log,marks.json}`.
+  `booey daemon stop` removes the pid file and the marks.
 
 ## Git
 

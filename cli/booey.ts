@@ -8,7 +8,15 @@
 // Every command takes --port N (else $BOOEY_PORT, else 9225). The first command
 // that needs the daemon starts it when nothing answers on the port.
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,17 +101,61 @@ interface RunIn {
   since?: string;
 }
 
+// ---- the event window across calls ----
+//
+// Each CLI call is a process of its own, so the CLI keeps each tab's last mark in
+// a file, as a client's Tab keeps it in memory: `booey -t t3 click ...`, then
+// `booey -t t3 expect response /x/` sees the click's request.
+
+type Marks = Record<string, string>;
+
+function readMarks(): Marks {
+  try {
+    return JSON.parse(readFileSync(daemonFiles(g.port).marks, "utf8")) as Marks;
+  } catch {
+    return {};
+  }
+}
+
+/** Write through a rename: a concurrent call reads the old file or the new, never half. */
+function writeMarks(m: Marks): void {
+  const file = daemonFiles(g.port).marks;
+  const tmp = `${file}.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(m));
+  renameSync(tmp, file);
+}
+
+function setMark(tab: string, mark: string | undefined): void {
+  const m = readMarks();
+  if (mark === undefined) delete m[tab];
+  else m[tab] = mark;
+  writeMarks(m);
+}
+
 /** Print a run (or why nothing ran): exit 0 ok, 1 a line failed, 2 the script did not compile. */
 async function execute(script: string, o: RunIn = {}) {
   const client = booey({ port: g.port, ...(g.browser ? { browser: g.browser } : {}) });
+  const once = async (since: string | undefined) => {
+    const opts = { ...(o.args ? { args: o.args } : {}), ...(since ? { since } : {}) };
+    return g.tab ? (await client.tab(g.tab)).run(script, opts) : client.run(script, opts);
+  };
+  const kept = o.since ?? (g.tab ? readMarks()[g.tab] : undefined);
   let r: RunResult;
   try {
-    const opts = { ...(o.args ? { args: o.args } : {}), ...(o.since ? { since: o.since } : {}) };
-    r = g.tab ? await (await client.tab(g.tab)).run(script, opts) : await client.run(script, opts);
+    try {
+      r = await once(kept);
+    } catch (e) {
+      // A kept mark from an earlier daemon: refused before any line ran, so
+      // running again without it sends nothing twice.
+      if (!(e instanceof BooeyError && e.code === "DAEMON_RESTARTED" && !o.since && g.tab)) throw e;
+      setMark(g.tab, undefined);
+      r = await once(undefined);
+    }
   } catch (e) {
     if (!(e instanceof BooeyError)) throw e;
-    // A failed line: the run as far as it went is the answer.
+    // A failed line: the run as far as it went is the answer. It moved the window too.
     if (e.run) {
+      if (e.run.tab) setMark(e.run.tab.handle, e.run.mark);
       console.log(g.json ? JSON.stringify(e.run) : e.run.text);
       process.exitCode = 1;
       return;
@@ -114,6 +166,7 @@ async function execute(script: string, o: RunIn = {}) {
     process.exitCode = e.code === "BAD_SCRIPT" ? 2 : 1;
     return;
   }
+  if (r.tab) setMark(r.tab.handle, r.mark);
   console.log(g.json ? JSON.stringify(r) : r.text);
 }
 
@@ -231,6 +284,7 @@ async function daemon(sub: string | undefined) {
     if (pid && alive(pid) && !asked) process.kill(pid, "SIGTERM");
     for (let i = 0; i < 40 && pid && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
     if (pid && !alive(pid)) rmSync(daemonFiles(port).pid, { force: true });
+    rmSync(daemonFiles(port).marks, { force: true });
     console.log(JSON.stringify({ stopped: asked || (pid !== null && !alive(pid)), port }));
     return;
   }
@@ -334,8 +388,9 @@ const HELP = `booey: drive your logged-in browsers (see docs/SPEC.md)
   booey run [-t t7] [-b shopA] [--arg k=v]... [--args json] [--since cursor] [--json] '<script>' | -f file | -
       one command per line; prints ✓ ✗ - lines and a "-- t4 shopA <url> <title>" trailer.
       exit 1: a line failed; exit 2: the script did not compile. booey run --help lists the commands.
-      --json prints the run with each line's value and its mark (pass it as --since to the
-      next call, and an event expect there looks back to this call's last action).
+      With -t, an event expect looks back to the previous call's last action on that tab
+      (its mark is kept in /tmp/booey-<port>.marks.json); --since <cursor> overrides it.
+      --json prints the run with each line's value and its mark.
   booey <command> [args] [-t t7] [-b shopA] [--json]
       one line: the same as booey run '<command> args' (booey tabs, booey snap -t t4, ...)
   booey daemon start|stop|status     the first command starts it anyway

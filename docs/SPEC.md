@@ -394,4 +394,9 @@ in one run; `hold` takes a lease; every failure is one `BooeyError` with `code`,
 The CLI (`booey`) is the same: `booey run '<script>'` (or `-f file`, or `-`),
 `booey <line>` for one line, `booey daemon start|stop|status`, `booey ext
 path|prepare|zip`, `booey doctor`. It exits 1 on a failed line and 2 on a script
-that did not compile.
+that did not compile. Each call is a process of its own, so the CLI keeps each
+tab's last mark in `/tmp/booey-<port>.marks.json` and sends it as `since` with
+`-t`: an event expect in one call sees the previous call's action, as with a
+client's Tab. `--since` overrides it. A kept mark that the daemon refuses with
+`DAEMON_RESTARTED` is dropped, and the call runs again without it (nothing ran
+the first time).

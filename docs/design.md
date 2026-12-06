@@ -354,6 +354,7 @@ booey 的语言只有直线代码，没有 `if` 和循环（§8）。agent 在�
   - 租约在最后一次 run 之后 `ttlMs` 内没有新的 run 就自动结束。程序崩溃时靠这个兜底，不靠客户端的清理代码（PostgreSQL 的 `idle_in_transaction_session_timeout` 是同一个道理）。
   - 不做隐式持有：什么时候结束说不清的租约，会让长期运行的程序一直占着标签页。
   - 别的调用方最多等 `LEASE_WAIT_MS`，然后是 `TAB_BUSY`。人在 popup 上按 Stop 会作废租约。
+- **CLI 也跨调用接上事件窗口。** agent 常常一次调一行 CLI，每次调用都是一个新进程。CLI 把每个标签页最后的 mark 存在 `/tmp/booey-<port>.marks.json` 里，带 `-t` 时作为 `since` 发出去，效果和客户端的 Tab 一样。daemon 自己不记"上一次"：没有 `since` 的 run，窗口就从这次 run 开始，这个语义保持简单。
 - **调用方走了，run 在下一个行边界停。** 绝不停在派发中途：输入可能已经到了页面，停在中间只会让结果说不清。HTTP 连接一断，这次 run 就不再开始新的一行。
 
 SDK 只是这些字段的类型化外壳：方法签名由内核表和 prelude 的签名生成，ref 是品牌类型，错误是一个带 `code` 的 `BooeyError`，自动重试只限请求还没发出去的情况。

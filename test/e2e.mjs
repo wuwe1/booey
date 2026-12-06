@@ -4,6 +4,7 @@
 // "leave the person's windows as you found them", and the person's stop and pause.
 //
 //   node test/e2e.mjs        (npm run test:e2e)
+import { spawn } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -1171,6 +1172,48 @@ try {
     ac.abort();
     ok("sdk: log() yields the next fact as it lands", fact?.k === "snap", JSON.stringify(fact));
     await t.close();
+  }
+
+  // ---- the CLI: each call a process, the event window carried per tab ----
+  {
+    /** The CLI, not blocking this process: the daemon under test lives in it. */
+    const cli = (...args) =>
+      new Promise((res) => {
+        const p = spawn(process.execPath, [
+          resolve(HERE, "../cli/booey.ts"),
+          "--port",
+          String(port),
+          ...args,
+        ]);
+        let stdout = "";
+        p.stdout.on("data", (d) => {
+          stdout += d;
+        });
+        p.stderr.on("data", (d) => {
+          stdout += d;
+        });
+        p.on("exit", (status) => res({ status, stdout }));
+      });
+    const marks = `/tmp/booey-${port}.marks.json`;
+    const opened = await cli("run", `open ${site}/nav`);
+    const h = /→ (t\d+)/.exec(opened.stdout)?.[1];
+    ok("cli: open names its tab", opened.status === 0 && !!h, opened.stdout);
+    await cli("-t", h, "click", "--find", "Fetch");
+    const next = await cli("-t", h, "expect", "response", "/api\\/r3/");
+    ok(
+      "cli: an expect in the next call sees the previous call's request (its mark kept per tab)",
+      next.status === 0 && next.stdout.includes("held at once: 200"),
+      next.stdout,
+    );
+    writeFileSync(marks, JSON.stringify({ [h]: "deadbeef.5" }));
+    const restarted = await cli("-t", h, "snap");
+    ok(
+      "cli: a kept mark from an earlier daemon is dropped, and the call runs",
+      restarted.status === 0 && JSON.parse(readFileSync(marks, "utf8"))[h] !== "deadbeef.5",
+      restarted.stdout.slice(0, 200),
+    );
+    await cli("-t", h, "close");
+    rmSync(marks, { force: true });
   }
 
   // ---- the log ----
