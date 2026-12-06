@@ -78,6 +78,26 @@ if (distinct.length > 1) {
   problems.push(`PROTOCOL_VERSION disagrees: ${JSON.stringify(sources)}`);
 }
 
+// Every icon the manifest names is a PNG of its declared size. Chrome shows a
+// letter in place of an icon it cannot load, and says nothing.
+const icons = { ...manifest.icons, ...manifest.action?.default_icon };
+if (!manifest.icons?.["128"]) problems.push("extension/manifest.json has no 128px icon");
+for (const [size, path] of Object.entries(icons)) {
+  let png;
+  try {
+    png = readFileSync(resolve(ROOT, "extension", path));
+  } catch {
+    problems.push(`extension/${path} (a manifest icon) is missing — run \`npm run icons\``);
+    continue;
+  }
+  const isPng = png.subarray(1, 4).toString() === "PNG";
+  const [w, h] = isPng ? [png.readUInt32BE(16), png.readUInt32BE(20)] : [0, 0];
+  if (w !== Number(size) || h !== Number(size))
+    problems.push(
+      `extension/${path} is ${isPng ? `${w}x${h}` : "not a PNG"}, the manifest says ${size}px — run \`npm run icons\``,
+    );
+}
+
 const declared = pkg.booey?.protocolVersion;
 if (typeof declared !== "number") {
   problems.push("package.json is missing booey.protocolVersion");

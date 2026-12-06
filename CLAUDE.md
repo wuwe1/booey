@@ -36,7 +36,8 @@ npm install                                      # `ws` (runtime) + typescript/b
 npm run check                                     # THE gate: version:check + gen:check + typecheck + lint + unit + test + test:pack
 npm test                                          # integration + client (see Testing)
 npm run test:pack                                 # packs the tarball, installs it, drives it from node_modules
-npm run version:check                             # package/manifest/PROTOCOL_VERSION agree
+npm run version:check                             # package/manifest/PROTOCOL_VERSION agree; manifest icons exist, right size
+npm run icons                                     # extension/icons/icon.svg → the PNGs the manifest names (pinned Chromium)
 npm run gen / npm run gen:check                   # write / verify wire.gen.js (from wire.ts) and SPEC's generated blocks
 npm run typecheck                                 # tsc --noEmit — strict; plus background.js against wire.ts
 npm run lint / npm run format                     # biome (lint / format)
@@ -105,12 +106,14 @@ daemon/
 extension/          MV3: background.js (identity + WS client + debugger bridge; // @ts-check),
                     wire.gen.js (GENERATED from daemon/wire.ts; never edit by hand),
                     port.js (resolvePort; booey.json port beats DEFAULT_PORT 9224),
-                    offscreen-heartbeat.{html,js}, popup.{html,js}, manifest.json
+                    offscreen-heartbeat.{html,js}, popup.{html,js}, manifest.json,
+                    icons/ (icon.svg is the source; the PNGs are `npm run icons` output, committed)
 cli/booey.ts        argv → client.run (one-line sugar too), plus daemon / ext / doctor
 bin/booey           the linked launcher: this checkout's cli/booey.ts with the flake's node
 cli/exit.ts         the CLI's one way out: exit once stdout/stderr flushed
 lint/*.grit         biome GritQL rules (biome.json `overrides`); each message says the fix
-scripts/check-versions.mjs  package/manifest/protocol numbers agree (wire.ts + wire.gen.js)
+scripts/check-versions.mjs  package/manifest/protocol numbers agree (wire.ts + wire.gen.js); manifest icons
+scripts/gen-icons.mjs  extension/icons/icon.svg → icon-<size>.png for each size the manifest names
 scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail when stale)
 scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
 scripts/ax-diff.mjs  a real tab: refs whose derived name differs from Chrome's (snap --fp vs --ax)
