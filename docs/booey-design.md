@@ -860,3 +860,27 @@ v4 其实已经是事件系统：CDP 本身就是事件流，settle、wait、ref
 另起 `v5/`（daemon 核心和它自己的扩展副本），不在 v4 上逐步迁移：逐步迁移风险小，但容易被旧结构牵着走。页面 capture、渲染、输入（hit test）这些纯函数直接复用。v4 在切换之前照常工作（用户的浏览器加载的就是 `extension/`）。
 
 第一条链路：`open`、`snap`、`click`、`wait` 加上"不打扰人"，以及最小 popup（状态、修法、label、停止、暂停），在真 Chromium 上验证模型站得住，再把其余命令搬过去。
+
+### 17.5 不打扰人：先例与 Chrome 行为（2026-12-06 调研）
+
+调研读了 Chromium main（`c3694a3`）、Playwright 扩展模式、browser-use、Stagehand 的源码，和 Claude in Chrome、Chrome DevTools MCP、Manus 等产品的公开说明。【源码】= 读源码得出，【推断】= 还没在真 Chrome 上量过。
+
+**先例**：业界的做法是后台标签页 + 标签组（tab group）归属 + 激活只能显式调用。Playwright 扩展模式每个调用方一个标签组，`--background` 时用 `tabs.create({active:false})`，并把 `Page.bringToFront` / `Target.activateTarget` 直接答空、不转给 Chrome。Claude in Chrome 在名为 "Claude" 的标签组里干活。没有先例用隐藏窗口或屏幕外窗口。
+
+**Chrome 行为**：
+- 【源码】`Emulation.setFocusEmulationEnabled(true)` 会注册一个"可见 capturer"（`content/browser/devtools/protocol/emulation_handler.cc`），后台标签页因此算 visible、不被节流。booey 每次 attach 都发这条，这解释了 §15 里"后台标签页读到 visible"的观察。窗口最小化或被完全遮挡时 compositor 是否还出帧，【推断】可能不出，要实测。
+- 【源码】`windows.create({focused:false})` 走 `ShowInactive`，macOS 上排在主窗口下面、不激活应用；例外是新窗口在另一块屏幕上时会被放到最前，可能切 Space。`windows.update({focused:true})` 会调 `activateIgnoringOtherApps`，抢走整个应用的焦点。
+- 【源码】`target=_blank` 和 `window.open` 默认开前台标签页；带 Meta（macOS）或 Ctrl 的点击得到后台标签页，`window.open` 也是。CDP 只能观察（`Page.windowOpen`、`Target.targetCreated`），不能阻止。
+- 【源码】挂着调试器时，后台标签页的 alert/confirm/prompt 在标签页内弹出并阻塞页面，不激活标签页（v4 的 `DIALOG_OPEN` 已覆盖）。权限提示在非活动标签页上不弹。
+- 【源码】文件选择框：`Page.setInterceptFileChooserDialog` 能拦下原生对话框，改发 `fileChooserOpened`。下载：扩展的调试会话调不了 `Browser.setDownloadBehavior`（"Not allowed"），替代是 `chrome.downloads.setUiOptions`（`downloads.ui` 权限）。
+- 【推断】用 `windows.update(prev, {focused:true})` 还原焦点会激活应用：如果用户已经切到别的应用，还原反而把 Chrome 拉到前台。扩展分不清焦点变化是人还是 agent 引起的。
+
+**由此定下的做法**（修订 17.2 第 6 条的"预防措施"）：
+- **预防为主**：agent 的标签页开在后台，放进 booey 自己的标签组（不折叠：折叠会把活动标签页移出组）。daemon 永不发 `windows.update({focused:true})`、`Target.activateTarget`、`Page.bringToFront`，除非步骤显式要求（`activate --focus`）。新会话开 `setInterceptFileChooserDialog`；`setUiOptions` 关下载气泡；`autoDiscardable:false`。
+- **检测和还原只做安全的那一半**：标签页激活（窗口内切换标签页）用 `tabs.update(prev,{active:true})` 还原，不涉及应用焦点。窗口焦点只在 mark 时有 Chrome 窗口占着焦点、步骤后换成了另一个 Chrome 窗口时才还原；mark 时焦点不在 Chrome（`WINDOW_ID_NONE`）就只记进回执，不去抢。
+- **由 agent 点击开出的新标签页**：`tabs.onCreated` 带 `openerTabId`，认领给开它的标签页所在的 run，挪进标签组，必要时把原来的活动标签页还原回来。用 Meta/Ctrl 点击让它直接开在后台，会让页面看到 `metaKey`，作为可选项，不做默认。
+
+**要在有界面的 Chrome（macOS）上实测**，headless 的 e2e 覆盖不了：
+1. 后台标签页开了 focus emulation 后，窗口被遮挡、最小化、在另一个 Space 时的 `visibilityState`、rAF、截图。
+2. 从后台标签页用 CDP 点击触发 `window.open` popup 窗口，是否激活 Chrome 应用。
+3. Meta+点击是否得到后台标签页。
