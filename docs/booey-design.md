@@ -922,3 +922,11 @@ v4 其实已经是事件系统：CDP 本身就是事件流，settle、wait、ref
 - **文件选择框**：attach 时 `Page.setInterceptFileChooserDialog`，不弹系统对话框，`Page.fileChooserOpened` 成为事实，回执写"file chooser opened"。上传以后做。
 - **下载气泡：不关。** `chrome.downloads.setUiOptions` 作用于整个浏览器，关掉它人自己的下载也看不到了，这本身就是打扰；而 agent 触发的下载，气泡出现在 agent 窗口里，不在人的窗口里。
 - **日志的内存**（`v5/test/measure-log.mjs`，headless Chromium）：本地页面 2000 个请求，6025 条事实，JSON 7.7 MB，堆 +11 MB；The Verge 首页 1376 条 2.35 MB，Wikipedia 首页 164 条 0.30 MB，BBC News 499 条 0.76 MB。每条平均 1.3–1.7 KB，大头是 `Network.requestWillBeSent` / `responseReceived`（2–3.7 KB，请求头和发起调用栈）。按 2 万条的环形上限算，一个浏览器最多约 35–40 MB。**先不瘦身**：事实保持完整（agent 可能要请求头），本地常驻进程付得起；多个浏览器同时跑、内存成了问题时，再把上限从条数改成字节数。
+
+### 17.8 2026-12-06 实现：步骤引用
+
+- **写法按步骤编号**（用户定的）：`$N` 是第 N 步的结果，`$_` 是上一步的，和 shell 的位置参数一样。比"起名字"（`find … as cart`）少一个关键字；脚本由 agent 一次写完、一次跑完，编号不会在中途变。解析器把 `$_` 改写成编号，所以 `step` 字段、回执和日志里只有 `$N`，回放时含义不变。
+- **静态检查**：`$N` 必须指向更早的一步，且那一步是 `find`（目前只有它产出 ref）；否则 400 `BAD_SCRIPT`，什么都不发。结果的"个数"只能运行时知道：`find` 一个都没匹配到是 `NO_MATCH`，匹配到多个是 `AMBIGUOUS_MATCH`，错误码和 `--find` 的完全一样。
+- **`--find` 成了语法糖**：`click --find X` 就是 `find X` 加 `click $_`，规则只有一份（`matchesOf`），`onlyRef` 也只有一份。`find` 的结果是全部匹配的 ref，每个都像快照里的一样钉在文档上，所以 `AMBIGUOUS_MATCH` 列出来的 ref 下一步直接能用。
+- **v4 不跑引用**：语法是共享的，v4 的 daemon 遇到 `$N` 回 400 `BAD_SCRIPT`（"step references need v5"），不会把 `$1` 当成格式不对的 ref。
+- 目前只有动作的目标位能放引用。`wait <ref>`、`fill` 的文字、`get` 的结果等以后有了用例再加，加的时候在 `PRODUCES` 里登记产出类型，静态检查跟着就有。

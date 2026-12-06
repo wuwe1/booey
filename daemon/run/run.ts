@@ -10,7 +10,14 @@ import { type Lease, releaseLease } from "../sched.ts";
 import type { Registry, Tab } from "../state.ts";
 import type { ParseError, RunRequest, RunResult, Step, StepOutcome, TabSummary } from "./ast.ts";
 import { type Ctx, type Done, EXEC, errorBody, summary } from "./exec.ts";
-import { checkTabs, formatStep, type Parsed, parseScript, parseSteps } from "./parse.ts";
+import {
+  checkTabs,
+  formatStep,
+  type Parsed,
+  parseScript,
+  parseSteps,
+  stepRefsIn,
+} from "./parse.ts";
 
 let nextLease = 1;
 
@@ -124,7 +131,14 @@ export async function runRequest(
   await registry.firstBrowser();
   const start = req.tab === undefined ? null : await registry.tab(req.browser, req.tab);
   const tabErrors = checkTabs(steps, lines, start !== null);
-  if (tabErrors.length) throw badScript(tabErrors);
+  const v5Only = steps.flatMap((s, i) =>
+    stepRefsIn(s).map((r) => ({
+      line: lines[i]!,
+      col: 1,
+      message: `${r}: step references need v5 (v5/daemon)`,
+    })),
+  );
+  if (tabErrors.length || v5Only.length) throw badScript([...v5Only, ...tabErrors]);
 
   const lease: Lease = { id: nextLease++, alive: true };
   const abort = new AbortController();

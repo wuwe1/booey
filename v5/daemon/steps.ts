@@ -13,7 +13,7 @@ import {
 } from "../../daemon/page/capture.ts";
 import { click as clickAt } from "../../daemon/page/input.ts";
 import { fingerprintOf, parseRef, type ResolvedRef, refOf } from "../../daemon/page/refs.ts";
-import { render } from "../../daemon/page/render.ts";
+import { findLines, matchesOf, render } from "../../daemon/page/render.ts";
 import { textWaitExpr } from "../../daemon/page/wait.ts";
 import type { StepOf, WaitCond } from "../../daemon/run/ast.ts";
 import type { RefPin, TabId } from "../core/facts.ts";
@@ -101,7 +101,8 @@ export async function open(ctx: Ctx, s: StepOf<"open">): Promise<string> {
 }
 
 /** `snap`: capture, render, and record which refs the text showed (a fact: the ref projection reads it). */
-export async function snap(ctx: Ctx, s: StepOf<"snap">): Promise<string> {
+/** One capture of the tab, and how to record which of its nodes got refs. */
+async function capture(ctx: Ctx, ax: boolean) {
   const b = ctx.browser;
   const tab = tabOf(ctx);
   await b.attach(tab);
@@ -115,34 +116,90 @@ export async function snap(ctx: Ctx, s: StepOf<"snap">): Promise<string> {
     ordinals[frameId] = ordinal;
     return { frameId, sessionId: f.session, url: f.url, ordinal };
   });
-  const input: CaptureInput = await capturePage(b.cdpOf(tab), frames, { ax: s.ax === true });
+  const input: CaptureInput = await capturePage(b.cdpOf(tab), frames, { ax });
   const model = buildPageModel(input);
+  const sessionOf = new Map(frames.map((f) => [f.ordinal, f.sessionId]));
+  /** The refs these nodes now have, recorded as a fact (the ref projection reads it). */
+  const record = (shown: number[]): string[] => {
+    const refs: RefPin[] = [];
+    for (const i of shown) {
+      const n = model.nodes[i];
+      if (!n) continue;
+      // Pinned to the document as it stood before the capture was sent: a
+      // navigation racing the capture leaves the ref stale, never wrong.
+      const loader = before.get(n.frameId) ?? input.loaders?.[n.frameId];
+      if (!loader) continue;
+      refs.push({
+        ref: refOf(n),
+        node: n.node,
+        frameId: n.frameId,
+        loader,
+        session: n.frame === 0 ? null : (sessionOf.get(n.frame) ?? null),
+        fp: fingerprintOf(model, i),
+      });
+    }
+    b.log.append({ k: "frames", tab, loaders: input.loaders ?? {} });
+    b.log.append({ k: "snap", tab, refs, ordinals });
+    return refs.map((r) => r.ref);
+  };
+  return { model, record };
+}
+
+/** `snap`: capture, render, and record which refs the text showed. */
+export async function snap(ctx: Ctx, s: StepOf<"snap">): Promise<string> {
+  const { model, record } = await capture(ctx, s.ax === true);
   const out = render(model, {
     ...(s.chars !== undefined ? { budget: s.chars } : {}),
     ...(s.all ? { all: true } : {}),
     ...(s.interactive ? { interactive: true } : {}),
   });
-  const sessionOf = new Map(frames.map((f) => [f.ordinal, f.sessionId]));
-  const refs: RefPin[] = [];
-  for (const i of out.shown) {
-    const n = model.nodes[i];
-    if (!n) continue;
-    // Pinned to the document as it stood before the capture was sent: a
-    // navigation racing the capture leaves the ref stale, never wrong.
-    const loader = before.get(n.frameId) ?? input.loaders?.[n.frameId];
-    if (!loader) continue;
-    refs.push({
-      ref: refOf(n),
-      node: n.node,
-      frameId: n.frameId,
-      loader,
-      session: n.frame === 0 ? null : (sessionOf.get(n.frame) ?? null),
-      fp: fingerprintOf(model, i),
-    });
-  }
-  b.log.append({ k: "frames", tab, loaders: input.loaders ?? {} });
-  b.log.append({ k: "snap", tab, refs, ordinals });
+  record(out.shown);
   return out.text;
+}
+
+/**
+ * `find`: every visible interactive element whose name, text or value holds the
+ * text (matchesOf: the one matching rule). Its result is the refs of all of
+ * them, counted and listed; a later step's `$N` takes it only if it is one.
+ */
+export async function find(ctx: Ctx, s: StepOf<"find">): Promise<{ text: string; refs: string[] }> {
+  const { model, record } = await capture(ctx, false);
+  const hits = matchesOf(model, s.text, s.role);
+  const refs = record(hits.map((h) => h.index));
+  const out = findLines(model, s.text, s.role, s.chars);
+  const note = `${hits.length} match${hits.length === 1 ? "" : "es"}${out.cut ? `, ${hits.length - out.cut.lines} shown (--chars N shows more)` : ""}`;
+  return { text: `${note}\n${out.text}`, refs };
+}
+
+/** How many candidates an AMBIGUOUS_MATCH lists. */
+const LIST = 10;
+
+/** The one ref of a `find` result, or why there is not exactly one. */
+export function onlyRef(refs: string[], what: string, lines?: string[]): string {
+  if (refs.length === 1) return refs[0]!;
+  if (!refs.length)
+    throw new BooeyError(
+      "NO_MATCH",
+      `nothing visible and interactive matches ${what}; snap to see the page, or wait --text first`,
+    );
+  const shown = (lines ?? refs).slice(0, LIST).map((l) => `  ${l}`);
+  if (refs.length > LIST) shown.push(`  … ${refs.length - LIST} more`);
+  throw new BooeyError(
+    "AMBIGUOUS_MATCH",
+    `${refs.length} elements match ${what}; act on one by ref, or narrow it with --role:\n${shown.join("\n")}`,
+  );
+}
+
+/** `--find`: the same rule as `find` then `$_`, in one step. */
+async function locate(ctx: Ctx, text: string, role: string | undefined): Promise<string> {
+  const { model, record } = await capture(ctx, false);
+  const hits = matchesOf(model, text, role);
+  const refs = record(hits.map((h) => h.index));
+  return onlyRef(
+    refs,
+    `${JSON.stringify(text)}${role ? ` --role ${role}` : ""}`,
+    hits.map((h) => h.line),
+  );
 }
 
 /** A ref, through the projection: never shown → UNKNOWN_REF; its document replaced → STALE_REF. */
@@ -169,14 +226,12 @@ export function resolve(b: Browser, tab: TabId, ref: string): ResolvedRef {
 export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
   const b = ctx.browser;
   const tab = tabOf(ctx);
-  if (s.ref === undefined)
-    throw new BooeyError(
-      "BAD_SCRIPT",
-      "v5 clicks by ref only so far (--find comes with step references)",
-    );
   await b.attach(tab);
-  const el = resolve(b, tab, s.ref);
-  const frameId = b.world.tabs.get(tab)?.refs.get(s.ref)?.frameId;
+  const ref = s.find !== undefined ? await locate(ctx, s.find, s.role) : s.ref;
+  if (ref === undefined || ref.startsWith("$"))
+    throw new BooeyError("INTERNAL", `click: unbound target ${String(ref)}`);
+  const el = resolve(b, tab, ref);
+  const frameId = b.world.tabs.get(tab)?.refs.get(ref)?.frameId;
   const guard = frameId === undefined ? null : await arm(b, tab, frameId, el.session);
   const marked = stamp(b);
   let opened: string | null = null;
@@ -190,7 +245,8 @@ export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
     if (guard !== null) opened = await disarm(b, tab, guard, el.session);
   }
   const background = opened === null ? "" : await openBehind(ctx, opened);
-  if (s.settle === false) return ["dispatched", background].filter(Boolean).join(", ");
+  const which = s.find !== undefined ? `${ref} ` : "";
+  if (s.settle === false) return which + ["dispatched", background].filter(Boolean).join(", ");
   // The input's answer can beat the navigation request it caused; one round
   // trip on the tab's session brings it in first (Playwright's inputActionEpilogue).
   if (!b.world.tabs.get(tab)?.page.dialog) await b.cdp(tab, "Page.enable").catch(() => {});
@@ -200,7 +256,7 @@ export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
     marked,
     typeof s.settle === "number" ? { capMs: s.settle } : {},
   );
-  return [receipt(done), background].filter(Boolean).join(", ");
+  return which + [receipt(done), background].filter(Boolean).join(", ");
 }
 
 /** Arm the new-tab guard in the element's frame; its isolated world's context, or null. */
@@ -365,5 +421,5 @@ export async function wait(ctx: Ctx, s: StepOf<"wait">): Promise<string> {
   throw new BooeyError("BAD_SCRIPT", `wait ${Object.keys(c)[0]} is not in v5 yet`);
 }
 
-export const STEPS = { open, snap, click, wait } as const;
+export const STEPS = { open, snap, find, click, wait } as const;
 export type V5Cmd = keyof typeof STEPS;

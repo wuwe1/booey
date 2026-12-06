@@ -31,7 +31,7 @@ export const ERRORS = {
   AMBIGUOUS_MATCH: {
     http: 400,
     retriable: false,
-    when: "an action's `--find` matched several elements; the message lists them with their refs (now usable)",
+    when: "an action's `--find` matched several elements, or (v5) its `$N` names a `find` that did; the message lists them with their refs (now usable)",
   },
   NOT_FOUND: {
     http: 404,
@@ -52,7 +52,7 @@ export const ERRORS = {
   NO_MATCH: {
     http: 404,
     retriable: true,
-    when: "an action's `--find` matched no visible interactive element (it may not be rendered yet)",
+    when: "an action's `--find` matched no visible interactive element, or (v5) its `$N` names a `find` that matched none (it may not be rendered yet)",
   },
   TAB_DETACHED: {
     http: 409,

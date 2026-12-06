@@ -198,7 +198,10 @@ dist/               build output, gitignored, publish only
   whole `RunResult`. Nothing is retried after it reached the page. An action
   names its element by ref or by `--find` (`Tab.locate`: the one match of
   `matchesOf`, the rule `find` prints by; then the ref path as usual). Keep one
-  matching rule; do not add a second locator syntax.
+  matching rule; do not add a second locator syntax. The grammar also takes a
+  step reference (`$N`, `$_`) there; `bindStepRefs` checks it names an earlier
+  `find`, and v4 refuses it with `BAD_SCRIPT` (v5 runs it: `--find` is `find`
+  then `$_`).
 - **A run leases each tab it acts on** (`sched.ts`). Its first exclusive command
   on a tab takes the lane's lease until the run ends; another caller's exclusive
   CDP command is stepped over in the queue for up to `BOOEY_LEASE_WAIT_MS`
@@ -406,13 +409,13 @@ is optional.
 
 ## Testing
 
-`npm test` runs two suites in order. Expect `PASS=260` (protocol) and `PASS=69`
+`npm test` runs two suites in order. Expect `PASS=261` (protocol) and `PASS=69`
 (client), both with `FAIL=0` and exit 0.
 `npm run test:pack` is separate (`PASS=20`) because it builds a tarball — see
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (97, v5's 13 among them, and among
+pure-function unit tests (99, v5's 13 among them, and among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
@@ -420,13 +423,16 @@ window (not before the last load ends, not from the attach's start), and the /ru
 `COMMAND_SPECS` example round-trips script → steps → script and through JSON,
 parse errors carry line and column, a renamed flag (`--max`, now `--chars`)
 names its new spelling, an action takes a ref or `--find` (never both, `--find`
-first), and `wait` / `net` take one shape each; the
+first), a step reference (`$N`, `$_` written as its number) names an earlier
+`find` or the script is `BAD_SCRIPT`, and `wait` / `net` take one shape each; the
 generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=36`: open in an agent window
-that leaves the person's window alone, snap, click receipts, waits, a `target=_blank` click
+`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=41`: open in an agent window
+that leaves the person's window alone, snap, click receipts, waits, `find` then `click $_`,
+`click --find` naming its ref, `AMBIGUOUS_MATCH` for a `$1` or a `--find` that matched two
+(an `onlyRef` that takes the first fails both), `NO_MATCH`, a `target=_blank` click
 opened behind by the new-tab guard with no focus or activation fact (a guard that never arms
 fails four checks: the page's tab comes to the front and the agent window takes focus), a link
 the page handles itself left alone, a file input that opens no dialog, STALE_REF, the fact log and its long-poll, the popup's state and tab list,
@@ -523,7 +529,7 @@ twin, never shown, node gone, navigated, covered, a navigating click mid-batch, 
 frame ref), a fresh attach holding the frame its own auto-attach announced,
 the base subscription (always on; extras added and removed; the old presets
 400), /run (`BAD_SCRIPT` with every line and column and nothing sent, counted by
-`Test.received`; the static current-tab check; JSON steps through the same
+`Test.received`; a step reference refused as v5-only; the static current-tab check; JSON steps through the same
 table; `PAGE_ERROR` vs raw `cdp`; a failed step's status, transcript, skipped
 lines and trailer; settle receipts `quiet`, `+2 req`, `dom changed`,
 `navigated →` with the next step `STALE_REF`; the lease; `DIALOG_OPEN` at once

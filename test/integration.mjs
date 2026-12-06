@@ -634,6 +634,16 @@ try {
     `${oldMax.status} ${oldMax.body.code} ${oldMax.body.error}`,
     "400 BAD_SCRIPT line 1 col 9: --max is now --chars (a character budget, not a count of items)",
   );
+  const stepRef = await jpost("/run", {
+    browser: "shopee-A",
+    tab: 1001,
+    script: "find 加入\nclick $_",
+  });
+  chkc(
+    "a step reference is 400 BAD_SCRIPT in v4: v5 runs them",
+    `${stepRef.status} ${stepRef.body.code} ${stepRef.body.error}`,
+    "400 BAD_SCRIPT line 2 col 1: $1: step references need v5 (v5/daemon); nothing ran",
+  );
   const viaList = await act(1001, [{ cmd: "click", ref: "e4" }]);
   chk(
     "...and those refs resolve though the text showed none of them",

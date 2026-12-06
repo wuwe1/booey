@@ -523,6 +523,18 @@ with their refs, which the next step can use. Never both a ref and `--find`;
 (`fill --find Email a@b.example`), so the text is not read as a ref. An action
 cached by L3 (`record`) keeps neither: its fingerprint names the element.
 
+**Step references (v5).** In an action's ref position, `$N` is the result of the
+script's step N, and `$_` is the previous step's; the parser writes `$_` as its
+number, so a parsed step, its `step` field and the transcript only hold `$N`.
+Only `find` gives a result an action can take: the refs of every element it
+matched, each pinned like a snapshot's. `$N` must name an earlier step, and that
+step must be a `find`, or the script is 400 `BAD_SCRIPT` and nothing runs. At run
+time the `find` must have matched exactly one element: none is 404 `NO_MATCH`,
+several is 400 `AMBIGUOUS_MATCH`. `click --find text` is `find text` then `click
+$_` in one step, with the same rule and the same errors. `find`'s text starts
+with the count (`1 match`, `3 matches`). The v4 daemon refuses a `$N` with 400
+`BAD_SCRIPT` ("step references need v5").
+
 **Input is node-addressed** (`daemon/page/input.ts`). A pointer action (`click`,
 `click --double`, `hover`, and the click of `check` / `uncheck`) calls
 `DOM.scrollIntoViewIfNeeded` and `DOM.getContentQuads` with the element's
@@ -978,12 +990,12 @@ its status and `retriable` from its code, so the two cannot disagree.
 | `BAD_SCRIPT` | 400 |  | `/run`: the script or steps did not parse, or a tab-scoped step has no current tab; nothing ran; `errors: [{line, col, message}]` |
 | `AMBIGUOUS_BROWSER` | 400 |  | no `browser` given and more than one is connected, or the selector matched several |
 | `AMBIGUOUS_TAB` | 400 |  | `tab /re/` matched several tabs |
-| `AMBIGUOUS_MATCH` | 400 |  | an action's `--find` matched several elements; the message lists them with their refs (now usable) |
+| `AMBIGUOUS_MATCH` | 400 |  | an action's `--find` matched several elements, or (v5) its `$N` names a `find` that did; the message lists them with their refs (now usable) |
 | `NOT_FOUND` | 404 |  | an unknown route; a `snap` scope not on the page; `back`/`forward` with no such history entry; `net body` of a request never seen; `cdp --frame` of a frame no snapshot showed, or whose session is gone |
 | `UNKNOWN_BROWSER` | 404 |  | the selector matched no browser |
 | `UNKNOWN_TAB` | 404 |  | no tab with that handle or id, or it closed; `tab /re/` matched none (without `--open`) |
 | `UNKNOWN_REF` | 404 |  | a malformed ref, or one no snapshot of this tab showed |
-| `NO_MATCH` | 404 | ✓ | an action's `--find` matched no visible interactive element (it may not be rendered yet) |
+| `NO_MATCH` | 404 | ✓ | an action's `--find` matched no visible interactive element, or (v5) its `$N` names a `find` that matched none (it may not be rendered yet) |
 | `TAB_DETACHED` | 409 | ✓ | the debugger went away mid-command (DevTools opened on the tab, or it closed) |
 | `STALE_REF` | 409 |  | the ref's document is gone (its frame navigated), or its node is |
 | `NOT_INTERACTABLE` | 409 | ✓ | the element has no box or something covers it (the message names the cover), `select` found no such option, or `shot <ref>` found no box |

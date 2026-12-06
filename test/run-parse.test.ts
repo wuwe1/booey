@@ -310,3 +310,45 @@ test("an action names its element by ref or by --find (with --role), never both"
     [2, 3],
   );
 });
+
+const msg = (src: string, line: number) => {
+  const e = errors(src)[0]!;
+  assert.equal(e.line, line, JSON.stringify(e));
+  return e.message;
+};
+
+test("a step's result by number: $_ is the previous step, written as its number", () => {
+  const s = steps(
+    'find "Add to cart" --role button\nclick $_\nfind Load\nfill $3 hi\nclick $1',
+  ).steps;
+  assert.deepEqual(
+    s.map((x) => ("ref" in x ? x.ref : undefined)),
+    [undefined, "$1", undefined, "$3", "$1"],
+  );
+  assert.equal(formatStep(s[1]!), "click $1");
+  const json = parseSteps([
+    { cmd: "find", text: "Load" },
+    { cmd: "click", ref: "$_" },
+  ]);
+  assert.ok(
+    "steps" in json &&
+      json.steps[1]!.cmd === "click" &&
+      "ref" in json.steps[1]! &&
+      json.steps[1]!.ref === "$1",
+  );
+});
+
+test("a step reference names an earlier find, or nothing runs", () => {
+  assert.match(msg("click $_", 1), /the first step has no earlier step/);
+  assert.match(msg("find Load\nclick $2", 2), /refer to an earlier step, \$1 to \$1/);
+  assert.match(msg("snap\nclick $1", 2), /\$1 is step 1, snap, which gives no ref; find gives one/);
+  assert.match(
+    msg("find x\nclick $y", 2),
+    /want a ref like e52 or f1e33, or a step's result like \$2 or \$_/,
+  );
+  assert.deepEqual(
+    steps('find x\nfill e3 "$1"').steps[1],
+    { cmd: "fill", ref: "e3", text: "$1" },
+    "text stays text",
+  );
+});

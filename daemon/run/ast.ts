@@ -14,6 +14,13 @@ import type { SettleReceipt } from "../page/settle.ts";
  */
 export type TabHandle = `t${number}`;
 
+/**
+ * A step reference: `$3` is the result of the script's third step (v5). The
+ * script's `$_` (the previous step) is written as its number when parsed, so a
+ * parsed Step only ever holds this form.
+ */
+export type StepRef = `$${number}`;
+
 /** An action's settle: a cap in ms, or false for `--no-settle`. Absent: the default cap. */
 export type SettleFlags = { settle?: number | false };
 
@@ -34,7 +41,7 @@ export type WaitCond =
  * `Omit<Step, "cmd">` keeps every field.
  */
 export interface Target {
-  ref?: Ref;
+  ref?: Ref | StepRef;
   find?: string;
   role?: string;
 }

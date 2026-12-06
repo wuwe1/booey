@@ -9,7 +9,7 @@ import { checkTabs, formatStep, parseScript, parseSteps } from "../../daemon/run
 import type { TabId } from "../core/facts.ts";
 import { repairs } from "../core/queries.ts";
 import type { Browser } from "./browser.ts";
-import { type Ctx, STEPS } from "./steps.ts";
+import { type Ctx, onlyRef, STEPS } from "./steps.ts";
 
 export interface Daemon {
   browsers: Map<string, Browser>;
@@ -91,6 +91,8 @@ export async function run(d: Daemon, body: RunBody): Promise<{ status: number; r
       (t) => (browser.world.tabs.get(t)?.stopped ?? 0) > begun,
     );
   const held = new Map<TabId, () => void>();
+  /** Step number → its result, for a later step's `$N` (only find gives one so far). */
+  const values = new Map<number, string[]>();
   const out: Line[] = [];
   let failed: ErrorCode | null = null;
   try {
@@ -117,7 +119,9 @@ export async function run(d: Daemon, body: RunBody): Promise<{ status: number; r
       try {
         if (stopped())
           throw new BooeyError("STOPPED", "the person stopped booey on this tab (popup)");
-        result = await exec(ctx, step);
+        const r = await exec(ctx, bind(step, values));
+        if (typeof r !== "string") values.set(i + 1, r.refs);
+        result = typeof r === "string" ? r : r.text;
         if (step.cmd === "open" && ctx.tab !== null) {
           held.set(ctx.tab, await browser.lease([ctx.tab]));
           result = `${d.handleOf(browser, ctx.tab)} ${result.replace(/^tab \d+ ?/, "")}`.trim();
@@ -167,12 +171,25 @@ export async function run(d: Daemon, body: RunBody): Promise<{ status: number; r
   return { status: failed ? ERRORS[failed].http : 200, reply };
 }
 
-function exec(ctx: Ctx, step: Step): Promise<string> {
+/**
+ * The step with its `$N` replaced by step N's one ref. The parser already
+ * checked that N is an earlier find; here its result must hold exactly one.
+ */
+function bind(step: Step, values: Map<number, string[]>): Step {
+  if (!("ref" in step) || typeof step.ref !== "string" || !step.ref.startsWith("$")) return step;
+  const n = Number(step.ref.slice(1));
+  const ref = onlyRef(values.get(n) ?? [], `step ${n}'s find`);
+  return { ...step, ref } as Step;
+}
+
+function exec(ctx: Ctx, step: Step): Promise<string | { text: string; refs: string[] }> {
   switch (step.cmd) {
     case "open":
       return STEPS.open(ctx, step);
     case "snap":
       return STEPS.snap(ctx, step);
+    case "find":
+      return STEPS.find(ctx, step);
     case "click":
       return STEPS.click(ctx, step);
     case "wait":

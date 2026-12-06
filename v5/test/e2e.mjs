@@ -156,6 +156,37 @@ try {
   const later = await run(`click ${ref("Later")}\nwait --text Thanks!`, t);
   ok("wait --text for text added 300ms later", later.status === 200, later.body.text);
 
+  // ---- a step's result by number: find, then $_ ----
+  const byStep = await run('find "Add to cart" --role button\nclick $_', t);
+  ok(
+    "find then click $_: one match, clicked",
+    byStep.status === 200 &&
+      /^1 match\n/.test(byStep.body.steps[0]?.result ?? "") &&
+      byStep.body.steps[1]?.step === "click $1",
+    byStep.body.text,
+  );
+  const sugar = await run('click --find "Add to cart"', t);
+  ok(
+    "click --find is find then $_ in one step: names its ref",
+    /^e\d+ quiet$/.test(sugar.body.steps[0]?.result ?? ""),
+    sugar.body.text,
+  );
+  const twoOf = await run("click --find Load", t);
+  ok(
+    "--find matching two (Load, Upload) is 400 AMBIGUOUS_MATCH listing each once",
+    twoOf.status === 400 &&
+      /\n {2}e\d+ button "Load".*\n {2}e\d+ button "Upload"/.test(twoOf.body.text),
+    twoOf.body.text,
+  );
+  const many = await run("find a\nclick $1", t);
+  ok(
+    "$1 of a find with several matches is 400 AMBIGUOUS_MATCH, and nothing is clicked",
+    many.status === 400 && many.body.steps[1]?.error?.code === "AMBIGUOUS_MATCH",
+    many.body.text,
+  );
+  const none = await run("click --find Nothing-like-this", t);
+  ok("--find with no match is 404 NO_MATCH", none.status === 404, none.body.text);
+
   // ---- a link the page opens in a new tab: owned by the agent, the person's window untouched ----
   const mark = (await api("GET", "/status")).body.browsers[0].head;
   const terms = await run(`click ${ref("Terms")}`, t);

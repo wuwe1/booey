@@ -42,9 +42,9 @@ function checkKind(kind: ArgKind, v: unknown): string | null {
     return kind.includes(v as string) ? null : `want ${kind.join("|")}, got ${String(v)}`;
   switch (kind) {
     case "ref":
-      return typeof v === "string" && /^(?:f\d+)?e\d+$/.test(v)
+      return typeof v === "string" && /^(?:(?:f\d+)?e\d+|\$(?:\d+|_))$/.test(v)
         ? null
-        : `want a ref like e52 or f1e33, got ${JSON.stringify(v)}`;
+        : `want a ref like e52 or f1e33, or a step's result like $2 or $_, got ${JSON.stringify(v)}`;
     case "handle":
       return typeof v === "string" && /^t\d+$/.test(v)
         ? null
@@ -280,7 +280,8 @@ export function parseScript(src: string): Parsed {
   if (errors.length) return { errors };
   if (!steps.length)
     return { errors: [{ line: 1, col: 1, message: "the script has no commands" }] };
-  return { steps, lines };
+  const bad = bindStepRefs(steps, lines);
+  return bad.length ? { errors: bad } : { steps, lines };
 }
 
 /** One JSON step → a checked, normalized Step. Throws SpecError. */
@@ -336,7 +337,60 @@ export function parseSteps(input: unknown[]): Parsed {
   });
   if (errors.length) return { errors };
   if (!steps.length) return { errors: [{ line: 1, col: 1, message: "steps is empty" }] };
-  return { steps, lines: steps.map((_, i) => i + 1) };
+  const lines = steps.map((_, i) => i + 1);
+  const bad = bindStepRefs(steps, lines);
+  return bad.length ? { errors: bad } : { steps, lines };
+}
+
+// ---- step references ($2, $_) ----
+
+/** What a command's result is, when a later step may refer to it. */
+const PRODUCES: Partial<Record<StepCmd, "ref">> = { find: "ref" };
+
+/** The ref fields of a step that may hold a step reference: an action's target. */
+function refSlots(step: Step): { holder: Record<string, unknown>; key: string }[] {
+  const s = step as unknown as Record<string, unknown>;
+  return typeof s.ref === "string" ? [{ holder: s, key: "ref" }] : [];
+}
+
+/**
+ * Writes `$_` as the previous step's number, and checks every `$N`: it names an
+ * earlier step, and that step's result is a ref (a `find`). In place.
+ */
+function bindStepRefs(steps: Step[], lines: number[]): ParseError[] {
+  const errors: ParseError[] = [];
+  steps.forEach((step, i) => {
+    for (const { holder, key } of refSlots(step)) {
+      const v = holder[key] as string;
+      if (!v.startsWith("$")) continue;
+      const n = v === "$_" ? i : Number(v.slice(1));
+      const line = lines[i]!;
+      if (!(n >= 1 && n <= i)) {
+        const range =
+          i === 0 ? "the first step has no earlier step" : `refer to an earlier step, $1 to $${i}`;
+        errors.push({ line, col: 1, message: `${v}: ${range}` });
+        continue;
+      }
+      const from = steps[n - 1]!;
+      if (PRODUCES[from.cmd] !== "ref") {
+        errors.push({
+          line,
+          col: 1,
+          message: `${v} is step ${n}, ${from.cmd}, which gives no ref; find gives one`,
+        });
+        continue;
+      }
+      holder[key] = `$${n}`;
+    }
+  });
+  return errors;
+}
+
+/** The step references a step holds (v4 runs none). */
+export function stepRefsIn(step: Step): string[] {
+  return refSlots(step)
+    .map(({ holder, key }) => holder[key] as string)
+    .filter((v) => v.startsWith("$"));
 }
 
 /** Bare unless it would read differently: empty, spaced, quote- or comment-led, or flag-like. */
