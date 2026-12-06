@@ -118,6 +118,8 @@ scripts/gen-icons.mjs  extension/icons/icon.svg → icon-<size>.png for each siz
 scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail when stale)
 scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
 scripts/ax-diff.mjs  a real tab: refs whose derived name differs from Chrome's (snap --fp vs --ax)
+scripts/measure-focus.mjs  headful, by hand (macOS): agent-tab liveness under focus emulation and
+                      what takes focus; numbers in booey-design.md §17.6, re-run after a Chrome bump
 tsconfig.extension.json  type-checks background.js (classic SW scripts) against wire.ts
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
