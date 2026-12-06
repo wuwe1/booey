@@ -4,7 +4,7 @@
 // query "what happened since the mark".
 
 import { ACTIONABLE_MS, SETTLE as V4_SETTLE, WAIT_TIMEOUT_MS } from "../../daemon/config.ts";
-import { BooeyError } from "../../daemon/errors.ts";
+import { BooeyError, isCdpRefusal } from "../../daemon/errors.ts";
 import {
   buildPageModel,
   type CaptureInput,
@@ -258,18 +258,25 @@ export async function wait(ctx: Ctx, s: StepOf<"wait">): Promise<string> {
         returnByValue: true,
       });
       const moved = b.log
-        .until(() => ((page()?.committed ?? 0) > commit ? "moved" : undefined), left)
+        .until(() => {
+          if (!b.world.tabs.get(tab)?.attached) return "detached";
+          return (page()?.committed ?? 0) > commit ? "moved" : undefined;
+        }, left)
         .catch(() => "timeout");
       const what = gone ? `--gone ${want}` : `--text ${want}`;
       const r = await Promise.race([
         call.then(
           (v) => ({ v }),
-          () => ({ v: null }),
+          // Only Chrome refusing the call means the document is going; a detach,
+          // a dropped link or a pause ends the wait.
+          (e) => (isCdpRefusal(e) ? { v: null } : Promise.reject(e)),
         ),
         moved,
       ]);
       if (typeof r === "string") {
         if (r === "moved") continue;
+        if (r === "detached")
+          throw new BooeyError("TAB_DETACHED", "the tab's debugger session ended");
         throw timeout(what);
       }
       const value = r.v?.result?.value;
@@ -277,7 +284,10 @@ export async function wait(ctx: Ctx, s: StepOf<"wait">): Promise<string> {
         return gone ? `${JSON.stringify(want)} gone` : `${JSON.stringify(want)} shown`;
       if (value === false) throw timeout(what);
       // Refused ("Execution context was destroyed"): the document is going; wait for the next one.
-      if ((await moved) === "timeout") throw timeout(what);
+      const next = await moved;
+      if (next === "detached")
+        throw new BooeyError("TAB_DETACHED", "the tab's debugger session ended");
+      if (next === "timeout") throw timeout(what);
     }
   }
   throw new BooeyError("BAD_SCRIPT", `wait ${Object.keys(c)[0]} is not in v5 yet`);

@@ -136,7 +136,8 @@ v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v
   core/            facts.ts (the fact union), log.ts (FactLog: mark / since / until / read),
                    world.ts (the projection, one apply), queries.ts (settled, repairs: the invariant)
   daemon/          browser.ts (log + world + link), steps.ts (open/snap/click/wait), run.ts, server.ts
-  extension/       v5's copy: forwards tab/window changes as facts, a closed chrome.* list, pause/stop
+  extension/       v5's copy: forwards tab/window changes as facts, a closed chrome.* list, pause/stop;
+                   popup.{html,js} for the browser's owner (state + one fix, label, Show/Stop per tab, Pause)
   wire.ts          protocol 9 (gen-wire.mjs copies it into extension/wire.gen.js)
   test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e)
 docs/SPEC.md        protocol contract (authoritative)
@@ -422,9 +423,10 @@ generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=26`: open in an agent window
+`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=30`: open in an agent window
 that leaves the person's window alone, snap, click receipts, waits, a page-opened tab owned
-by the agent, STALE_REF, the fact log and its long-poll, pause → 423 `PAUSED` and resume).
+by the agent, STALE_REF, the fact log and its long-poll, the popup's state and tab list,
+its Stop ending a run's wait at once with 409 `STOPPED`, pause → 423 `PAUSED` and resume).
 Before that it drives real headless Chromium with the repo's extension
 (`PASS=84`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`

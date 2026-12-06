@@ -48,6 +48,8 @@ export interface Tab extends TabInfo {
   refs: Map<string, RefPin>;
   /** OOPIF frameId → its ordinal (the n in `f<n>e33`), never reused in this tab. */
   ordinals: Map<string, number>;
+  /** seq of the last time the person stopped booey on this tab (popup); 0: never. */
+  stopped?: number;
 }
 
 const ZERO: Stamp = { seq: 0, at: 0 };
@@ -172,6 +174,7 @@ export class World {
         if (!t) return;
         t.attached = false;
         t.page.docs.clear();
+        if (f.byPerson) t.stopped = f.seq;
         return;
       }
       case "frames": {

@@ -52,7 +52,7 @@ export type Fact =
   | { k: "window.removed"; window: WindowId }
   /** null: no Chrome window has focus (another app does). */
   | { k: "window.focused"; window: WindowId | null }
-  | { k: "debugger.detached"; tab: TabId; reason: string }
+  | { k: "debugger.detached"; tab: TabId; reason: string; byPerson?: true }
   /** frameId → loaderId from Page.getFrameTree on a session (read at attach and before a capture). */
   | {
       k: "frames";

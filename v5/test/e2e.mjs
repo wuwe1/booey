@@ -165,6 +165,36 @@ try {
   const bad = await run("goto https://example.com", t);
   ok("a command v5 does not have yet is 400 BAD_SCRIPT", bad.status === 400 && /not in v5 yet/.test(bad.body.error), JSON.stringify(bad.body));
 
+  // ---- the popup: what booey does here, and the person's stop ----
+  const extId = new URL(worker().url()).host;
+  const popup = await ctx.newPage();
+  await popup.goto(`chrome-extension://${extId}/popup.html`);
+  await popup.waitForFunction(() => document.getElementById("state-text")?.textContent !== "…");
+  const shown = await popup.evaluate(() => ({
+    state: document.getElementById("state-text")?.textContent,
+    working: document.getElementById("working")?.textContent,
+    tabs: [...document.querySelectorAll("#tabs li .title")].map((x) => x.textContent),
+  }));
+  ok("the popup says connected", shown.state === "connected", JSON.stringify(shown));
+  ok("the popup lists the tab booey works on", /Working on [1-9]/.test(shown.working ?? "") && shown.tabs.includes("next"), JSON.stringify(shown));
+
+  const t1 = Date.now();
+  const waiting = run("wait --text never-there --timeout 8000", t);
+  await sleep(500);
+  await popup.evaluate(() => {
+    const li = [...document.querySelectorAll("#tabs li")].find((x) => x.querySelector(".title")?.textContent === "next");
+    [...(li?.querySelectorAll("button") ?? [])].find((b) => b.textContent === "Stop")?.click();
+  });
+  const stoppedRun = await waiting;
+  ok(
+    "Stop in the popup ends the run's wait at once: 409 STOPPED",
+    stoppedRun.status === 409 && stoppedRun.body.steps[0]?.error?.code === "STOPPED" && Date.now() - t1 < 3000,
+    `${Date.now() - t1}ms ${stoppedRun.body.text}`,
+  );
+  const again = await run("snap", t);
+  ok("a later run may use the tab again (stop is not pause)", again.status === 200, again.body.text);
+  await popup.close();
+
   // ---- the person's pause: the extension refuses, whatever the daemon wants ----
   await worker().evaluate(() => setPaused(true));
   await sleep(200);

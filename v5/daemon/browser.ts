@@ -226,9 +226,28 @@ export class Browser {
       params: params as Record<string, unknown>,
       ...(session ? { session } : {}),
     } as const;
-    return this.send(call).catch((e) => {
+    // Chrome does not always answer a command in flight when the session goes
+    // (a page-side wait never answers); the detach fact ends it at once.
+    const stop = new AbortController();
+    const gone = this.log
+      .until(
+        () => (this.world.tabs.get(tab)?.attached ? undefined : true),
+        CMD_TIMEOUT_MS,
+        stop.signal,
+      )
+      .then(
+        () => {
+          throw new BooeyError("TAB_DETACHED", "the tab's debugger session ended");
+        },
+        () => new Promise<never>(() => {}),
+      );
+    try {
+      return await Promise.race([this.send(call), gone]);
+    } catch (e) {
       throw e instanceof BooeyError ? new BooeyError(e.code, `${method}: ${e.message}`) : e;
-    });
+    } finally {
+      stop.abort();
+    }
   }
 
   /** The page modules' CdpCall, bound to one tab. */

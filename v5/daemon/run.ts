@@ -82,7 +82,14 @@ export async function run(d: Daemon, body: RunBody): Promise<{ status: number; r
   } else browser = pickBrowser(d, body.browser);
 
   const run = d.nextRun();
-  const ctx: Ctx = { browser, tab, prevMark: browser.log.mark() };
+  const begun = browser.log.mark();
+  const ctx: Ctx = { browser, tab, prevMark: begun };
+  // The person stopped booey on a tab this run acts on: the run ends there, even
+  // between steps (the next step would otherwise just attach again).
+  const stopped = () =>
+    [...held.keys(), ...(ctx.tab === null ? [] : [ctx.tab])].some(
+      (t) => (browser.world.tabs.get(t)?.stopped ?? 0) > begun,
+    );
   const held = new Map<TabId, () => void>();
   const out: Line[] = [];
   let failed: ErrorCode | null = null;
@@ -108,14 +115,20 @@ export async function run(d: Daemon, body: RunBody): Promise<{ status: number; r
       let result: string | undefined;
       let error: Line["error"];
       try {
+        if (stopped())
+          throw new BooeyError("STOPPED", "the person stopped booey on this tab (popup)");
         result = await exec(ctx, step);
         if (step.cmd === "open" && ctx.tab !== null) {
           held.set(ctx.tab, await browser.lease([ctx.tab]));
           result = `${d.handleOf(browser, ctx.tab)} ${result.replace(/^tab \d+ ?/, "")}`.trim();
         }
       } catch (e) {
-        const be =
-          e instanceof BooeyError
+        const be = stopped()
+          ? new BooeyError(
+              "STOPPED",
+              "the person stopped booey on this tab (popup) while the step ran",
+            )
+          : e instanceof BooeyError
             ? e
             : new BooeyError("INTERNAL", e instanceof Error ? e.message : String(e));
         error = { code: be.code, message: be.message };

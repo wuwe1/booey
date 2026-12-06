@@ -78,7 +78,7 @@ async function setPaused(on) {
 /** The person stops booey on one tab: detach now, and tell the daemon why. @param {number} tab */
 async function stopTab(tab) {
   await detach(tab);
-  send({ type: "chrome", fact: { k: "debugger.detached", tab, reason: "stopped by the person" } });
+  send({ type: "chrome", fact: { k: "debugger.detached", tab, reason: "stopped by the person", byPerson: true } });
 }
 
 // ---- state ----

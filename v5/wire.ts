@@ -69,7 +69,7 @@ export type ChromeFact =
   | { k: "window.created"; window: number; type: string }
   | { k: "window.removed"; window: number }
   | { k: "window.focused"; window: number | null }
-  | { k: "debugger.detached"; tab: number; reason: string };
+  | { k: "debugger.detached"; tab: number; reason: string; byPerson?: true };
 
 export interface Hello {
   type: "hello";

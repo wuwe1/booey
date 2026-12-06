@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #fff; --fg: #1f2a44; --mute: #6b7280; --line: #e5e7eb; --chip: #f3f4f6;
+      --ok: #16a34a; --warn: #d97706; --bad: #ff5a5f; --accent: #ffc83d;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg: #15181f; --fg: #e8eaf0; --mute: #9aa1ad; --line: #2a2f3a; --chip: #222733; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; width: 340px; background: var(--bg); color: var(--fg); font: 13px/1.4 system-ui, sans-serif; }
+    header { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    header img { width: 20px; height: 20px; }
+    .name { font-weight: 600; }
+    .state { display: flex; align-items: center; gap: 5px; color: var(--mute); font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--mute); }
+    .up .dot { background: var(--ok); } .paused .dot { background: var(--warn); } .down .dot, .stopped .dot { background: var(--bad); }
+    .spacer { flex: 1; }
+    #label { width: 96px; border: 1px solid transparent; background: var(--chip); color: inherit; border-radius: 6px; padding: 3px 6px; font: inherit; font-size: 12px; }
+    #label:focus { outline: none; border-color: var(--accent); }
+    section { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+    .problem { background: color-mix(in srgb, var(--bad) 10%, transparent); }
+    .problem p { margin: 0 0 6px; }
+    .muted { color: var(--mute); font-size: 12px; }
+    ul { list-style: none; margin: 6px 0 0; padding: 0; }
+    li { display: flex; align-items: center; gap: 6px; padding: 4px 0; }
+    li .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    button { font: inherit; font-size: 12px; border: 1px solid var(--line); background: var(--chip); color: inherit; border-radius: 6px; padding: 3px 9px; cursor: pointer; }
+    button:hover { border-color: var(--accent); }
+    button.danger { color: var(--bad); }
+    footer { display: flex; gap: 8px; padding: 10px 12px; align-items: center; }
+    details { padding: 0 12px 10px; color: var(--mute); font-size: 12px; }
+    code { font-size: 11px; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <header>
+    <img src="icons/icon-32.png" alt="" />
+    <span class="name">Booey</span>
+    <span class="state" id="state"><span class="dot"></span><span id="state-text">…</span></span>
+    <span class="spacer"></span>
+    <input id="label" placeholder="label" title="The name agents use to pick this browser (-b label)" />
+  </header>
+  <section class="problem" id="problem" hidden>
+    <p id="problem-text"></p>
+    <button id="fix" hidden></button>
+  </section>
+  <section>
+    <div id="working">Idle: booey is not on any tab.</div>
+    <ul id="tabs"></ul>
+  </section>
+  <footer>
+    <button id="pause"></button>
+    <button id="stop-all" class="danger">Stop all</button>
+  </footer>
+  <details>
+    <summary>Details</summary>
+    browser <code id="id"></code> · daemon :<span id="port"></span> · protocol v<span id="version"></span>
+  </details>
+  <script src="popup.js"></script>
+</body>
+</html>
