@@ -32,6 +32,8 @@ const PAGES = {
     <button id=fetch onclick="Promise.all([1,2,3].map(i=>fetch('/api/'+i)))">Load</button>
     <a id=next href="/next">Next page</a>
     <a id=terms href="/terms" target=_blank>Terms</a>
+    <a id=spa href="/elsewhere" target=_blank onclick="event.preventDefault();document.getElementById('cart').textContent='routed'">Routed</a>
+    <input type=file id=up aria-label="Upload">
   </main>`,
   "/next": "<!doctype html><title>next</title><h1>Next</h1>",
   "/terms": "<!doctype html><title>terms</title><h1>Terms</h1>",
@@ -128,10 +130,27 @@ try {
   const terms = await run(`click ${ref("Terms")}`, t);
   ok("clicking a target=_blank link succeeds", terms.status === 200, terms.body.text);
   await sleep(300);
+  ok(
+    "the new-tab guard opens the link behind and says so",
+    /opened .*\/terms behind, in t\d+/.test(terms.body.steps[0]?.result ?? ""),
+    terms.body.text,
+  );
   const created = (await facts(mark)).filter((f) => f.k === "tab.created");
-  ok("Chrome's new tab is a fact, with its opener", created.length === 1 && created[0].opener !== undefined, JSON.stringify(created));
+  ok("one tab opened, by booey (no opener: the page never opened it)", created.length === 1 && created[0].opener === undefined, JSON.stringify(created));
   const status = (await api("GET", "/status")).body.browsers[0];
-  ok("the page-opened tab is the agent's", status.tabs.some((x) => /\/terms|about:blank/.test(x.url)) && status.tabs.length >= 2, JSON.stringify(status.tabs));
+  ok("the background tab is the agent's", status.tabs.some((x) => /\/terms/.test(x.url)), JSON.stringify(status.tabs));
+  const agentWin = (await windows()).find((w) => w.tabs.some((x) => x.url.endsWith("/terms")));
+  ok("the agent window keeps the agent's tab in front", agentWin?.tabs.find((x) => x.active)?.url.endsWith("/shop"), JSON.stringify(agentWin));
+  const focusFacts = (await facts(mark)).filter((f) => f.k === "window.focused" || f.k === "tab.activated");
+  ok("no window took focus and no tab was activated", focusFacts.length === 0, JSON.stringify(focusFacts));
+
+  const mark2 = (await api("GET", "/status")).body.browsers[0].head;
+  const spa = await run(`click ${ref("Routed")}\nwait --text routed`, t);
+  ok("a link the page handles itself is left to the page", spa.status === 200 && !/opened/.test(spa.body.text), spa.body.text);
+  ok("...and opens no tab", (await facts(mark2)).filter((f) => f.k === "tab.created").length === 0);
+
+  const up = await run(`click ${ref("Upload")}`, t);
+  ok("a file input opens no dialog; the receipt says a chooser opened", /file chooser opened \(selectSingle/.test(up.body.steps[0]?.result ?? ""), up.body.text);
   const w2 = await windows();
   ok(
     "the person's window still shows their tab",

@@ -14,6 +14,7 @@ import type { Fact, TabId } from "../core/facts.ts";
 import { FactLog } from "../core/log.ts";
 import { World } from "../core/world.ts";
 import type { CdpCall, ChromeCall, ChromeResults, DaemonCmd, ExtMsg, Hello } from "../wire.ts";
+import { GUARD_SRC, WORLD } from "./guard.ts";
 
 type Body = DaemonCmd extends infer T ? (T extends unknown ? Omit<T, "id"> : never) : never;
 
@@ -73,6 +74,12 @@ const SETUP: CdpCall[] = [
   {
     method: "Runtime.evaluate",
     params: { expression: "document.readyState", returnByValue: true },
+  },
+  // No native file dialog: Chrome reports Page.fileChooserOpened instead.
+  { method: "Page.setInterceptFileChooserDialog", params: { enabled: true } },
+  {
+    method: "Page.addScriptToEvaluateOnNewDocument",
+    params: { source: GUARD_SRC, worldName: WORLD, runImmediately: true },
   },
 ];
 
@@ -184,7 +191,7 @@ export class Browser {
       const r = (await this.send({
         type: "attach",
         tab,
-        filter: compileFilter(BASE_EVENTS),
+        filter: compileFilter([...BASE_EVENTS, "Page.fileChooserOpened"]),
         setup: SETUP,
       }).catch((e) => {
         // It never attached: say so, or the next use would think it had.

@@ -83,7 +83,7 @@ export async function run(d: Daemon, body: RunBody): Promise<{ status: number; r
 
   const run = d.nextRun();
   const begun = browser.log.mark();
-  const ctx: Ctx = { browser, tab, prevMark: begun };
+  const ctx: Ctx = { browser, tab, prevMark: begun, handle: (t) => d.handleOf(browser, t) };
   // The person stopped booey on a tab this run acts on: the run ends there, even
   // between steps (the next step would otherwise just attach again).
   const stopped = () =>

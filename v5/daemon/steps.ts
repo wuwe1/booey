@@ -20,12 +20,15 @@ import type { RefPin, TabId } from "../core/facts.ts";
 import { type Stamp, WaitTimeout } from "../core/log.ts";
 import { SETTLE, type Settled, type SettleOpts, settled } from "../core/queries.ts";
 import type { Browser } from "./browser.ts";
+import { ARM, DISARM, GUARD_SRC, WORLD } from "./guard.ts";
 
 export interface Ctx {
   browser: Browser;
   tab: TabId | null;
   /** When the previous step began: `wait --response` looks at requests after it. */
   prevMark: number;
+  /** The handle (t3) callers use for a tab. */
+  handle: (tab: TabId) => string;
 }
 
 const tabOf = (ctx: Ctx): TabId => {
@@ -61,6 +64,7 @@ function receipt(s: Settled): string {
     s.navigated ? `navigated → ${s.navigated}` : "",
     s.requests ? `+${s.requests} req` : "",
     s.dialog ? `dialog open (${s.dialog})` : "",
+    s.fileChooser ? `file chooser opened (${s.fileChooser}; upload is not in v5 yet)` : "",
     s.quiet ? "" : "still busy at the cap",
   ].filter(Boolean);
   return parts.length ? parts.join(", ") : "quiet";
@@ -172,13 +176,21 @@ export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
     );
   await b.attach(tab);
   const el = resolve(b, tab, s.ref);
+  const frameId = b.world.tabs.get(tab)?.refs.get(s.ref)?.frameId;
+  const guard = frameId === undefined ? null : await arm(b, tab, frameId, el.session);
   const marked = stamp(b);
-  await clickAt(b.cdpOf(tab), el, {
-    waitMs: ACTIONABLE_MS,
-    ...(s.double ? { double: true } : {}),
-    ...(s.right ? { right: true } : {}),
-  });
-  if (s.settle === false) return "dispatched";
+  let opened: string | null = null;
+  try {
+    await clickAt(b.cdpOf(tab), el, {
+      waitMs: ACTIONABLE_MS,
+      ...(s.double ? { double: true } : {}),
+      ...(s.right ? { right: true } : {}),
+    });
+  } finally {
+    if (guard !== null) opened = await disarm(b, tab, guard, el.session);
+  }
+  const background = opened === null ? "" : await openBehind(ctx, opened);
+  if (s.settle === false) return ["dispatched", background].filter(Boolean).join(", ");
   // The input's answer can beat the navigation request it caused; one round
   // trip on the tab's session brings it in first (Playwright's inputActionEpilogue).
   if (!b.world.tabs.get(tab)?.page.dialog) await b.cdp(tab, "Page.enable").catch(() => {});
@@ -188,7 +200,67 @@ export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
     marked,
     typeof s.settle === "number" ? { capMs: s.settle } : {},
   );
-  return receipt(done);
+  return [receipt(done), background].filter(Boolean).join(", ");
+}
+
+/** Arm the new-tab guard in the element's frame; its isolated world's context, or null. */
+async function arm(
+  b: Browser,
+  tab: TabId,
+  frameId: string,
+  session: string | null,
+): Promise<number | null> {
+  try {
+    const world = await b.cdp(
+      tab,
+      "Page.createIsolatedWorld",
+      { frameId, worldName: WORLD },
+      session ?? undefined,
+    );
+    const contextId = world?.executionContextId as number;
+    const eval_ = (expression: string) =>
+      b.cdp(
+        tab,
+        "Runtime.evaluate",
+        { expression, contextId, returnByValue: true },
+        session ?? undefined,
+      );
+    // A document from before the attach has no guard yet: install it here.
+    if ((await eval_(ARM))?.result?.value !== true) {
+      await eval_(GUARD_SRC);
+      await eval_(ARM);
+    }
+    return contextId;
+  } catch {
+    return null; // no guard: the invariant still repairs what the click does
+  }
+}
+
+async function disarm(
+  b: Browser,
+  tab: TabId,
+  contextId: number,
+  session: string | null,
+): Promise<string | null> {
+  const r = await b
+    .cdp(
+      tab,
+      "Runtime.evaluate",
+      { expression: DISARM, contextId, returnByValue: true },
+      session ?? undefined,
+    )
+    .catch(() => null);
+  const url = r?.result?.value;
+  return typeof url === "string" ? url : null;
+}
+
+/** What the page would have opened in front, opened behind: an agent tab, inactive. */
+async function openBehind(ctx: Ctx, url: string): Promise<string> {
+  const b = ctx.browser;
+  const w = b.world.agentWindow;
+  const t = await b.chrome({ api: "tabs.create", url, ...(w === null ? {} : { window: w }) });
+  b.log.append({ k: "owned", tab: t.tab });
+  return `opened ${url} behind, in ${ctx.handle(t.tab)}`;
 }
 
 /** `wait`: a condition over the log (url, response, idle) or one page-side observer (text, gone). */

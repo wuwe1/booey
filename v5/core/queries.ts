@@ -23,6 +23,8 @@ export interface Settled {
   /** false: the cap ran out first (the caller's deadline). */
   quiet: boolean;
   dialog?: string;
+  /** The page opened a file chooser (intercepted; no native dialog). */
+  fileChooser?: string;
 }
 
 export const SETTLE: SettleOpts = { expectNav: false, graceMs: 150, quietMs: 100 };
@@ -50,6 +52,9 @@ export function settled(world: World, tab: TabId, marked: Stamp, o: SettleOpts):
       quiet: true,
       ...(p.dialog && p.dialog.seq > marked.seq
         ? { dialog: `${p.dialog.type}: ${p.dialog.message}` }
+        : {}),
+      ...(p.fileChooser && p.fileChooser.seq > marked.seq
+        ? { fileChooser: p.fileChooser.mode }
         : {}),
     });
     // An open dialog blocks the page: nothing more will happen until it closes.

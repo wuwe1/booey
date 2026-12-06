@@ -39,6 +39,8 @@ export interface Page {
   /** seq and time of the last request start or end. */
   netAt: Stamp;
   dialog: { type: string; message: string; seq: number } | null;
+  /** The last file chooser the page opened (intercepted: no native dialog). */
+  fileChooser: { node: number; mode: string; seq: number } | null;
 }
 
 export interface Tab extends TabInfo {
@@ -67,6 +69,7 @@ function newPage(): Page {
     inflight: 0,
     netAt: ZERO,
     dialog: null,
+    fileChooser: null,
   };
 }
 
@@ -250,6 +253,9 @@ export class World {
         return;
       case "Page.javascriptDialogOpening":
         p.dialog = { type: q.type, message: q.message, seq: f.seq };
+        return;
+      case "Page.fileChooserOpened":
+        p.fileChooser = { node: q.backendNodeId, mode: q.mode, seq: f.seq };
         return;
       case "Page.javascriptDialogClosed":
         p.dialog = null;

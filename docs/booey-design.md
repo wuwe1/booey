@@ -915,3 +915,9 @@ v4 其实已经是事件系统：CDP 本身就是事件流，settle、wait、ref
 - agent 的标签页放在 W1 里，页面开出的标签页会换掉人正在看的标签页；放在 agent 自己的窗口（`windows.create({focused:false})` 建）里，最坏只是 agent 窗口被提到前面。后者伤害小、也好修，所以 agent 标签页默认进 agent 窗口，不进人的窗口。
 - 预防：`a[target=_blank]` 的点击在 isolated world 的捕获阶段 `preventDefault`，把 href 交给扩展用 `tabs.create({active:false})` 开（`target=_blank` 从 Chrome 88 起默认 `noopener`，语义不变；页面看不到 isolated world）。`window.open` 拦不了（要改主世界的 `window.open`，页面看得到，OAuth 之类的 popup 还要 `opener`），只能修。
 - 修：`tabs.onCreated` 带 `openerTabId`，认领给 agent；在 Chrome 内部还原活动标签页和焦点窗口（mark 时 Chrome 在最前才还原窗口焦点）。人在别的应用、Chrome 被拉到前台，扩展修不了，写进回执。
+
+### 17.7 2026-12-06 实现：新标签页守卫、文件选择框、下载
+
+- **新标签页守卫**（`v5/daemon/guard.ts`）：attach 时用 `Page.addScriptToEvaluateOnNewDocument` 在名为 `booey` 的 isolated world 里装一个 window 冒泡阶段的 click 监听；只在 booey 为一次点击布置（`Page.createIsolatedWorld` 取同名 world 的 context，`ARM`）期间生效，所以人自己的点击不受影响。冒泡阶段意味着页面自己的处理函数先跑：页面 `preventDefault` 掉的链接（单页应用的路由）不动。只拦 `_blank`（属性或 `<base target=_blank>`）：命名 target 可能复用页面开过的窗口，那是页面的事。拦下的 URL 由扩展 `tabs.create({active:false})` 开在 agent 窗口里，回执写"opened … behind, in tN"。`window.open` 不拦（要改主世界），由不变式还原。e2e 的变异：守卫不布置时，页面开出的标签页被切到前台、agent 窗口拿到焦点（headless 下也是），四个断言失败。
+- **文件选择框**：attach 时 `Page.setInterceptFileChooserDialog`，不弹系统对话框，`Page.fileChooserOpened` 成为事实，回执写"file chooser opened"。上传以后做。
+- **下载气泡：不关。** `chrome.downloads.setUiOptions` 作用于整个浏览器，关掉它人自己的下载也看不到了，这本身就是打扰；而 agent 触发的下载，气泡出现在 agent 窗口里，不在人的窗口里。

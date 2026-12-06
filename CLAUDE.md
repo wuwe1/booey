@@ -135,7 +135,8 @@ test/bench-adapters.mjs  the client API per package major; scenarios call only t
 v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v4 stays the shipped path
   core/            facts.ts (the fact union), log.ts (FactLog: mark / since / until / read),
                    world.ts (the projection, one apply), queries.ts (settled, repairs: the invariant)
-  daemon/          browser.ts (log + world + link), steps.ts (open/snap/click/wait), run.ts, server.ts
+  daemon/          browser.ts (log + world + link), steps.ts (open/snap/click/wait), run.ts, server.ts,
+                   guard.ts (the new-tab guard: an isolated-world listener armed for one click)
   extension/       v5's copy: forwards tab/window changes as facts, a closed chrome.* list, pause/stop;
                    popup.{html,js} for the browser's owner (state + one fix, label, Show/Stop per tab, Pause)
   wire.ts          protocol 9 (gen-wire.mjs copies it into extension/wire.gen.js)
@@ -423,9 +424,11 @@ generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=30`: open in an agent window
-that leaves the person's window alone, snap, click receipts, waits, a page-opened tab owned
-by the agent, STALE_REF, the fact log and its long-poll, the popup's state and tab list,
+`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=36`: open in an agent window
+that leaves the person's window alone, snap, click receipts, waits, a `target=_blank` click
+opened behind by the new-tab guard with no focus or activation fact (a guard that never arms
+fails four checks: the page's tab comes to the front and the agent window takes focus), a link
+the page handles itself left alone, a file input that opens no dialog, STALE_REF, the fact log and its long-poll, the popup's state and tab list,
 its Stop ending a run's wait at once with 409 `STOPPED`, pause → 423 `PAUSED` and resume).
 Before that it drives real headless Chromium with the repo's extension
 (`PASS=84`). The Chromium is the build of the pinned `playwright-core`
