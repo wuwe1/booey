@@ -177,10 +177,10 @@ Felleisen 还提出了"简洁性猜想"：表达力不够的代价，是程序�
 |---|---|
 | `snap`、`find <text> [--role r]` | 只有它们能产出钉在文档上的 ref |
 | `pointer <ref> click\|down\|move\|up [--button] [--count]` | hit test、跨进程 iframe 的坐标偏移、重试直到可操作（第 1、4 条）。有了 down、move、up，拖拽可以写成定义 |
-| `key <chord>`、`key --chars <text>` | 逐个字符产生键盘事件。`insertText` 不产生键盘事件，这正是 CoScripter 在自动补全上失败的原因 |
+| `key <chord>`、`keys <text>` | `keys` 逐个字符产生键盘事件。`insertText` 不产生键盘事件，这正是 CoScripter 在自动补全上失败的原因 |
 | `text <s>` | `Input.insertText`，`fill` 需要它 |
 | `upload <ref> <file>` | 文件选择框已被拦截，用输入事件做不到。`chrome.debugger` 能不能用 `DOM.setFileInputFiles` 还没实测 |
-| `call [<ref>] <fn> [args] [--read]` | 以元素为 this 运行一个页面函数，按值返回。返回值在页面边界做类型检查，相当于 Typed Racket 的 `require/typed` 契约。默认算作动作，写了 `--read` 才算只读 |
+| `call [<ref>] <fn> [args] [--read] [--as bool\|string\|num]` | 以元素为 this 运行一个页面函数，按值返回。`fn` 是 prelude 里 `fn` 声明的名字，或者一段 JS。`--as` 是页面边界上的类型契约，相当于 Typed Racket 的 `require/typed`，不写就是 `json`。默认算作动作，写了 `--read` 才算只读 |
 | `cdp <Method> <json>` | 逃生口。`Input.*` 会绕过守卫，回执要写明 unguarded |
 | `open <url>`、`tab …`、`chrome <api>` | 标签页操作走 `chrome.tabs`，不是 CDP |
 | `query <q>`、`expect <q>` | 读日志和投影（§7）。`expect` 失败就结束整个 run，相当于 Felleisen 讲的 abort |

@@ -1,0 +1,117 @@
+# The verbs, written in the language itself (docs/design.md §6). A verb is here,
+# not in the kernel, because a fixed template of kernel steps does it with the
+# same behaviour. A new verb is a def here; a new primitive needs the argument
+# of §6.2 and an e2e check.
+
+# ---- page functions (call runs them with the element as this) ----
+
+fn focusSelectAll "function(){this.scrollIntoViewIfNeeded?.();this.focus();if(typeof this.select==='function'){this.select();return}const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r)}"
+fn focusEnd "function(){this.scrollIntoViewIfNeeded?.();this.focus();try{if(typeof this.value==='string'&&typeof this.setSelectionRange==='function'){const n=this.value.length;this.setSelectionRange(n,n);return}}catch{}if(!this.isContentEditable)return;const r=document.createRange();r.selectNodeContents(this);r.collapse(false);const s=getSelection();s.removeAllRanges();s.addRange(r)}"
+fn isChecked "function(){return !!this.checked}"
+fn isUnchecked "function(){return !this.checked}"
+fn selectOption "function(want){const o=[...(this.options||[])];const hit=o.find(x=>x.value===want)||o.find(x=>x.label.trim()===want||x.text.trim()===want);if(!hit)return false;this.value=hit.value;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return true}"
+fn textOf "function(){return this.innerText??this.textContent}"
+fn valueOf "function(){return 'value' in this?String(this.value):null}"
+fn htmlOf "function(){return this.outerHTML}"
+fn attrOf "function(n){return this.getAttribute(n)}"
+fn scrollIntoView "function(){this.scrollIntoView({block:'center'})}"
+fn scrollPage "function(dir){scrollBy(0,(dir==='up'?-1:1)*innerHeight)}"
+fn historyBack "function(){history.back()}"
+fn historyForward "function(){history.forward()}"
+
+# ---- pointer ----
+
+def click el:ref
+  pointer $el click
+
+def dblclick el:ref
+  pointer $el click --count 2
+
+def rightclick el:ref
+  pointer $el click --button right
+
+def hover el:ref
+  pointer $el move
+
+# ---- text and keys ----
+
+def fill el:ref text:string
+  call $el focusSelectAll
+  text $text
+
+def type el:ref text:string
+  call $el focusEnd
+  text $text
+
+def press chord:string
+  key $chord
+
+# ---- form controls ----
+
+def select el:ref option:string
+  call $el selectOption $option --as bool
+  expect $1 = true
+
+def check el:ref
+  call $el isChecked --read --as bool
+  pointer $el click --unless $1
+  call $el isChecked --read --as bool
+  expect $3 = true
+
+def uncheck el:ref
+  call $el isUnchecked --read --as bool
+  pointer $el click --unless $1
+  call $el isUnchecked --read --as bool
+  expect $3 = true
+
+# ---- reading the page ----
+
+def gettext el:ref
+  call $el textOf --read --as string
+
+def getvalue el:ref
+  call $el valueOf --read --as string
+
+def gethtml el:ref
+  call $el htmlOf --read --as string
+
+def getattr el:ref name:string
+  call $el attrOf $name --read --as string
+
+def eval js:rest
+  call $js
+
+# ---- scrolling ----
+
+def scrollto el:ref
+  call $el scrollIntoView
+
+def scroll dir:string
+  call scrollPage $dir
+
+# ---- navigation ----
+
+def goto url:string
+  cdp Page.navigate {"url": $url}
+
+def reload
+  cdp Page.reload
+
+def back
+  call historyBack
+  expect navigated
+
+def forward
+  call historyForward
+  expect navigated
+
+# ---- dialogs ----
+
+def accept
+  cdp Page.handleJavaScriptDialog {"accept": true}
+
+def dismiss
+  cdp Page.handleJavaScriptDialog {"accept": false}
+
+def answer text:string
+  cdp Page.handleJavaScriptDialog {"accept": true, "promptText": $text}

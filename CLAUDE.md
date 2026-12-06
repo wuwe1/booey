@@ -139,6 +139,10 @@ v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v
                    guard.ts (the new-tab guard: an isolated-world listener armed for one click)
   extension/       v5's copy: forwards tab/window changes as facts, a closed chrome.* list, pause/stop;
                    popup.{html,js} for the browser's owner (state + one fix, label, Show/Stop per tab, Pause)
+  lang/            the language (docs/design.md §6–§8): syntax.ts (tokens, def/fn blocks), kernel.ts
+                   (every primitive's signature, result type, effect), predicate.ts (expect's three kinds),
+                   expand.ts (hygienic macro expansion + every static check → the IR), ir.ts,
+                   prelude.booey (the verbs, written in the language), prelude.ts
   wire.ts          protocol 9 (gen-wire.mjs copies it into extension/wire.gen.js)
   test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e),
                    measure-log.mjs (by hand: the log's bytes per fact kind on request-heavy pages)
@@ -415,7 +419,7 @@ is optional.
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (99, v5's 13 among them, and among
+pure-function unit tests (110, v5's 24 among them, and among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
