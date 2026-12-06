@@ -462,7 +462,7 @@ function implicitRole(tag: string, a: Record<string, string>, inSection: boolean
   return TAG_ROLES[tag] ?? "generic";
 }
 
-// ---- identity attributes (fingerprints; clients/ts/heal.ts hashes and scores them) ----
+// ---- identity attributes (fingerprints: `snap --fp` hands them to the caller) ----
 
 /**
  * The attributes kept on a node. Copied from browser-use's STATIC_ATTRIBUTES

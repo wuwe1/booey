@@ -1,7 +1,6 @@
 name: release
 
-# Tag with the protocol version in the major: v6.0.0 speaks protocol v6.
-# The extension zip is attached to the release because a browser can only load
+# A tag v<version> matches package.json. The extension zip is attached to the release because a browser can only load
 # an unpacked directory a human points at — it does not come down with npm.
 on:
   push:
@@ -23,6 +22,7 @@ jobs:
           registry-url: https://registry.npmjs.org
           cache: npm
       - run: npm ci
+      - run: npx playwright-core install --with-deps chromium
       - run: npm run check
       - name: Package the extension
         run: node cli/booey.ts ext zip booey-extension-${{ github.ref_name }}.zip

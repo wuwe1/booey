@@ -2,10 +2,10 @@
 // wire.ts and run `npm run gen`. `npm run gen:check` fails when this is stale.
 
 /** @type {typeof import("../daemon/wire.ts").PROTOCOL_VERSION} */
-const PROTOCOL_VERSION = 8;
+const PROTOCOL_VERSION = 9;
 
 /** @type {typeof import("../daemon/wire.ts").DEFAULT_PORT} */
-const DEFAULT_PORT = 9224;
+const DEFAULT_PORT = 9225;
 
 /** @type {typeof import("../daemon/wire.ts").matchesFilter} */
 const matchesFilter = function matchesFilter(f, method) {

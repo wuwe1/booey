@@ -30,8 +30,8 @@ export function parseRef(raw: unknown): { frame: number; node: number } | null {
 
 /**
  * An element's portable description: it outlives the ref. A caller that caches
- * actions stores it, and clients/ts/heal.ts scores it to find the element on a
- * later page. The daemon only reports it; it never compares two.
+ * actions can store it and score it to find the element on a later page. The
+ * daemon only reports it (`snap --fp`); it never compares two.
  */
 export interface Fingerprint {
   tag: string;

@@ -20,7 +20,7 @@
 // while scrollIntoViewIfNeeded refuses it.
 //
 // The remote objects DOM.resolveNode makes here go in the group the caller's
-// `cdp` puts them in (run/exec.ts withGroup gives each step one and releases it after).
+// `cdp` puts them in (withGroup below: run.ts gives each line one and releases it after).
 
 import { BooeyError, isCdpRefusal } from "../errors.ts";
 import type { CdpCall } from "./capture.ts";
@@ -31,25 +31,11 @@ export interface Point {
   y: number;
 }
 
-/**
- * Page functions run by Runtime.callFunctionOn with `this` = the element. Named
- * here so the mock can answer each one by identity instead of guessing from text.
- */
+/** The page functions the hit test and the diagnosis run, with `this` = the element. */
 export const PAGE_FN = {
   isConnected: "function(){return this.isConnected}",
   contains:
     "function(hit){for(let n=hit;n;n=n.parentNode||n.host)if(n===this)return true;return false}",
-  selectAll:
-    "function(){if(typeof this.select==='function'){this.select();return}const r=document.createRange();r.selectNodeContents(this);const s=getSelection();s.removeAllRanges();s.addRange(r)}",
-  caretEnd:
-    "function(){try{if(typeof this.value==='string'&&typeof this.setSelectionRange==='function'){const n=this.value.length;this.setSelectionRange(n,n);return}}catch{}if(!this.isContentEditable)return;const r=document.createRange();r.selectNodeContents(this);r.collapse(false);const s=getSelection();s.removeAllRanges();s.addRange(r)}",
-  checked: "function(){return !!this.checked}",
-  text: "function(){return this.innerText??this.textContent}",
-  value: "function(){return 'value' in this?String(this.value):null}",
-  html: "function(){return this.outerHTML}",
-  attr: "function(n){return this.getAttribute(n)}",
-  selectOption:
-    "function(want){const o=[...(this.options||[])];const hit=o.find(x=>x.value===want)||o.find(x=>x.label.trim()===want||x.text.trim()===want);if(!hit)return false;this.value=hit.value;this.dispatchEvent(new Event('input',{bubbles:true}));this.dispatchEvent(new Event('change',{bubbles:true}));return true}",
 } as const;
 
 const RETRY_GAP_MS = 100;
@@ -285,40 +271,6 @@ export async function actionablePoint(
   }
 }
 
-async function mouse(
-  cdp: CdpCall,
-  p: Point,
-  o: { clicks: 0 | 1 | 2; button?: "left" | "right" },
-): Promise<void> {
-  await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
-  const button = o.button ?? "left";
-  for (let clickCount = 1; clickCount <= o.clicks; clickCount++) {
-    await cdp("Input.dispatchMouseEvent", {
-      type: "mousePressed",
-      x: p.x,
-      y: p.y,
-      button,
-      clickCount,
-    });
-    await cdp("Input.dispatchMouseEvent", {
-      type: "mouseReleased",
-      x: p.x,
-      y: p.y,
-      button,
-      clickCount,
-    });
-  }
-}
-
-export async function click(
-  cdp: CdpCall,
-  el: ResolvedRef,
-  o: { waitMs: number; double?: boolean; right?: boolean },
-): Promise<void> {
-  const p = await actionablePoint(cdp, el, o.waitMs);
-  await mouse(cdp, p, { clicks: o.double ? 2 : 1, button: o.right ? "right" : "left" });
-}
-
 /**
  * One pointer action at the element's centre, after the hit test: `click`
  * (`count` presses, each with its clickCount), or a single down / move / up.
@@ -351,39 +303,6 @@ export async function typeKeys(cdp: CdpCall, text: string): Promise<void> {
     else if (/^[A-Z]$/.test(c)) await press(cdp, null, `Shift+${c}`);
     else await press(cdp, null, c);
   }
-}
-
-export async function hover(cdp: CdpCall, el: ResolvedRef, o: { waitMs: number }): Promise<void> {
-  await mouse(cdp, await actionablePoint(cdp, el, o.waitMs), { clicks: 0 });
-}
-
-export async function scrollTo(cdp: CdpCall, el: ResolvedRef): Promise<void> {
-  await onNode(cdp, el, "DOM.scrollIntoViewIfNeeded");
-}
-
-/** Focus, select what is there, and type over it (an empty `text` deletes it). */
-export async function fill(cdp: CdpCall, el: ResolvedRef, text: string): Promise<void> {
-  await onNode(cdp, el, "DOM.scrollIntoViewIfNeeded");
-  await onNode(cdp, el, "DOM.focus");
-  await callOn(cdp, el, PAGE_FN.selectAll);
-  if (text) await cdp("Input.insertText", { text });
-  else await press(cdp, null, "Delete");
-}
-
-/** Type into the element (focused first, the caret at its end), keeping what it holds. */
-export async function typeText(cdp: CdpCall, el: ResolvedRef | null, text: string): Promise<void> {
-  if (el) {
-    await onNode(cdp, el, "DOM.focus");
-    // DOM.focus leaves the caret at the start of a field never focused before.
-    await callOn(cdp, el, PAGE_FN.caretEnd);
-  }
-  await cdp("Input.insertText", { text });
-}
-
-/** Choose an option by value, then by its label. */
-export async function selectOption(cdp: CdpCall, el: ResolvedRef, option: string): Promise<void> {
-  if ((await callOn(cdp, el, PAGE_FN.selectOption, [option])) !== true)
-    throw notInteractable(el, `has no option ${JSON.stringify(option)}`);
 }
 
 // ---- keys ----
@@ -491,7 +410,7 @@ export async function press(cdp: CdpCall, el: ResolvedRef | null, chord: string)
   }
 }
 
-// ---- shared by v4 and v5 actions ----
+// ---- object groups ----
 
 let nextGroup = 1;
 
@@ -514,22 +433,4 @@ export async function withGroup<T>(cdp: CdpCall, fn: (cdp: CdpCall) => Promise<T
       [...used].map((s) => cdp("Runtime.releaseObjectGroup", { objectGroup }, s).catch(() => {})),
     );
   }
-}
-
-/** Scroll the page a viewport (or `px`) up or down, with the wheel at its centre. */
-export async function scrollPage(
-  cdp: CdpCall,
-  dir: "up" | "down",
-  px: number | undefined,
-): Promise<void> {
-  const m = await cdp("Page.getLayoutMetrics", {});
-  const vp = m?.cssLayoutViewport ?? m?.layoutViewport ?? { clientWidth: 800, clientHeight: 600 };
-  const dy = (px ?? vp.clientHeight) * (dir === "up" ? -1 : 1);
-  await cdp("Input.dispatchMouseEvent", {
-    type: "mouseWheel",
-    x: vp.clientWidth / 2,
-    y: vp.clientHeight / 2,
-    deltaX: 0,
-    deltaY: dy,
-  });
 }

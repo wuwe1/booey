@@ -282,7 +282,7 @@ Playwright 的 web-first assertion、Selenium 的显式等待、运行时验证�
 ## 9. 看页面：DOM 优先，ref 失效即报错
 
 - **每个渲染进程只调一次 `DOMSnapshot.captureSnapshot`**：主 frame 一次，每个跨进程 iframe 一次，并发执行。可见性、角色、名字、可交互性都在 daemon 里算。
-  - 在 bench 的商品页上，原始数据从三棵树的 5.47MB 降到约 600KB，耗时从约 274ms 降到约 58ms，agent 读到的文本从 15.3 万字符降到约 6 千字符。
+  - 在测试用的商品页（`test/fixtures/pages/shop.html`）上，原始数据从三棵树的 5.47MB 降到约 600KB，耗时从约 274ms 降到约 58ms，agent 读到的文本从 15.3 万字符降到约 6 千字符。
 - **DOM 优先，不用 AX 树做骨架。** 在一个真实标签页上，AX 树只有 43 个节点（17KB），而 DOM 有 196KB。没有 role 的 div、纯 CSS 实现的交互，AX 树都看不见。
   - 名字由 daemon 推导，每次 e2e 都会在钉住的 Chromium 上和 Chrome 的 AX 名字对照（574 个 ref 全部一致）。
   - `snap --ax` 是逃生口：推导出来的名字在某个网站上算错了，agent 也有一条一定走得通的路。
@@ -291,9 +291,8 @@ Playwright 的 web-first assertion、Selenium 的显式等待、运行时验证�
   - 文档换掉了是 409 `STALE_REF`，从没显示过是 404 `UNKNOWN_REF`。导航和快照赛跑时，结果只会是 `STALE_REF`，绝不会点错元素。
   - backendNodeId 在 detach 后再 attach 仍然不变（实测），所以文档还在时，ref 照样能用。
 - **输入按节点寻址，不按位置。** 先 `scrollIntoViewIfNeeded`，再取 `getContentQuads`，取中心点，跨进程 iframe 要加上宿主的偏移，然后做 hit test：命中点必须落在元素本身或它的后代上，否则就是 409 `NOT_INTERACTABLE`，并说出是什么挡住了它。
-  - 按位置或路径点击，会点到插在前面的一模一样的元素。bench 上旧版正是这样失败的。
-- **元素身份跨文档靠指纹，不靠 ref。** 指纹由 `snap --fp` 产出。愈合（重新找到元素）在客户端做：先找唯一相同的哈希，再找一个明显胜出的模糊匹配，否则交还调用方的 LLM。daemon 只报指纹，从不打分、哈希或缓存。
-  - Ringer 发现均匀权重比训练出来的权重好（第一天 94%，回归 53%，SVM 86%），因为训练会过拟合到少数几个特征。所以模糊匹配的权重要用更多特征、和均匀权重对照来校准。
+  - 按位置或路径点击，会点到插在前面的一模一样的元素。旧设计在测试页上正是这样失败的。
+- **元素身份跨文档靠指纹，不靠 ref。** 指纹由 `snap --fp` 产出，调用方可以存下来，下次自己去匹配。daemon 只报指纹，从不打分、哈希或缓存。
 
 ## 10. 并发和调度
 
@@ -330,10 +329,12 @@ Playwright 的 web-first assertion、Selenium 的显式等待、运行时验证�
 
 ## 12. 测试
 
-测试分三层，不需要一个重新实现 Chrome 的 mock：
-1. **核心**：单元测试只喂事实，检查投影和查询，不需要浏览器。
-2. **daemon**：用回放实现原语，回答取自在真实 Chromium 上录下来的事实。实测过的 Chrome 行为，就以录制日志的形式留在仓库里。
-3. **端到端**：真实的 headless Chromium，加载仓库里的扩展，版本跟着 `playwright-core` 走。
+不写一个重新实现 Chrome 的 mock：mock 只会和自己的假设一致。现在有这几层：
+1. **核心和语言**：单元测试只喂事实或脚本文本，检查投影、查询、展开和静态检查，不需要浏览器。SDK 生成的每一行都交给真正的编译器检查。
+2. **端到端**：真实的 headless Chromium，加载仓库里的扩展，版本跟着 `playwright-core` 走。实测过的 Chrome 行为都在这里检查，所以它是 `npm run check` 的一部分。
+3. **打包**：把 tarball 装进 `node_modules`，用里面的扩展、daemon、CLI 和客户端在真实浏览器上跑一遍。
+
+还缺一层：用录下来的事实回放实现原语，让 daemon 的时序（比如 `Page.enable` 屏障）可以在不依赖 Chrome 当下行为的情况下检查（#12）。
 
 **断言必须在它点名的那个 bug 下失败。** 每个重要的断言都做过变异检查：把对应的保护拿掉，断言就必须失败。一个在 bug 存在时照样通过的断言，比没有还糟。
 

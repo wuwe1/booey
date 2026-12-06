@@ -1,8 +1,8 @@
 {
   "name": "@wuwe1/booey",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "type": "module",
-  "description": "Booey — a thin agent that drives any number of already-logged-in local browsers from one process, over a chrome.debugger extension (multi-browser CDP relay). See docs/SPEC.md.",
+  "description": "Booey: drive your already-logged-in browsers from one local daemon, with a small checked language, without taking the browser from you. See docs/SPEC.md.",
   "keywords": [
     "cdp",
     "chrome-devtools-protocol",
@@ -26,17 +26,9 @@
       "types": "./dist/clients/ts/index.d.ts",
       "default": "./dist/clients/ts/index.js"
     },
-    "./heal": {
-      "types": "./dist/clients/ts/heal.d.ts",
-      "default": "./dist/clients/ts/heal.js"
-    },
     "./daemon": {
-      "types": "./dist/daemon/create.d.ts",
-      "default": "./dist/daemon/create.js"
-    },
-    "./mock-ext": {
-      "types": "./dist/daemon/test-mock-ext.d.ts",
-      "default": "./dist/daemon/test-mock-ext.js"
+      "types": "./dist/daemon/server.d.ts",
+      "default": "./dist/daemon/server.js"
     },
     "./extension/*": "./extension/*",
     "./package.json": "./package.json"
@@ -51,17 +43,13 @@
   "scripts": {
     "booey": "node cli/booey.ts",
     "daemon": "node daemon/server.ts",
-    "mock-ext": "node daemon/test-mock-ext.ts",
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && cp lang/prelude.booey dist/lang/",
     "prepare": "npm run build",
-    "test": "node test/integration.mjs && node test/client.mjs",
-    "test:client": "node test/client.mjs",
-    "test:unit": "node --test test/capture.test.ts test/refs.test.ts test/heal.test.ts test/create-daemon.test.ts test/port.test.ts test/wire-gen.test.ts test/events.test.ts test/reconcile.test.ts test/run-parse.test.ts test/settle.test.ts v5/test/core.test.ts v5/test/lang.test.ts v5/test/sdk.test.ts",
-    "test:e2e": "node test/e2e-browser.mjs && node v5/test/e2e.mjs",
-    "bench": "node test/bench.mjs",
+    "test": "npm run test:unit && npm run test:e2e",
+    "test:unit": "node --test test/capture.test.ts test/refs.test.ts test/port.test.ts test/wire-gen.test.ts test/core.test.ts test/lang.test.ts test/sdk.test.ts",
+    "test:e2e": "node test/e2e.mjs",
     "test:pack": "node test/pack.mjs",
-    "calibrate": "node test/calibrate-fuzzy.mjs --sweep",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.extension.json && tsc --noEmit -p tsconfig.v5-extension.json",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.extension.json",
     "lint": "biome check",
     "lint:fix": "biome check --write",
     "format": "biome format --write",
@@ -70,13 +58,13 @@
     "gen": "node scripts/gen-wire.mjs && node scripts/gen-spec.mjs && node scripts/gen-sdk.mjs",
     "icons": "node scripts/gen-icons.mjs",
     "gen:check": "node scripts/gen-wire.mjs --check && node scripts/gen-spec.mjs --check && node scripts/gen-sdk.mjs --check",
-    "check": "npm run version:check && npm run gen:check && npm run typecheck && npm run lint && npm run test:unit && npm test && npm run test:pack"
+    "check": "npm run version:check && npm run gen:check && npm run typecheck && npm run lint && npm test && npm run test:pack"
   },
   "dependencies": {
     "ws": "^8.18.0"
   },
   "booey": {
-    "protocolVersion": 8
+    "protocolVersion": 9
   },
   "engines": {
     "node": ">=22.18"

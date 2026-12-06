@@ -1,299 +1,111 @@
 # Booey
 
-Drive **any number of already-logged-in browsers** from one local process, over
-the Chrome DevTools Protocol, through a browser extension that bridges
-`chrome.debugger`. There is no `--remote-debugging-port`, no lost session, and no
-SMS/IVS re-auth: you attach to the user's *real* browser.
+Drive **your own, already-logged-in browsers** from one local daemon, without
+taking them from you. A browser extension bridges `chrome.debugger`, so there is
+no `--remote-debugging-port` and no lost session, and `Runtime.evaluate` ignores
+the page's CSP. (The cost: Chrome shows an "an extension is debugging this
+browser" banner while it is attached.)
 
 ```
-caller (CLI / agent) ──HTTP──▶ daemon ──WS──▶ extension ──chrome.debugger──▶ tab
+caller (agent, CLI, clients/ts) ──HTTP──▶ daemon ──WS──▶ extension ──chrome.debugger──▶ tab
 ```
 
-Booey uses an extension, not `--remote-debugging-port`, for two reasons.
-`chrome.debugger`'s `Runtime.evaluate` is privileged: it ignores the page CSP. And
-it attaches to the browser you are already logged into. (The cost: Chrome shows an
-"an extension is debugging this browser" banner while it is attached.)
+The browser stays the person's. booey works in an agent window of its own, never
+takes the focus, opens `target=_blank` links behind, undoes a focus change it did
+not ask for, and the extension's popup can stop or pause it at any time, with or
+without the daemon.
 
-One verb does the work: **`booey run`** (HTTP `POST /run`) takes a short script,
-one command per line, and prints one result line per command plus a page trailer:
+## One verb
+
+Everything is **`booey run`** (HTTP `POST /run`): a short script in a small
+language, one line per step. The whole script is checked before anything runs.
 
 ```sh
-booey run -b shopA $'open https://shop.example/\nsnap'
-booey run -t t4 $'click e61\nwait --text "Added"\nget text e15'
+booey run $'open https://shop.example/\nclick --find "Add to cart"\nexpect text "1 item"\nexpect response /api\\/cart/'
 ```
 
 ```
-✓ click e61  button "Add to cart"  +2 req  settled 140ms
-✓ wait --text "Added"  appeared 30ms
-✓ get text e15  "Cart (1)"
--- t4 shopA https://shop.example/ "Demo Shop"
+✓ open https://shop.example/ → t4, navigated → https://shop.example/, +14 req
+✓ click --find "Add to cart" → e61 +2 req
+✓ expect text "1 item" → held after 40ms
+✓ expect response /api\/cart/ → held at once: 200 POST https://shop.example/api/cart
+-- t4 work https://shop.example/ "Demo Shop"
 ```
 
-`t4` is a tab handle (unique across browsers); `e61` is a ref a `snap` showed.
-Every action waits for the page to settle. The debugger attaches on first use.
-`booey run --help` lists every command (`tabs`, `open`, `snap`, `find`, `get`,
-`click`, `fill`, `wait`, `net`, `eval`, `shot`, `cdp`, ...).
+- `t4` is a tab handle; `e61` a ref a `snap` or `find` showed. A ref of a page
+  that navigated away is `STALE_REF`, never a click on something else.
+- Every action waits for the page to settle and says what happened.
+- `expect` is the one way to wait and to assert: a value now, a page state until
+  it holds, or an event since the last action.
+- The verbs (`click`, `fill`, `select`, `check`, `gettext`, `goto`, ...) are
+  definitions written in the language itself (`lang/prelude.booey`); a script can
+  define its own with `def`.
 
-L3 *(optional)*: cached actions that heal by element identity
-(`@wuwe1/booey/heal`, client code on top of `/run`). It pays off only for the
-"same action task, run repeatedly, must survive a redesign" pattern. A read-only
-or one-shot consumer never touches it.
+`booey run --help` lists everything; `docs/SPEC.md` is the contract.
 
-Booey is **not** an agent: no LLM, no agent loop, no action cache. Those belong to
-the caller ([design doc](docs/design.md) §1, §9).
+## From code
 
-## Multi-browser
+Control flow stays in your language; each call is one checked run.
 
-One daemon, many browsers, at the same time. **Build the extension once and load
-the same build in every browser.** You do not package a separate extension per
-browser. Each browser profile mints its own persistent random id on first run.
-The profile stores it in that profile's `chrome.storage.local`, which is isolated,
-so two browsers that run the identical build stay distinct automatically. Give
-each one a human label in the popup (`shopee-A`, `shopee-B`), and address it by
-label or by id.
+```ts
+import { booey, byText } from "@wuwe1/booey";
 
-- one WS connection per browser, each scheduled on its own
-- browser A's slow command never blocks browser B; within a browser, one tab's
-  slow command never blocks another tab (see SPEC's concurrency model)
-- works across Chromium-family browsers (Chrome / Edge / Brave / …) and across
-  separate profiles of the same browser
+const b = booey();                                  // starts the daemon if needed
+const t = await b.open("https://shop.example/");
+for (const sku of ["A1", "B2"]) {
+  await t.fill(byText("Search"), sku);              // values are bound, never spliced
+  await t.click(byText("Add to cart", "button"));
+  await t.expect`response ${/api\/cart/}`;          // sees the previous call's request
+}
+const { total } = await t.batch((s) => ({ total: s.gettext(byText("Total")) })); // one run
+await t.hold(async (h) => { /* nobody else acts on this tab meanwhile */ });
+```
+
+The methods are typed from the kernel table and the prelude
+(`clients/ts/sigs.gen.ts`): a wrong argument is a type error, not a 400.
 
 ## Install
 
-```sh
-# from the repo (no registry account needed — the package builds on install)
-npm install github:wuwe1/booey#v4.0.0
-# or, once published
-npm install @wuwe1/booey
-```
-
-Or link a checkout onto your PATH: every caller then runs the working tree as it
-is now, edits included, with the flake's Node (built once into `.node`, needs nix):
+Link the checkout onto your PATH. Every caller then runs the working tree with
+the flake's Node:
 
 ```sh
 ln -s ~/repos/booey/bin/booey ~/.local/bin/booey
 ```
 
-An install from the git tag builds the package itself in `prepare`. pnpm blocks
-dependency build scripts by default, so that install fails outright. Allow this
-one package to build:
+Or install the package from the git tag (`npm install github:wuwe1/booey#v5.0.0`;
+it builds in `prepare`, so pnpm needs `allowBuilds: {"@wuwe1/booey": true}`).
 
-```yaml
-# pnpm-workspace.yaml
-allowBuilds:
-  "@wuwe1/booey": true
-```
+Then load the extension **in each browser** (Chrome needs a person to point at a
+directory): `chrome://extensions` → Developer mode → "Load unpacked" → the
+directory `booey ext path` prints. Set a label in its popup.
 
-An install from the npm registry needs none of that, because that tarball is
-already built.
-
-**The daemon and the extension must speak the same protocol version.** They ship
-in the same tarball, so the one way to get this wrong is to update the package and
-not reload the extension. Then the daemon closes the socket with code `4000`, and
-the extension stops reconnecting for good. Reload the extension when you bump the
-package, and run `booey doctor`, which exists to catch exactly this.
-
-The package version is ordinary semver and moves on its own, apart from the wire.
-Each release states its protocol in `package.json` → `booey.protocolVersion`:
-
-| package | protocol |
-|---|---|
-| 1.x, 2.x | v6 |
-| 3.x | v7 |
-| 4.x | v8 |
-
-Then load the extension **in each browser**. It cannot ride along with npm,
-because Chrome needs a human to point at a directory:
-
-```sh
-npx booey ext path      # → …/node_modules/@wuwe1/booey/extension
-```
-
-`chrome://extensions` → enable Developer mode → "Load unpacked" → that path. Open
-the popup and set a **label**. Repeat per browser or profile.
-
-By default the extension dials the daemon on port 9224. To point a browser at a
-daemon on another port (a throwaway headless Chromium, say), load a prepared copy
-instead:
-
-```sh
-npx booey ext prepare --port 9299 [--out <dir>]   # → a dir to pass to --load-extension
-```
-
-It copies `extension/` and adds `booey.json` (`{"port": 9299}`). Port precedence:
-`booey.json` in the extension directory, then the built-in 9224. The popup has no
-port setting. Without the file nothing changes. `npm run test:e2e` runs this
-end to end (own daemon, own headless Chromium) and never touches 9224.
-
-The manifest pins a `key`, so the extension ID is fixed
-(`dnjdeckelhabngmngmmmhgjnkfhadabl`) whatever directory you load it from. This
-matters because the browser's persistent id and its label live in
-`chrome.storage.local`, which is scoped to the extension ID. Without the pin, the
-ID comes from the install path, and to move the directory would silently reset
-every browser's identity.
-
-```sh
-npx booey doctor        # daemon up? extension loaded? protocol versions agreed?
-```
-
-## Quick start
-
-```sh
-# the first command starts the daemon (one, shared by all browsers)
-npx booey tabs
-# ✓ tabs  3
-#   t1 shopee-A https://seller.shopee.tw/portal/product/list "賣場" *attached
-#   t2 shopee-A chrome://newtab/ "New Tab"
-#   t3 shopee-B https://seller.shopee.tw/portal/product/list "賣場"
-
-npx booey eval document.title -t t1           # one line = booey run 'eval document.title'
-npx booey run -t t3 'snap'                     # another browser, in parallel
-npx booey open https://example.com/ -b shopee-A   # a background tab; prints its handle
-npx booey activate t4                          # select it in its window (--focus raises the window)
-npx booey close t4
-```
-
-An agent's loop is: open or pick a tab, `snap` to read it, act on a ref, and read
-the receipt. A script runs top to bottom and stops at the first failed step.
-
-```sh
-npx booey run -b shopee-A $'open https://shop.example/\nsnap -i'
-```
-
-```
-✓ open https://shop.example/  t4  loaded 212ms
-✓ snap --interactive  1280x720 y=0/2400
-  [banner e9]
-   e14 link "Home"
-   e15 link "Cart (0)"
-  [main e88]
-   e40 searchbox "Search" =""
-   e52 button "Add to cart"
-   e61 button "Add to cart"
--- t4 shopee-A https://shop.example/ "Demo Shop"
-```
-
-A ref (`e52`) is Chrome's own node id, pinned to the document that showed it: the
-same element keeps its ref in every `snap` of that page, two identical buttons
-have two refs, and a ref from before a navigation fails `STALE_REF` instead of
-clicking a neighbour. `booey run --help` lists every command.
-
-`-t` names the tab (or `BOOEY_TAB`); `-b` names the browser for `open`, `tabs`
-and `tab /re/` (or `BOOEY_BROWSER`; optional when one browser is connected).
-`--json` prints the structured result. `npx booey daemon start|stop|status`
-manage the daemon by hand.
-
-## Using it from code
-
-The typed client ships with the protocol, in this repo, so a wire change and the
-client it breaks land in the same commit. It starts the daemon on first use.
-
-```ts
-import { booey } from "@wuwe1/booey";
-
-const b = booey({ browser: "shopee-A" });
-const r = await b.run("tabs");                  // RunResult: r.ok, r.steps, r.text
-const tab = await b.tab(/seller\.shopee\.tw/, { open: "https://seller.shopee.tw/" });
-
-// Ship a function from your own source into the logged-in page.
-const skus = await tab.eval((sel) =>
-  [...document.querySelectorAll(sel)].map((e) => e.textContent), ".sku");
-
-// Network is recorded from attach on: no subscribe-first ceremony.
-const [resp] = await tab.capture(/\/api\/product\/list/, () => tab.do({ cmd: "reload" }));
-
-for await (const ev of tab.events({ filter: /^Runtime\.console/ })) {
-  if ("gap" in ev) console.warn(`events ${ev.gap}`);   // a loss never looks like silence
-  else console.log(ev.params);
-}
-```
-
-`run` returns a failed step as data (`ok: false`). `tab.do(step)` resolves with
-the step's typed result and throws a `BooeyError` with `.code`, `.retriable` and
-`.status` when it fails. Branch on `.code`, never on the message text.
-
-For a repeated action that must survive a redesign, cache it by fingerprint and
-replay it with the heal. The LLM and the cache are yours; neither enters the
-daemon.
-
-```ts
-import { record, replay } from "@wuwe1/booey/heal";
-
-const cached = await myCache.get(key);
-const r = cached ? await replay(tab, cached) : null;        // finds each element again, zero LLM
-if (!r || r.needsInference) {                               // a miss, or gone, or a tie: never a guess
-  const steps = await myLlm.plan((await tab.snap()).text, instruction); // Step[] on refs
-  const done = await tab.run(steps);
-  if (done.ok) await myCache.set(key, record(done));        // fingerprints, never refs
-} else if (r.migrated) {
-  await myCache.set(key, r.actions);                        // the site moved; next time hits exactly
-}
-```
-
-To talk to the daemon over plain HTTP is equally supported: the whole surface is
-`POST /run`, `GET /events`, `GET /status`, `POST /shutdown` (see the SPEC).
-
-Package entry points:
-
-| specifier | what |
-|---|---|
-| `@wuwe1/booey` | the typed client (`booey`, `BooeyError`, the `Step` / `StepResults` / `RunResult` types) |
-| `@wuwe1/booey/heal` | L3: `replay`, `record`, `elementHash`, the fuzzy scorer |
-| `@wuwe1/booey/daemon` | `createDaemon` — the embeddable daemon (see SPEC's "Embedding the daemon") |
-| `@wuwe1/booey/mock-ext` | the protocol test double, to test a consumer without a real browser |
-| `@wuwe1/booey/extension/*` | the unpacked extension's files |
-
-## Docs
-
-- [`docs/SPEC.md`](docs/SPEC.md) — protocol v8: the WS/HTTP contract, the
-  concurrency model, event subscriptions, sessions, the page model, actions, and
-  the error codes.
-- [`docs/design.md`](docs/design.md) — why it is shaped this way, with
-  the measured numbers behind each choice, and what is deliberately not built
-  (Chinese).
+- The daemon listens on **9225**. `booey ext prepare --port N` writes a copy of
+  the extension that dials another port.
+- The manifest pins a `key`, so the extension ID (and with it each browser's id
+  and label in `chrome.storage.local`) stays the same whatever directory you load.
+- The daemon and the extension must speak the same protocol. After an update,
+  reload the extension; `booey doctor` says what is wrong.
 
 ## Development
 
-No build step: Node 22.18 or later runs the `.ts` files directly (type stripping).
-
-The repo's `flake.nix` gives a devShell with that Node: with direnv it loads on `cd`
-(`.envrc`), otherwise run `nix develop`.
+Node comes from the flake (`direnv` loads it; or `nix develop`). No build step:
+Node 22.18+ runs the `.ts` files directly.
 
 ```sh
 npm install
-node daemon/server.ts 9224          # or: node cli/booey.ts daemon start (any command starts it)
-npm run check                        # version sync + typecheck + lint + tests + packaging
+npx playwright-core install chromium   # once per playwright-core bump
+npm run check                          # versions, generated files, types, lint, unit, e2e, pack
+npm run gen                            # after a wire, kernel, prelude or error change
 ```
 
-A build exists only at publish time (`npm run build` → `dist/`), because Node does
-not strip types for files under `node_modules`; a consumer needs real `.js` and
-`.d.ts`. `npm run test:pack` installs the packed tarball the way a consumer would
-and drives the daemon, the client, and the CLI out of `node_modules`.
+`npm run test:e2e` drives real headless Chromium with this extension and its own
+daemon on a free port. It never touches 9225.
 
-### Testing without a real browser
-
-```sh
-node daemon/server.ts 9229 &
-node daemon/test-mock-ext.ts 9229 browser-A shopee-A &
-node daemon/test-mock-ext.ts 9229 browser-B shopee-B &
-node cli/booey.ts --port 9229 browsers
-node cli/booey.ts --port 9229 run -b shopee-A 'tab /seller/
-eval document.title'
-```
-
-The mocks cover the protocol layer only. Anything that involves a real page — the
-snapshot pipeline, actions, OOPIFs — you must check against a browser with the
-extension loaded.
-
-### Releasing
-
-1. Bump `version` in `package.json` **and** `extension/manifest.json` (they must
-   match). If the wire changed, bump `booey.protocolVersion` with it.
-   `npm run version:check` enforces both.
-2. Run `npm run check`.
-3. Tag `v<version>` and push. CI builds the release and attaches the extension zip
-   (`booey ext zip` does the same locally).
+To release: bump `package.json` and `extension/manifest.json` together, run
+`npm run check`, tag `v<version>`, push the tag. The release workflow attaches the
+extension zip; the npm publish waits for the repository variable `NPM_PUBLISH`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT

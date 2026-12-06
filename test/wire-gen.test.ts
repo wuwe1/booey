@@ -17,7 +17,8 @@ const gen = ctx.gen!;
 
 test("the extension speaks the daemon's protocol version and default port", () => {
   assert.equal(gen.PROTOCOL_VERSION, wire.PROTOCOL_VERSION);
-  assert.equal(gen.DEFAULT_PORT, 9224);
+  assert.equal(gen.DEFAULT_PORT, wire.DEFAULT_PORT);
+  assert.equal(gen.DEFAULT_PORT, 9225);
 });
 
 test("the extension's filter passes exactly the subscribed methods", () => {

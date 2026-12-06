@@ -22,20 +22,9 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npm run check
-
-  # Real Chromium: what the code holds as measured Chrome behavior (dialogs,
-  # event order, accname, worker restarts) is checked here, not only in the mock.
-  # The browser is the one the pinned playwright-core ships with, so it moves only
-  # when package-lock moves (dependabot proposes that weekly).
-  e2e:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: npm
-      - run: npm ci
+      # `check` runs real Chromium (test:e2e, test:pack): what the code holds as
+      # measured Chrome behaviour is checked there. The browser is the one the
+      # pinned playwright-core ships with, so it moves only when package-lock
+      # moves (dependabot proposes that weekly).
       - run: npx playwright-core install --with-deps chromium
-      - run: npm run test:e2e
+      - run: npm run check

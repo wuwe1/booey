@@ -1,146 +1,275 @@
-/**
- * booey client.
- *
- *   caller ──HTTP──▶ daemon ──WS──▶ extension ──chrome.debugger──▶ tab
- *
- * One verb does the work: `run` sends a script (or the same commands as `Step`
- * objects) to `POST /run`. Everything else here is a typed shortcut over it.
- * The daemon binds 127.0.0.1 and has no auth (same-host trust). When nothing
- * answers on the port, the first call starts the daemon (detached; pid and log
- * in /tmp/booey-<port>.{pid,log}).
- *
- *   const b = booey();
- *   const r = await b.run("tabs");              // step failures come back as data
- *   const tab = await b.open("https://shop.example/");
- *   const title = await tab.eval(() => document.title);
- *   await tab.do({ cmd: "click", ref: "e52" });  // throws BooeyError on failure
- */
+// The typed client (docs/design.md §13). Control flow stays in the host
+// language; each call is one /run of straight-line booey. A method is one line
+// (`tab.click(ref)` → `click $a0`), a `batch` is several in one run, and a
+// tagged template is a script whose `${}` values are bound as arguments, never
+// spliced into the text. The page verbs are typed from sigs.gen.ts (the kernel
+// table and the prelude), so a new def is a new typed method after `npm run gen`.
 
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ERRORS, type ErrorBody, type ErrorCode } from "../../daemon/errors.ts";
-import type { CdpEvent, EventPage, NetRecord } from "../../daemon/events.ts";
-import type { Fingerprint } from "../../daemon/page/refs.ts";
-import type {
-  ActReceipt,
-  ResponseBody,
-  ResultOf,
-  RunResult,
-  Status,
-  Step,
-  StepOutcome,
-  StepResults,
-  TabHandle,
-  TabSummary,
-  Target,
-} from "../../daemon/run/ast.ts";
+import type { Fact } from "../../core/facts.ts";
+import { ERRORS, type ErrorCode } from "../../daemon/errors.ts";
 import { DEFAULT_PORT } from "../../daemon/wire.ts";
+import { SIGS } from "./sigs.gen.ts";
 
-export type {
-  ActReceipt,
-  CdpEvent,
-  EventPage,
-  Fingerprint,
-  NetRecord,
-  ResponseBody,
-  ResultOf,
-  RunResult,
-  Status,
-  Step,
-  StepOutcome,
-  StepResults,
-  TabHandle,
-  TabSummary,
-  Target,
-};
+// ---- values that cross the wire ----
 
-// ---- errors ----
-
-/**
- * A failure, with the daemon's machine-readable code. Branch on `code`, never on
- * the message. `UNREACHABLE` is the client's own: nothing answered on the port
- * and the daemon could not be started (or `autoStart` is off).
- */
-export class BooeyError extends Error {
-  readonly code: ErrorCode | "UNREACHABLE";
-  readonly retriable: boolean;
-  /** The HTTP status the daemon answered with; absent when it never answered. */
-  readonly status?: number;
-  /** BAD_SCRIPT: every problem, with its line and column. */
-  readonly errors?: ErrorBody["errors"];
-  /** A failed step: the whole run it failed in (later steps skipped). */
-  run?: RunResult;
-
-  constructor(body: Pick<ErrorBody, "error" | "code" | "retriable" | "errors">, status?: number);
-  constructor(body: { error: string; code: "UNREACHABLE"; retriable: boolean });
-  constructor(
-    body: { error: string; code: ErrorCode | "UNREACHABLE"; retriable: boolean; errors?: unknown },
-    status?: number,
-  ) {
-    super(body.error);
-    this.name = "BooeyError";
-    this.code = body.code;
-    this.retriable = body.retriable;
-    if (status !== undefined) this.status = status;
-    if (Array.isArray(body.errors)) this.errors = body.errors as ErrorBody["errors"];
+/** An element a snapshot or a find showed: valid in that document only (else 409 STALE_REF). */
+export class Ref {
+  readonly id: string;
+  constructor(id: string) {
+    this.id = id;
+  }
+  toJSON() {
+    return { ref: this.id };
+  }
+  toString() {
+    return this.id;
   }
 }
 
-/** A failed run's failed step as a BooeyError (the run answered with that step's status). */
-function stepError(run: RunResult): BooeyError {
-  const bad = run.steps.find((s) => "error" in s);
-  const e =
-    bad && "error" in bad
-      ? new BooeyError(bad.error, ERRORS[bad.error.code]?.http)
-      : new BooeyError({ error: run.text, code: "INTERNAL", retriable: false }, 500);
-  e.run = run;
-  return e;
+/** An element named by its text instead of a ref: `--find` (one match, else 400 AMBIGUOUS_MATCH). */
+export class Find {
+  readonly text: string;
+  readonly role: string | undefined;
+  constructor(text: string, role?: string) {
+    this.text = text;
+    this.role = role;
+  }
 }
+
+/** `tab.click(byText("Add to cart", "button"))`. */
+export const byText = (text: string, role?: string) => new Find(text, role);
+
+/** A line of a batch not run yet: its value, once it runs, is the batch's to hand back. */
+export class Pending<T> {
+  readonly line: number;
+  /** Only for the type: a Pending<string> is not a Pending<Ref[]>. */
+  declare readonly _t: T;
+  constructor(line: number) {
+    this.line = line;
+  }
+}
+
+export type ClientCode = ErrorCode | "UNREACHABLE";
+
+/** Every failure: the daemon's code, its HTTP status, and the run as far as it went. */
+export class BooeyError extends Error {
+  readonly code: ClientCode;
+  readonly status: number;
+  readonly retriable: boolean;
+  readonly run: RunResult | undefined;
+  constructor(code: ClientCode, message: string, status: number, run?: RunResult) {
+    super(message);
+    this.name = "BooeyError";
+    this.code = code;
+    this.status = status;
+    this.retriable = code === "UNREACHABLE" || (ERRORS[code as ErrorCode]?.retriable ?? false);
+    this.run = run;
+  }
+}
+
+export interface Step {
+  line: number;
+  step: string;
+  ok: boolean;
+  result?: string;
+  value?: unknown;
+  error?: { code: string; message: string };
+  repaired?: string[];
+}
+
+export interface RunResult {
+  ok: boolean;
+  steps: Step[];
+  /** Each line's value, read by its type: refs as Ref[], a tab as a Tab. */
+  values: unknown[];
+  text: string;
+  tab: Tab | null;
+  /** The last action's mark: pass it as `since` and an event expect looks back to it. */
+  mark: string;
+}
+
+// ---- the method types, from the signature table ----
+
+type Sigs = typeof SIGS;
+type ParamT<T> = T extends "ref"
+  ? Ref | Find
+  : T extends "string" | "rest"
+    ? string
+    : T extends "num"
+      ? number
+      : T extends "bool"
+        ? boolean
+        : T extends readonly (infer U)[]
+          ? U
+          : unknown;
+type FlagT<T> = T extends "bool"
+  ? boolean
+  : T extends "num"
+    ? number
+    : T extends readonly (infer U)[]
+      ? U
+      : string;
+type ResultT<R> = R extends "void"
+  ? undefined
+  : R extends "string"
+    ? string
+    : R extends "refs"
+      ? Ref[]
+      : R extends "num"
+        ? number
+        : R extends "bool"
+          ? boolean
+          : unknown;
+/** A batch takes an earlier line's Pending wherever it takes a value. */
+type Arg<T, B> = B extends true
+  ? T | Pending<T> | (T extends Ref | Find ? Pending<Ref[]> : never)
+  : T;
+type Params<P, B> = P extends readonly [infer H, ...infer R]
+  ? H extends { optional: true; type: infer T }
+    ? [Arg<ParamT<T>, B>?, ...Params<R, B>]
+    : H extends { type: infer T }
+      ? [Arg<ParamT<T>, B>, ...Params<R, B>]
+      : never
+  : [];
+type Flags<F> = { -readonly [K in keyof F]?: FlagT<F[K]> };
+
+export interface CallOpts {
+  signal?: AbortSignal;
+}
+
+export type Methods = {
+  [K in keyof Sigs]: (
+    ...a: [...Params<Sigs[K]["params"], false>, (Flags<Sigs[K]["flags"]> & CallOpts)?]
+  ) => Promise<ResultT<Sigs[K]["result"]>>;
+};
+export type BatchMethods = {
+  [K in keyof Sigs]: (
+    ...a: [...Params<Sigs[K]["params"], true>, Flags<Sigs[K]["flags"]>?]
+  ) => Pending<ResultT<Sigs[K]["result"]>>;
+};
+type Resolved<T> =
+  T extends Pending<infer R>
+    ? R
+    : T extends readonly unknown[]
+      ? { [I in keyof T]: Resolved<T[I]> }
+      : T extends object
+        ? { [K in keyof T]: Resolved<T[K]> }
+        : T;
+
+// ---- building a line: every value an argument, never text ----
+
+const WORD = /^[A-Za-z][\w-]*$/;
+
+/** One script under construction: its lines and the arguments they name. */
+class Script {
+  readonly lines: string[] = [];
+  readonly args: Record<string, unknown> = {};
+  private n = 0;
+
+  /** A value as a token: an earlier line ($N), or a fresh argument ($aN). */
+  val(v: unknown): string {
+    if (v instanceof Pending) return `$${v.line}`;
+    const name = `a${this.n++}`;
+    this.args[name] = wire(v);
+    return `$${name}`;
+  }
+
+  /** `name params... flags...` from the signature table. */
+  verb(name: keyof Sigs, a: unknown[]): string {
+    const sig = SIGS[name];
+    const params = sig.params as readonly { name: string; type: unknown; optional?: boolean }[];
+    const toks: string[] = [name];
+    const extra: string[] = [];
+    params.forEach((p, i) => {
+      const v = a[i];
+      if (v === undefined) {
+        if (!p.optional) throw new TypeError(`${name}: ${p.name} is required`);
+        return;
+      }
+      if (v instanceof Find) {
+        extra.push("--find", this.val(v.text));
+        if (v.role !== undefined) extra.push("--role", this.val(v.role));
+      } else if (Array.isArray(p.type)) {
+        if (!p.type.includes(v))
+          throw new TypeError(`${name}: ${p.name} is one of ${p.type.join(" ")}`);
+        toks.push(String(v));
+      } else toks.push(this.val(v));
+    });
+    const flags = (a[params.length] ?? {}) as Record<string, unknown>;
+    const spec = sig.flags as Record<string, unknown>;
+    for (const [k, v] of Object.entries(flags)) {
+      if (k === "signal" || v === undefined || v === false) continue;
+      if (!(k in spec) || !WORD.test(k)) throw new TypeError(`${name}: no flag --${k}`);
+      const t = spec[k];
+      if (t === "bool") toks.push(`--${k}`);
+      else if (Array.isArray(t)) {
+        if (!t.includes(v)) throw new TypeError(`${name}: --${k} is one of ${t.join(" ")}`);
+        toks.push(`--${k}`, String(v));
+      } else toks.push(`--${k}`, this.val(v));
+    }
+    return [...toks, ...extra].join(" ");
+  }
+
+  /** A tagged template: the literal parts are script, every `${}` is an argument. */
+  template(parts: readonly string[], vals: unknown[]): string {
+    return parts.reduce((s, p, i) => s + p + (i < vals.length ? ` ${this.val(vals[i])} ` : ""), "");
+  }
+
+  push(line: string): number {
+    this.lines.push(...line.split("\n"));
+    return this.lines.length;
+  }
+}
+
+/** A JS value as an argument: the three object shapes for ref, tab and regex. */
+function wire(v: unknown): unknown {
+  if (v instanceof Ref || v instanceof Tab) return v.toJSON();
+  if (v instanceof RegExp) return { re: v.source, flags: v.flags };
+  if (v instanceof Find)
+    throw new TypeError("byText() names an element where a ref goes, not a value");
+  return v;
+}
+
+const isTemplate = (a: unknown): a is TemplateStringsArray =>
+  Array.isArray(a) && Object.hasOwn(a, "raw");
 
 // ---- the daemon process ----
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-/** The repo runs the .ts; the package ships dist/ with the same layout in .js. */
-const DAEMON_SCRIPT = [
-  resolve(HERE, "..", "..", "daemon", "server.ts"),
-  resolve(HERE, "..", "..", "daemon", "server.js"),
-].find((p) => existsSync(p));
-
-/** Where the daemon on `port` keeps its pid (written by the daemon once it listens) and its log. */
-export function daemonFiles(port: number): { pid: string; log: string } {
-  return { pid: `/tmp/booey-${port}.pid`, log: `/tmp/booey-${port}.log` };
-}
-
-async function answers(port: number): Promise<boolean> {
-  try {
-    return (await fetch(`http://127.0.0.1:${port}/status`)).ok;
-  } catch {
-    return false;
-  }
-}
+const DAEMON_SCRIPT = ["ts", "js"]
+  .map((x) => resolve(HERE, "..", "..", "daemon", `server.${x}`))
+  .find((p) => existsSync(p));
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Where the daemon on `port` keeps its pid (written once it listens) and its log. */
+export const daemonFiles = (port: number) => ({
+  pid: `/tmp/booey-${port}.pid`,
+  log: `/tmp/booey-${port}.log`,
+});
+
+const answers = (port: number) =>
+  fetch(`http://127.0.0.1:${port}/status`).then(
+    (r) => r.ok,
+    () => false,
+  );
+
 /**
- * Start the daemon on `port`, detached, logging to /tmp/booey-<port>.log, and
- * resolve once it answers. Two callers racing to start it is fine: the loser
- * cannot bind, exits, and both see the winner answer.
+ * Start the daemon detached, logging to /tmp/booey-<port>.log, and resolve once
+ * it answers. Two callers racing to start it is fine: the loser cannot bind,
+ * exits, and both see the winner answer.
  */
-export async function startDaemon(port: number): Promise<{ port: number; log: string }> {
+export async function startDaemon(port: number): Promise<void> {
   const { log } = daemonFiles(port);
-  if (!DAEMON_SCRIPT)
-    throw new BooeyError({
-      error: `no daemon script next to the client (${HERE})`,
-      code: "UNREACHABLE",
-      retriable: false,
-    });
+  if (!DAEMON_SCRIPT) throw new BooeyError("UNREACHABLE", `no daemon next to ${HERE}`, 0);
   const fd = openSync(log, "a");
   const child = spawn(process.execPath, [DAEMON_SCRIPT, String(port)], {
     detached: true,
     stdio: ["ignore", fd, fd],
-    env: { ...process.env, BOOEY_PORT: String(port) },
   });
   child.unref();
   closeSync(fd);
@@ -149,329 +278,423 @@ export async function startDaemon(port: number): Promise<{ port: number; log: st
     exited = true;
   });
   // A process that is still binding has no event to wait on; 50ms steps, 5s at most.
-  for (let i = 0; i < 100; i++) {
-    if (await answers(port)) return { port, log };
-    if (exited) break;
+  for (let i = 0; i < 100 && !exited; i++) {
+    if (await answers(port)) return;
     await sleep(50);
   }
-  if (await answers(port)) return { port, log };
-  throw new BooeyError({
-    error: `started the daemon on :${port} but it does not answer; see ${log}`,
-    code: "UNREACHABLE",
-    retriable: true,
-  });
+  if (!(await answers(port)))
+    throw new BooeyError("UNREACHABLE", `started the daemon but it does not answer; see ${log}`, 0);
 }
 
-/** fetch() could not connect at all: nothing listens on the port. */
+/** fetch() could not connect at all: nothing was sent, so trying again is safe. */
 function refused(e: unknown): boolean {
-  const cause = (e as { cause?: { code?: string } })?.cause;
-  return cause?.code === "ECONNREFUSED";
+  return (e as { cause?: { code?: string } })?.cause?.code === "ECONNREFUSED";
 }
 
-class Http {
+interface Reply {
+  ok: boolean;
+  steps: (Step & { type?: string })[];
+  tab: string | null;
+  text: string;
+  boot: string;
+  mark: string;
+  lease?: { id: string; ttlMs: number };
+}
+
+export interface BooeyOptions {
+  port?: number;
+  /** Start the daemon when nothing listens on the port (default true). */
+  autoStart?: boolean;
+  /** The browser by id or label, when more than one is connected. */
+  browser?: string;
+  /** Definition files sent with every run (defs and fns only). */
+  lib?: { name: string; text: string }[];
+}
+
+export interface RunOpts extends CallOpts {
+  args?: Record<string, unknown>;
+  /** A mark from an earlier run (RunResult.mark): an event expect looks back to it. */
+  since?: string;
+}
+
+export class Booey {
   readonly port: number;
-  private readonly autoStart: boolean;
-  private starting: Promise<unknown> | null = null;
+  private readonly o: BooeyOptions;
+  private starting: Promise<void> | null = null;
 
-  constructor(port: number, autoStart: boolean) {
-    this.port = port;
-    this.autoStart = autoStart;
+  constructor(o: BooeyOptions = {}) {
+    this.o = o;
+    this.port = o.port ?? DEFAULT_PORT;
   }
 
-  private call(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal) {
-    return fetch(`http://127.0.0.1:${this.port}${path}`, {
-      method,
-      ...(body === undefined
-        ? {}
-        : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
-      ...(signal ? { signal } : {}),
-    });
+  /** A script with no current tab (it opens or picks one). Plain text, or a tagged template. */
+  run(script: string, opts?: RunOpts): Promise<RunResult>;
+  run(parts: TemplateStringsArray, ...vals: unknown[]): Promise<RunResult>;
+  run(a: string | TemplateStringsArray, ...rest: unknown[]): Promise<RunResult> {
+    const s = new Script();
+    if (isTemplate(a)) s.push(s.template(a, rest));
+    else s.push(a);
+    const opts = (isTemplate(a) ? {} : (rest[0] ?? {})) as RunOpts;
+    const body = { args: opts.args, ...(opts.since ? { since: opts.since } : {}) };
+    return this.send(s, body, opts.signal).then((r) => r.result);
   }
 
-  /** One request; the daemon started first when nothing listens and autoStart is on. */
-  async send<T>(
+  /** A new tab in the agent window, loaded. */
+  async open(url: string, opts?: CallOpts): Promise<Tab> {
+    const s = new Script();
+    s.push(`open ${s.val(url)}`);
+    return (await this.send(s, {}, opts?.signal)).result.values[0] as Tab;
+  }
+
+  /** A tab by handle (t7), or the one whose URL or title matches. */
+  async tab(which: string | RegExp, opts?: CallOpts): Promise<Tab> {
+    if (typeof which === "string" && /^t\d+$/.test(which)) return new Tab(this, which);
+    const s = new Script();
+    s.push(`tab ${s.val(which instanceof RegExp ? which : new RegExp(which))}`);
+    return (await this.send(s, {}, opts?.signal)).result.values[0] as Tab;
+  }
+
+  async status(): Promise<unknown> {
+    return (await this.http("GET", "/status")).json;
+  }
+
+  /**
+   * The browser's fact log, from `since` (a cursor) on, long-polled. A gap
+   * (another daemon process's cursor, or facts the ring dropped) is yielded as
+   * itself, never skipped: lost facts and silence must not look the same.
+   */
+  async *log(
+    o: { since?: string; signal?: AbortSignal } = {},
+  ): AsyncGenerator<Fact | { k: "gap"; reset: boolean; truncated: boolean }> {
+    let since = o.since ?? "";
+    const browser = this.o.browser ? `&browser=${encodeURIComponent(this.o.browser)}` : "";
+    while (!o.signal?.aborted) {
+      const q = `/log?since=${encodeURIComponent(since)}&wait=25000${browser}`;
+      const { json } = await this.http("GET", q, undefined, o.signal);
+      const r = json as { facts: Fact[]; head: string; reset: boolean; truncated: boolean };
+      if (r.reset || r.truncated) yield { k: "gap", reset: r.reset, truncated: r.truncated };
+      yield* r.facts;
+      since = r.head;
+    }
+  }
+
+  /** @internal One /run: the reply's values read by type, a failure thrown. */
+  async send(
+    s: Script,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ result: RunResult; reply: Reply }> {
+    const args = { ...s.args, ...(body.args as object | undefined) };
+    const { status, json } = await this.http(
+      "POST",
+      "/run",
+      {
+        ...body,
+        script: s.lines.join("\n"),
+        ...(Object.keys(args).length ? { args } : {}),
+        ...(this.o.lib ? { lib: this.o.lib } : {}),
+        ...(this.o.browser && body.tab === undefined ? { browser: this.o.browser } : {}),
+      },
+      signal,
+    );
+    const j = json as Reply & { error?: string; code?: ClientCode };
+    if (!Array.isArray(j.steps))
+      throw new BooeyError(j.code ?? "INTERNAL", j.error ?? `daemon ${status}`, status);
+    const values = j.steps.map((st) => this.read(st.value, st.type));
+    const result: RunResult = {
+      ok: j.ok,
+      steps: j.steps,
+      values,
+      text: j.text,
+      tab: j.tab === null ? null : new Tab(this, j.tab),
+      mark: j.mark,
+    };
+    const bad = j.steps.find((st) => st.error);
+    if (!j.ok || bad)
+      throw new BooeyError(
+        (bad?.error?.code ?? "INTERNAL") as ClientCode,
+        bad ? `line ${bad.line} (${bad.step}): ${bad.error?.message}` : j.text,
+        status,
+        result,
+      );
+    return { result, reply: j };
+  }
+
+  private read(v: unknown, type: string | undefined): unknown {
+    if (type === "refs" && Array.isArray(v)) return v.map((id) => new Ref(String(id)));
+    if (type === "ref" && typeof v === "string") return new Ref(v);
+    if (type === "tab" && typeof v === "string") return new Tab(this, v);
+    return v;
+  }
+
+  private async http(
     method: "GET" | "POST",
     path: string,
     body?: unknown,
     signal?: AbortSignal,
-  ): Promise<{ status: number; json: T }> {
+  ): Promise<{ status: number; json: unknown }> {
+    const call = () =>
+      fetch(`http://127.0.0.1:${this.port}${path}`, {
+        method,
+        ...(body === undefined
+          ? {}
+          : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+        ...(signal ? { signal } : {}),
+      });
     let res: Response;
     try {
-      res = await this.call(method, path, body, signal);
+      res = await call();
     } catch (e) {
-      if (signal?.aborted || !this.autoStart || !refused(e)) throw this.unreachable(e);
-      this.starting ??= startDaemon(this.port).finally(() => {
+      // Retried only when nothing was sent: a request that reached the daemon may have acted.
+      if (signal?.aborted || this.o.autoStart === false || !refused(e)) throw this.unreachable(e);
+      this.starting ??= this.start().finally(() => {
         this.starting = null;
       });
       await this.starting;
-      try {
-        res = await this.call(method, path, body, signal);
-      } catch (e2) {
+      res = await call().catch((e2) => {
         throw this.unreachable(e2);
-      }
+      });
     }
     const text = await res.text();
     try {
-      return { status: res.status, json: JSON.parse(text) as T };
+      return { status: res.status, json: JSON.parse(text) };
     } catch {
-      throw new BooeyError(
-        {
-          error: `daemon ${res.status}: ${text.slice(0, 200)}`,
-          code: "INTERNAL",
-          retriable: false,
-        },
-        res.status,
-      );
+      throw new BooeyError("INTERNAL", `daemon ${res.status}: ${text.slice(0, 200)}`, res.status);
     }
   }
 
   private unreachable(e: unknown): Error {
     if ((e as Error)?.name === "AbortError") return e as Error;
-    return new BooeyError({
-      error: `daemon unreachable on :${this.port} (${(e as Error)?.message}); start it with \`booey daemon start\``,
-      code: "UNREACHABLE",
-      retriable: true,
-    });
-  }
-}
-
-// ---- the client ----
-
-export interface BooeyOptions {
-  /** Default: $BOOEY_PORT, else 9224. */
-  port?: number;
-  /** Start the daemon when nothing answers on the port. Default true. */
-  autoStart?: boolean;
-  /** Default browser (id or label) for `open`, `tabs`, and `tab(/re/)`. */
-  browser?: string;
-}
-
-export interface RunOptions {
-  /** The run's starting current tab. */
-  tab?: string;
-  /** Default browser for open, tabs, and tab /re/ (overrides the client's). */
-  browser?: string;
-  /** The whole run's budget (daemon default 60000). */
-  timeoutMs?: number;
-  /** The transcript's character budget (daemon default 30000). */
-  maxOut?: number;
-}
-
-export interface Booey {
-  /**
-   * Run a script (one command per line) or Step objects. A failed step comes back
-   * as data (`ok: false`, later steps skipped); this throws only when nothing ran
-   * (BAD_SCRIPT, an unknown starting tab) or the daemon is unreachable.
-   */
-  run(script: string | Step[], opts?: RunOptions): Promise<RunResult>;
-  /** A tab by handle (`t7`), or the one tab whose URL matches (opening `open` when none does). */
-  tab(target: string | RegExp, opts?: { browser?: string; open?: string }): Promise<BooeyTab>;
-  /** A new background tab, loaded. */
-  open(url: string, opts?: { browser?: string }): Promise<BooeyTab>;
-  tabs(opts?: { browser?: string }): Promise<TabSummary[]>;
-  status(): Promise<Status>;
-}
-
-/** A tab on the client side: its handle, and the client to reach it. */
-export interface BooeyTab {
-  readonly handle: TabHandle;
-  /** As the most recent result that named this tab reported it. */
-  readonly info: TabSummary;
-  run(script: string | Step[]): Promise<RunResult>;
-  /** One step on this tab; resolves with its typed result, throws BooeyError when it fails. */
-  do<S extends Step>(step: S): Promise<ResultOf<S>>;
-  /** Select this tab in its window; `focus` also raises the window (takes OS focus). */
-  activate(opts?: { focus?: boolean }): Promise<TabSummary>;
-  snap(opts?: {
-    ref?: string;
-    /** Character budget for the text. */
-    chars?: number;
-    all?: boolean;
-    interactive?: boolean;
-    new?: boolean;
-    /** Also every ref in scope with its fingerprint (`refs`), whatever the budget kept. */
-    fp?: boolean;
-  }): Promise<StepResults["snap"]>;
-  /**
-   * Run a function (shipped as source, so it must be self-contained: pass
-   * everything through `args`, which are JSON-serialized) or an expression in
-   * the page, and return its value. A page exception throws PAGE_ERROR.
-   */
-  eval<A extends readonly unknown[], R>(fn: (...args: A) => R, ...args: A): Promise<Awaited<R>>;
-  eval<R = unknown>(expression: string): Promise<R>;
-  /**
-   * Run `during`, wait for the network to go idle (at most `idleCapMs`, then read
-   * anyway), and return every finished response matching `urlRe` that started
-   * after this call began, with its body. Network is recorded from attach on, so
-   * there is nothing to subscribe first. Only `urlRe.source` crosses the wire.
-   */
-  capture(
-    urlRe: RegExp,
-    during: () => Promise<unknown>,
-    opts?: { idleCapMs?: number },
-  ): Promise<Array<NetRecord & ResponseBody>>;
-  /**
-   * The tab's events, long-polled. Lost events are never silent: a ring
-   * overwrite or a link gap yields `{gap: "truncated"}`, a cursor from another
-   * attachment or daemon boot yields `{gap: "reset"}`, before the events after it.
-   */
-  events(opts?: {
-    filter?: RegExp;
-    cursor?: string;
-  }): AsyncIterable<CdpEvent | { gap: "truncated" | "reset" }>;
-}
-
-/** Big enough that a value or a response body is never cut (the step default is 4000 chars). */
-const WHOLE = 50_000_000;
-/** The longest one GET /events parks (the daemon's cap). */
-const EVENTS_WAIT_MS = 30_000;
-
-export function booey(opts: BooeyOptions = {}): Booey {
-  return new Client(opts);
-}
-
-class Client implements Booey {
-  readonly http: Http;
-  private readonly browser: string | undefined;
-
-  constructor(opts: BooeyOptions) {
-    const port = opts.port ?? (Number(process.env.BOOEY_PORT) || DEFAULT_PORT);
-    this.http = new Http(port, opts.autoStart ?? true);
-    this.browser = opts.browser;
-  }
-
-  async run(script: string | Step[], opts: RunOptions = {}): Promise<RunResult> {
-    const browser = opts.browser ?? this.browser;
-    const { status, json } = await this.http.send<RunResult & Partial<ErrorBody>>("POST", "/run", {
-      ...(typeof script === "string" ? { script } : { steps: script }),
-      ...(opts.tab === undefined ? {} : { tab: opts.tab }),
-      ...(browser === undefined ? {} : { browser }),
-      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
-      ...(opts.maxOut === undefined ? {} : { maxOut: opts.maxOut }),
-    });
-    if (Array.isArray(json.steps)) return json;
-    throw new BooeyError(json as ErrorBody, status);
-  }
-
-  /** One tab-less step; its result, or its failure thrown. */
-  async one<S extends Step>(step: S, opts: RunOptions = {}): Promise<ResultOf<S>> {
-    const r = await this.run([step], opts);
-    const s = r.steps[0];
-    if (s && "ok" in s && s.ok) return s.result as ResultOf<S>;
-    throw stepError(r);
-  }
-
-  async tab(target: string | RegExp, opts: { browser?: string; open?: string } = {}) {
-    const step: Step =
-      typeof target === "string"
-        ? { cmd: "tab", tab: target as TabHandle }
-        : { cmd: "tab", url: target.source, ...(opts.open ? { open: opts.open } : {}) };
-    const r = await this.one(step, opts.browser ? { browser: opts.browser } : {});
-    return new Tab(this, r.tab);
-  }
-
-  async open(url: string, opts: { browser?: string } = {}) {
-    const r = await this.one({ cmd: "open", url }, opts.browser ? { browser: opts.browser } : {});
-    return new Tab(this, r.tab);
-  }
-
-  async tabs(opts: { browser?: string } = {}) {
-    return (await this.one({ cmd: "tabs" }, opts.browser ? { browser: opts.browser } : {})).tabs;
-  }
-
-  async status(): Promise<Status> {
-    const { status, json } = await this.http.send<Status & Partial<ErrorBody>>("GET", "/status");
-    if (status !== 200) throw new BooeyError(json as ErrorBody, status);
-    return json;
-  }
-}
-
-class Tab implements BooeyTab {
-  readonly handle: TabHandle;
-  readonly client: Client;
-  private last: TabSummary;
-
-  constructor(client: Client, info: TabSummary) {
-    this.client = client;
-    this.handle = info.tab;
-    this.last = info;
-  }
-
-  get info(): TabSummary {
-    return this.last;
-  }
-
-  async run(script: string | Step[]): Promise<RunResult> {
-    const r = await this.client.run(script, { tab: this.handle });
-    if (r.tab?.tab === this.handle) this.last = r.tab;
-    return r;
-  }
-
-  async do<S extends Step>(step: S): Promise<ResultOf<S>> {
-    const r = await this.run([step]);
-    const s = r.steps[0];
-    if (s && "ok" in s && s.ok) return s.result as ResultOf<S>;
-    throw stepError(r);
-  }
-
-  async activate(opts: { focus?: boolean } = {}) {
-    return (await this.do({ cmd: "activate", ...(opts.focus ? { focus: true } : {}) })).tab;
-  }
-
-  snap(opts: Parameters<BooeyTab["snap"]>[0] = {}) {
-    return this.do({ cmd: "snap", ...opts } as Extract<Step, { cmd: "snap" }>);
-  }
-
-  async eval(code: string | ((...args: unknown[]) => unknown), ...args: unknown[]) {
-    const js =
-      typeof code === "string"
-        ? code
-        : `(${code.toString()})(${args.map((a) => JSON.stringify(a) ?? "undefined").join(",")})`;
-    // biome-ignore lint/suspicious/noExplicitAny: the overloads type the value
-    return (await this.do({ cmd: "eval", js, chars: WHOLE })).value as any;
-  }
-
-  async capture(urlRe: RegExp, during: () => Promise<unknown>, opts: { idleCapMs?: number } = {}) {
-    const since = Date.now();
-    await during();
-    const net: Step = { cmd: "net", filter: urlRe.source, bodies: true, chars: WHOLE };
-    let r = await this.run([
-      { cmd: "wait", cond: { idle: true }, timeout: opts.idleCapMs ?? 15_000 },
-      net,
-    ]);
-    const idle = r.steps[0];
-    if (idle && "error" in idle && idle.error.code === "WAIT_TIMEOUT") r = await this.run([net]);
-    if (!r.ok) throw stepError(r);
-    const listed = r.steps.at(-1) as { result: Exclude<StepResults["net"], { requestId: string }> };
-    // Both clocks are this host's: the daemon stamps a request when its first event lands.
-    return listed.result.records.filter(
-      (x): x is NetRecord & ResponseBody =>
-        x.startedAt >= since && typeof x.body === "string" && !x.failed,
+    return new BooeyError(
+      "UNREACHABLE",
+      `daemon unreachable on :${this.port} (${(e as Error)?.message})`,
+      0,
     );
   }
 
-  async *events(opts: { filter?: RegExp; cursor?: string } = {}) {
-    let cursor = opts.cursor;
-    const stop = new AbortController();
-    try {
-      for (;;) {
-        const q = new URLSearchParams({ tab: this.handle, wait: String(EVENTS_WAIT_MS) });
-        if (cursor) q.set("cursor", cursor);
-        if (opts.filter) q.set("filter", opts.filter.source);
-        const { status, json } = await this.client.http.send<EventPage & Partial<ErrorBody>>(
-          "GET",
-          `/events?${q}`,
-          undefined,
-          stop.signal,
-        );
-        if (status !== 200) throw new BooeyError(json as ErrorBody, status);
-        if (json.reset) yield { gap: "reset" as const };
-        if (json.truncated) yield { gap: "truncated" as const };
-        for (const e of json.events) yield e;
-        cursor = json.cursor;
-      }
-    } finally {
-      stop.abort();
-    }
+  private start(): Promise<void> {
+    return startDaemon(this.port);
   }
 }
+
+// ---- a tab ----
+
+/**
+ * One tab, by its handle. Each call is one run on it; the window an event
+ * expect looks at carries from call to call (the previous call's mark is the
+ * next one's `since`), as if the calls were lines of one script.
+ */
+// biome-ignore lint/suspicious/noUnsafeDeclarationMerging: the constructor defines every verb in SIGS
+export class Tab {
+  readonly handle: string;
+  private readonly c: Booey;
+  /** The last run's mark on this tab: the next run's `since`. */
+  private mark: string | undefined;
+  /** Set on the tab a hold() hands out. */
+  private lease: string | undefined;
+
+  constructor(c: Booey, handle: string, lease?: string) {
+    this.c = c;
+    this.handle = handle;
+    this.lease = lease;
+    for (const name of Object.keys(SIGS) as (keyof Sigs)[]) {
+      Object.defineProperty(this, name, {
+        value: async (...a: unknown[]) => {
+          const s = new Script();
+          s.push(s.verb(name, a));
+          const o = a[SIGS[name].params.length] as CallOpts | undefined;
+          return this.send(s, o?.signal).then((r) => r.values[0]);
+        },
+      });
+    }
+  }
+
+  toJSON() {
+    return { tab: this.handle };
+  }
+
+  toString() {
+    return this.handle;
+  }
+
+  /** A script on this tab. Plain text with `args`, or a tagged template. */
+  run(script: string, opts?: RunOpts): Promise<RunResult>;
+  run(parts: TemplateStringsArray, ...vals: unknown[]): Promise<RunResult>;
+  run(a: string | TemplateStringsArray, ...rest: unknown[]): Promise<RunResult> {
+    const s = new Script();
+    if (isTemplate(a)) s.push(s.template(a, rest));
+    else s.push(a);
+    const opts = (isTemplate(a) ? {} : (rest[0] ?? {})) as RunOpts;
+    if (opts.since) this.mark = opts.since;
+    return this.send(s, opts.signal, opts.args);
+  }
+
+  /** `await tab.expect\`text ${want}\``: the one way to wait and to assert. Says how it held. */
+  async expect(parts: TemplateStringsArray | string, ...vals: unknown[]): Promise<string> {
+    const s = new Script();
+    s.push(`expect ${isTemplate(parts) ? s.template(parts, vals) : parts}`);
+    return (await this.send(s)).steps[0]?.result ?? "";
+  }
+
+  /** A page function (JavaScript, or a fn name) with `on` as `this`; its value comes back. */
+  async call(
+    fn: string,
+    o: {
+      on?: Ref | Find;
+      args?: unknown[];
+      read?: boolean;
+      as?: "json" | "bool" | "string" | "num";
+    } & CallOpts = {},
+  ): Promise<unknown> {
+    const s = new Script();
+    const toks = ["call"];
+    const extra: string[] = [];
+    if (o.on instanceof Find) extra.push("--find", s.val(o.on.text));
+    else if (o.on) toks.push(s.val(o.on));
+    toks.push(s.val(fn), ...(o.args ?? []).map((v) => s.val(v)));
+    if (o.read) toks.push("--read");
+    if (o.as) toks.push("--as", o.as);
+    s.push([...toks, ...extra].join(" "));
+    return (await this.send(s, o.signal)).values[0];
+  }
+
+  /** The log and the world now: requests [/re/], tabs, body <id>, url, title, dialog. */
+  async query(
+    what: "requests" | "tabs" | "body" | "url" | "title" | "dialog",
+    arg?: RegExp | string,
+    o: { bodies?: boolean; chars?: number } & CallOpts = {},
+  ): Promise<unknown> {
+    const s = new Script();
+    const toks = ["query", what];
+    if (arg !== undefined) toks.push(s.val(arg));
+    if (o.bodies) toks.push("--bodies");
+    if (o.chars !== undefined) toks.push("--chars", s.val(o.chars));
+    s.push(toks.join(" "));
+    return (await this.send(s, o.signal)).values[0];
+  }
+
+  async close(o?: CallOpts): Promise<void> {
+    const s = new Script();
+    s.push("close");
+    await this.send(s, o?.signal);
+  }
+
+  /** The agent window's active tab (never the person's focus). */
+  async activate(o?: CallOpts): Promise<void> {
+    const s = new Script();
+    s.push("activate");
+    await this.send(s, o?.signal);
+  }
+
+  /**
+   * Several lines in one run: one lease, one window, no round trip between
+   * them. Each builder call is a line; a Pending it returns stands for that
+   * line's value in later lines, and whatever the function returns comes back
+   * with every Pending in it resolved.
+   */
+  async batch<T>(
+    fn: (b: BatchMethods & { expect: Batch["expect"] }) => T,
+    o?: CallOpts,
+  ): Promise<Resolved<T>> {
+    const s = new Script();
+    const b = new Batch(s) as unknown as BatchMethods & { expect: Batch["expect"] };
+    const shape = fn(b);
+    const r = await this.send(s, o?.signal);
+    const resolve = (v: unknown): unknown =>
+      v instanceof Pending
+        ? r.values[v.line - 1]
+        : Array.isArray(v)
+          ? v.map(resolve)
+          : v && typeof v === "object" && !(v instanceof Ref) && !(v instanceof Tab)
+            ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resolve(x)]))
+            : v;
+    return resolve(shape) as Resolved<T>;
+  }
+
+  /**
+   * Hold this tab across calls: another caller's actions wait (then 409
+   * TAB_BUSY) until release, or until `ttlMs` passes with no call. With a
+   * function, it is released when the function ends, however it ends.
+   */
+  hold(o?: { ttlMs?: number }): Promise<Held>;
+  hold<T>(fn: (t: Tab) => Promise<T>, o?: { ttlMs?: number }): Promise<T>;
+  async hold<T>(
+    a?: { ttlMs?: number } | ((t: Tab) => Promise<T>),
+    b?: { ttlMs?: number },
+  ): Promise<Held | T> {
+    const o = typeof a === "function" ? b : a;
+    const r = await this.c.send(new Script(), {
+      tab: this.handle,
+      lease: true,
+      ...(o?.ttlMs !== undefined ? { leaseMs: o.ttlMs } : {}),
+    });
+    const id = r.reply.lease?.id;
+    if (!id) throw new BooeyError("INTERNAL", "the daemon gave no lease", 200);
+    const held = new Tab(this.c, this.handle, id) as Held;
+    held.mark = this.mark;
+    held.release = async () => {
+      if (!held.lease) return;
+      const lease = held.lease;
+      held.lease = undefined;
+      await this.c.send(new Script(), { lease, release: true }).catch((e) => {
+        // A lease the TTL or a Stop already ended is released all the same.
+        if (!(e instanceof BooeyError && e.code === "UNKNOWN_LEASE")) throw e;
+      });
+    };
+    (held as unknown as Record<symbol, unknown>)[Symbol.asyncDispose] = held.release;
+    if (typeof a !== "function") return held;
+    try {
+      return await a(held);
+    } finally {
+      await held.release();
+    }
+  }
+
+  private async send(s: Script, signal?: AbortSignal, extra?: Record<string, unknown>) {
+    const { result, reply } = await this.c
+      .send(
+        s,
+        {
+          tab: this.handle,
+          ...(this.mark ? { since: this.mark } : {}),
+          ...(this.lease ? { lease: this.lease } : {}),
+          ...(extra ? { args: extra } : {}),
+        },
+        signal,
+      )
+      .catch((e) => {
+        // A failed run still moved the window: the next call looks from its last action.
+        const run = (e as BooeyError).run;
+        if (run) this.mark = run.mark;
+        throw e;
+      });
+    this.mark = reply.mark;
+    return result;
+  }
+}
+
+/** The verbs, typed from SIGS; the constructor defines each one. */
+export interface Tab extends Methods {}
+
+/** A tab under a lease: `await using t = await tab.hold()`, or release() it. */
+export interface Held extends Tab {
+  release(): Promise<void>;
+}
+
+/** The builder a batch hands out: the same verbs, each one line. */
+class Batch {
+  private readonly s: Script;
+  constructor(s: Script) {
+    this.s = s;
+    for (const name of Object.keys(SIGS) as (keyof Sigs)[])
+      Object.defineProperty(this, name, {
+        value: (...a: unknown[]) => new Pending(s.push(s.verb(name, a))),
+      });
+  }
+  expect(parts: TemplateStringsArray | string, ...vals: unknown[]): Pending<string> {
+    const s = this.s;
+    return new Pending(s.push(`expect ${isTemplate(parts) ? s.template(parts, vals) : parts}`));
+  }
+}
+
+export const booey = (o?: BooeyOptions) => new Booey(o);

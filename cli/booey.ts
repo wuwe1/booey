@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// booey CLI: argv → client.run, plus the daemon, the extension, and a doctor.
+// booey CLI: argv → one /run, plus the daemon, the extension, and a doctor.
 //
-//   booey run [-t t7] [-b shopA] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
+//   booey run [-t t7] [-b shopA] [--arg k=v]... [--args json] [--since cursor] [--json] '<script>' | -f file | -
 //   booey <command> [args] [-t t7] [-b shopA] [--json]    # = booey run '<command> args'
 //   booey daemon start|stop|status · booey ext path|prepare|zip · booey doctor
 //
-// Every command takes --port N (else $BOOEY_PORT, else 9224). The first command
+// Every command takes --port N (else $BOOEY_PORT, else 9225). The first command
 // that needs the daemon starts it when nothing answers on the port.
 import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,18 +19,17 @@ import {
   type RunResult,
   startDaemon,
 } from "../clients/ts/index.ts";
-import { REST_COMMANDS, type StepCmd } from "../daemon/run/ast.ts";
 import { DEFAULT_PORT } from "../daemon/wire.ts";
 import { exit } from "./exit.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
-// Two layouts: the repo (cli/ next to daemon/, .ts) and the package (dist/cli/
-// next to dist/daemon/, .js). The extension ships uncompiled at the package root.
+// Two layouts: the repo (cli/ next to lang/, .ts) and the package (dist/cli/
+// next to dist/lang/, .js). The extension ships uncompiled at the package root.
 const firstExisting = (...paths: string[]) => paths.find((p) => existsSync(p)) ?? paths.at(-1)!;
-const PARSE_MODULE = firstExisting(
-  resolve(HERE, "..", "daemon", "run", "parse.ts"),
-  resolve(HERE, "..", "daemon", "run", "parse.js"),
+const PRELUDE_MODULE = firstExisting(
+  resolve(HERE, "..", "lang", "prelude.ts"),
+  resolve(HERE, "..", "lang", "prelude.js"),
 );
 const EXTENSION_DIR = firstExisting(
   resolve(HERE, "..", "extension"),
@@ -89,80 +88,99 @@ let args: string[] = [];
 
 // ---- run ----
 
-/** Print a run (or why nothing ran) and exit: 0 ok, 1 a step failed, 2 the script did not parse. */
-async function execute(script: string, opts: { timeoutMs?: number; maxOut?: number }) {
-  const client = booey({ port: g.port });
+interface RunIn {
+  args?: Record<string, unknown>;
+  since?: string;
+}
+
+/** Print a run (or why nothing ran): exit 0 ok, 1 a line failed, 2 the script did not compile. */
+async function execute(script: string, o: RunIn = {}) {
+  const client = booey({ port: g.port, ...(g.browser ? { browser: g.browser } : {}) });
   let r: RunResult;
   try {
-    r = await client.run(script, {
-      ...(g.tab ? { tab: g.tab } : {}),
-      ...(g.browser ? { browser: g.browser } : {}),
-      ...opts,
-    });
+    const opts = { ...(o.args ? { args: o.args } : {}), ...(o.since ? { since: o.since } : {}) };
+    r = g.tab ? await (await client.tab(g.tab)).run(script, opts) : await client.run(script, opts);
   } catch (e) {
     if (!(e instanceof BooeyError)) throw e;
-    if (g.json) {
-      const { message: error, code, retriable, errors } = e;
-      console.log(JSON.stringify({ error, code, retriable, ...(errors ? { errors } : {}) }));
-    } else if (e.errors?.length)
-      for (const x of e.errors)
-        console.error(`booey: ${e.code} line ${x.line} col ${x.col}: ${x.message}`);
+    // A failed line: the run as far as it went is the answer.
+    if (e.run) {
+      console.log(g.json ? JSON.stringify(e.run) : e.run.text);
+      process.exitCode = 1;
+      return;
+    }
+    if (g.json)
+      console.log(JSON.stringify({ error: e.message, code: e.code, retriable: e.retriable }));
     else console.error(`booey: ${e.code} ${e.message}`);
     process.exitCode = e.code === "BAD_SCRIPT" ? 2 : 1;
     return;
   }
   console.log(g.json ? JSON.stringify(r) : r.text);
-  process.exitCode = r.ok ? 0 : 1;
 }
 
 async function run(argv: string[]) {
-  let timeoutMs: number | undefined;
-  let maxOut: number | undefined;
   let script: string | undefined;
-  const num = (v: string | undefined, name: string) =>
-    v !== undefined && /^\d+$/.test(v) ? Number(v) : fail(`run: ${name} wants a whole number`);
+  const o: RunIn = {};
   const setScript = (src: string) => {
     if (script !== undefined) fail("run: give one script (a quoted argument, -f file, or -)");
     script = src;
   };
+  const value = (i: number, a: string) => argv[i] ?? fail(`run: ${a} needs a value`);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "-h" || a === "--help") {
-      // Loaded only here: every other CLI process would pay for the grammar's imports.
-      const { helpText } = await import(PARSE_MODULE);
-      console.log(`booey run [-t t7] [-b shopA] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
+      // Loaded only here: every other CLI process would pay for the compiler's imports.
+      const { helpText } = await import(PRELUDE_MODULE);
+      console.log(`booey run [-t t7] [-b shopA] [--arg k=v]... [--args json] [--since cursor] [--json] '<script>' | -f file | -
 
-One command per line; # comments; "double quotes" group. Commands:
+One command per line; # comments; "double quotes" group; $name is an argument (--arg),
+$N the value of line N. A def block is a new verb for this script.
+
 ${helpText()}`);
       return;
     }
-    if (a === "--timeout") timeoutMs = num(argv[++i], a);
-    else if (a === "--max-out") maxOut = num(argv[++i], a);
-    else if (a === "-f") setScript(readFileSync(argv[++i] ?? fail("run: -f needs a file"), "utf8"));
+    if (a === "--arg") {
+      const kv = value(++i, a);
+      const eq = kv.indexOf("=");
+      if (eq < 1) fail("run: --arg wants name=value");
+      o.args = { ...o.args, [kv.slice(0, eq)]: kv.slice(eq + 1) };
+    } else if (a === "--args") {
+      let v: unknown;
+      try {
+        v = JSON.parse(value(++i, a));
+      } catch {
+        fail("run: --args wants a JSON object");
+      }
+      if (!v || typeof v !== "object" || Array.isArray(v)) fail("run: --args wants a JSON object");
+      o.args = { ...o.args, ...(v as object) };
+    } else if (a === "--since") o.since = value(++i, a);
+    else if (a === "-f") setScript(readFileSync(value(++i, a), "utf8"));
     else if (a === "-") setScript(readFileSync(0, "utf8"));
     else if (/^-\S+$/.test(a)) fail(`run: unknown flag ${a}`);
     else setScript(a);
   }
   if (script === undefined) fail("run: no script; booey run --help");
-  await execute(script, {
-    ...(timeoutMs ? { timeoutMs } : {}),
-    ...(maxOut ? { maxOut } : {}),
-  });
+  await execute(script, o);
 }
 
-/** `booey click e5` → the script line `click e5`, each argument quoted when it would read differently. */
+/** `booey click e5` → the line `click e5`, each argument quoted when it would read differently. */
 function sugarLine(command: string, argv: string[]): string {
-  if (REST_COMMANDS.has(command as StepCmd)) return [command, ...argv].join(" ");
+  // `eval` takes the rest of the line as written.
+  if (command === "eval") return [command, ...argv].join(" ");
   const quote = (t: string) =>
-    t !== "" && !/\s/.test(t) && !/^["#]/.test(t) ? t : `"${t.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
+    t !== "" && !/[\s"#]/.test(t) ? t : `"${t.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
   return [command, ...argv.map((t) => (t.startsWith("--") ? t : quote(t)))].join(" ");
 }
 
 // ---- daemon ----
 
-async function statusOf(port: number) {
+interface Status {
+  version: number;
+  browsers: { id: string; label: string; up: boolean; paused: boolean; tabs: unknown[] }[];
+}
+
+async function statusOf(port: number): Promise<Status | null> {
   try {
-    return await booey({ port, autoStart: false }).status();
+    return (await booey({ port, autoStart: false }).status()) as Status;
   } catch {
     return null;
   }
@@ -199,8 +217,10 @@ async function daemon(sub: string | undefined) {
     const s = await statusOf(port);
     if (s)
       return console.log(JSON.stringify({ running: true, already: true, pid: pidOf(port), port }));
-    const started = await startDaemon(port);
-    console.log(JSON.stringify({ running: true, pid: pidOf(port), ...started }));
+    await startDaemon(port);
+    console.log(
+      JSON.stringify({ running: true, pid: pidOf(port), port, log: daemonFiles(port).log }),
+    );
     return;
   }
   if (sub === "stop") {
@@ -271,15 +291,15 @@ function ext(sub: string | undefined, rest: string[]) {
 async function doctor() {
   const bundled = bundledExtProtocol();
   const s = await statusOf(g.port);
-  const connected = s?.browsers.filter((b) => b.connected) ?? [];
+  const connected = s?.browsers.filter((b) => b.up) ?? [];
   const problems: string[] = [];
   if (!s)
     problems.push(
       `no daemon on :${g.port}; any booey command starts one (or \`booey daemon start\`)`,
     );
-  else if (bundled !== null && s.protocol !== bundled)
+  else if (bundled !== null && s.version !== bundled)
     problems.push(
-      `the daemon speaks protocol v${s.protocol} but the bundled extension speaks v${bundled}: ` +
+      `the daemon speaks protocol v${s.version} but the bundled extension speaks v${bundled}: ` +
         `reload ${EXTENSION_DIR} in every browser (chrome://extensions)`,
     );
   else if (!connected.length)
@@ -295,10 +315,14 @@ async function doctor() {
       daemon: {
         port: g.port,
         running: !!s,
-        version: s?.version ?? null,
-        protocolVersion: s?.protocol ?? null,
+        protocolVersion: s?.version ?? null,
       },
-      browsers: connected.map((b) => ({ id: b.id, label: b.label, tabs: b.tabs })),
+      browsers: connected.map((b) => ({
+        id: b.id,
+        label: b.label,
+        paused: b.paused,
+        tabs: b.tabs,
+      })),
       problems,
     }),
   );
@@ -307,9 +331,11 @@ async function doctor() {
 
 const HELP = `booey: drive your logged-in browsers (see docs/SPEC.md)
 
-  booey run [-t t7] [-b shopA] [--timeout ms] [--max-out N] [--json] '<script>' | -f file | -
+  booey run [-t t7] [-b shopA] [--arg k=v]... [--args json] [--since cursor] [--json] '<script>' | -f file | -
       one command per line; prints ✓ ✗ - lines and a "-- t4 shopA <url> <title>" trailer.
-      exit 1: a step failed; exit 2: the script did not parse. booey run --help lists the commands.
+      exit 1: a line failed; exit 2: the script did not compile. booey run --help lists the commands.
+      --json prints the run with each line's value and its mark (pass it as --since to the
+      next call, and an event expect there looks back to this call's last action).
   booey <command> [args] [-t t7] [-b shopA] [--json]
       one line: the same as booey run '<command> args' (booey tabs, booey snap -t t4, ...)
   booey daemon start|stop|status     the first command starts it anyway
@@ -319,7 +345,7 @@ const HELP = `booey: drive your logged-in browsers (see docs/SPEC.md)
   booey doctor                       daemon / extension / protocol-version check
 
   -t (--tab) also reads BOOEY_TAB, -b (--browser) BOOEY_BROWSER; --port N (or BOOEY_PORT,
-  default 9224).`;
+  default 9225).`;
 
 // ---- dispatch ----
 
@@ -335,7 +361,7 @@ async function start(): Promise<void> {
   g = globals(process.argv.slice(2));
   [cmd, ...args] = g.rest;
   if (!cmd || cmd === "-h" || cmd === "--help") return console.log(HELP);
-  await (Object.hasOwn(main, cmd) ? main[cmd]!() : execute(sugarLine(cmd, args), {}));
+  await (Object.hasOwn(main, cmd) ? main[cmd]!() : execute(sugarLine(cmd, args)));
 }
 
 // The one way out (cli/exit.ts): exit only once the output has flushed.

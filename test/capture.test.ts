@@ -15,11 +15,7 @@ import {
   type PageModel,
 } from "../daemon/page/capture.ts";
 import { render } from "../daemon/page/render.ts";
-import {
-  captureSnapshotOf,
-  layoutMetricsOf,
-  type MockElement,
-} from "../daemon/test-mock-snapshot.ts";
+import { captureSnapshotOf, layoutMetricsOf, type MockElement } from "./snapshot-builder.ts";
 
 interface Recording {
   url: string;
@@ -76,7 +72,7 @@ const FIXTURES = ["shop", "twins", "oopif", "coverage"];
 const models = Object.fromEntries(FIXTURES.map((f) => [f, modelOf(load(f))]));
 const text = (name: string, opts = {}) => render(models[name]!, opts).text;
 
-// ---- the mock speaks Chrome's shape ----
+// ---- the builder speaks Chrome's shape ----
 
 /** Same keys and value types all the way down; an empty array matches any array. */
 function sameShape(a: unknown, b: unknown, path = "$"): void {
@@ -115,7 +111,7 @@ const mockDoc = (children: MockElement[], width = 1280, height = 720) => ({
   },
 });
 
-test("the mock's captureSnapshot has the shape Chromium sends", () => {
+test("the builder's captureSnapshot has the shape Chromium sends", () => {
   const mock = captureSnapshotOf(
     mockDoc([
       {
@@ -129,7 +125,7 @@ test("the mock's captureSnapshot has the shape Chromium sends", () => {
   sameShape(mock, load("shop").main);
 });
 
-test("the mock's getLayoutMetrics has the shape Chromium sends", () => {
+test("the builder's getLayoutMetrics has the shape Chromium sends", () => {
   sameShape(layoutMetricsOf(1280, 720, 900), load("shop").metrics);
 });
 

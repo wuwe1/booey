@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { buildPageModel } from "../daemon/page/capture.ts";
 import { parseChord } from "../daemon/page/input.ts";
 import { RefTable } from "../daemon/page/refs.ts";
-import { captureSnapshotOf } from "../daemon/test-mock-snapshot.ts";
+import { captureSnapshotOf } from "./snapshot-builder.ts";
 
 const VIEWPORT = { w: 1280, h: 720, scrollX: 0, scrollY: 0, contentH: 720 };
 const box: [number, number, number, number] = [0, 0, 100, 30];

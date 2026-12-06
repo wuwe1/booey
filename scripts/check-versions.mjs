@@ -6,7 +6,7 @@
 //   package/manifest mismatch  → a user cannot tell which extension build is
 //                                loaded in which browser
 //
-// PROTOCOL_VERSION has one source, daemon/wire.ts. The mock imports it, and
+// PROTOCOL_VERSION has one source, daemon/wire.ts, and
 // extension/wire.gen.js is generated from it (`npm run gen:check` guards the
 // copy); this script reads both anyway, because the extension's copy is the
 // number a browser actually speaks.

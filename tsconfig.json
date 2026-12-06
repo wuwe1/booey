@@ -17,5 +17,5 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true
   },
-  "include": ["daemon/**/*.ts", "clients/ts/**/*.ts", "cli/**/*.ts", "test/**/*.ts", "v5/**/*.ts"]
+  "include": ["core/**/*.ts", "lang/**/*.ts", "daemon/**/*.ts", "clients/ts/**/*.ts", "cli/**/*.ts", "test/**/*.ts"]
 }

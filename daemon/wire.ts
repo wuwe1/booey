@@ -1,35 +1,27 @@
-// The daemon ↔ extension wire (protocol v8). See ../docs/SPEC.md.
+// The daemon ↔ extension wire (protocol 9). See docs/design.md §3 and docs/SPEC.md.
 //
-// One union, three readers: the daemon (link.ts, state.ts) and the mock
-// (test-mock-ext.ts) import it, and extension/background.js reads it through
-// JSDoc types under `// @ts-check`. The constants and the two pure functions the
-// extension runs are copied into extension/wire.gen.js by scripts/gen-wire.mjs;
-// `npm run gen:check` fails when that copy is stale. So a field renamed here is a
-// compile error in all three places, not a silent mismatch.
+// One union, two readers: the daemon imports it, and extension/background.js
+// reads it through JSDoc types under `// @ts-check`. The extension reports what
+// Chrome does to tabs and windows as it happens (`chrome` pushes, each one a
+// fact), and the daemon reaches chrome.tabs / chrome.windows through one
+// `chrome` command with a closed list of calls. The extension decides nothing:
+// it forwards, it executes, and it holds the person's off switch (pause), which
+// is the one thing that must work when the daemon does not.
 //
-// Functions copied to the extension must stay self-contained: no imports, no
-// references to anything else in this module.
+// The constants and the two pure functions are copied into
+// extension/wire.gen.js by scripts/gen-wire.mjs (`npm run gen`); `npm run
+// gen:check` fails when that copy is stale. A function copied there must stay
+// self-contained: no imports, no references to anything else in this module.
 
-export const PROTOCOL_VERSION = 8;
-export const DEFAULT_PORT = 9224; // 9223 is the legacy v1 relay's port; keep them separate
+import type { TabInfo, WindowInfo } from "../core/facts.ts";
 
-/** Chrome's tab id. Unique only within one browser; parsed at the HTTP boundary. */
-export type ChromeTabId = number & { readonly __brand: "ChromeTabId" };
+export const PROTOCOL_VERSION = 9;
+export const DEFAULT_PORT = 9225;
+
 export type SessionId = string;
 
-export interface WireTab {
-  tab: ChromeTabId;
-  url: string;
-  title: string;
-  /** chrome.tabs status; `unloaded` is a discarded tab. */
-  status: "loading" | "complete" | "unloaded";
-  /** The selected tab of its window (one per window). */
-  active: boolean;
-}
-
 /**
- * The compiled event filter. The daemon expands presets and selectors; the
- * extension only matches. `wild` holds domains whose every method passes
+ * The compiled event filter. The daemon compiles it; the extension only matches. `wild` holds domains whose every method passes
  * ("Network" for "Network.*").
  */
 export interface WireFilter {
@@ -44,47 +36,12 @@ export interface CdpCall {
   session?: SessionId;
 }
 
-/** Daemon → extension. Every command has a numeric `id`; `ping` is the only push. */
-export type DaemonCmd =
-  | ({ id: number; type: "cdp"; tab: ChromeTabId } & CdpCall)
-  /**
-   * chrome.debugger.attach, install `filter`, then run every `setup` call at once
-   * and answer with one outcome per call, in order. Which domains to enable, focus
-   * emulation, auto-attach: all of that is the daemon's policy; the extension
-   * executes. An attached tab skips the attach and still installs the filter and
-   * runs the setup, so a re-subscription is the same command.
-   */
-  | { id: number; type: "attach"; tab: ChromeTabId; filter: WireFilter; setup: CdpCall[] }
-  | { id: number; type: "detach"; tab: ChromeTabId }
-  | { id: number; type: "tabs.list" }
-  | { id: number; type: "tabs.open"; url: string }
-  | { id: number; type: "tabs.close"; tab: ChromeTabId }
-  | { id: number; type: "tabs.activate"; tab: ChromeTabId; focus: boolean };
-
-export type DaemonPush = { type: "ping" };
-export type DaemonMsg = DaemonCmd | DaemonPush;
-
-export type CmdType = DaemonCmd["type"];
-export type CmdOf<K extends CmdType> = Extract<DaemonCmd, { type: K }>;
-type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
-/** A command as the daemon composes it; the wire id is added at dispatch. */
-export type CmdBody<K extends CmdType = CmdType> = WithoutId<CmdOf<K>>;
-
-/** What each command answers with when it succeeds. */
-export interface WireResults {
-  cdp: unknown;
-  attach: { setup: Outcome[] };
-  detach: Record<string, never>;
-  "tabs.list": { tabs: WireTab[] };
-  "tabs.open": { tab: WireTab };
-  "tabs.close": Record<string, never>;
-  "tabs.activate": { tab: WireTab };
+export interface CdpCall {
+  method: string;
+  params?: Record<string, unknown>;
+  /** A flat auto-attached session (an out-of-process frame or a worker). */
+  session?: SessionId;
 }
-
-/** Who answers the wire: one handler per command, its answer pinned to WireResults. */
-export type WireHandlers = {
-  [K in CmdType]: (cmd: CmdOf<K>) => Promise<WireResults[K]>;
-};
 
 /**
  * A Chrome failure, classified once, in the extension, next to the API that
@@ -98,7 +55,7 @@ export type ExtErrKind =
   | "no_session" //    -32001: no session with that id (the frame went away)
   | "cdp" //           the browser answered with a CDP error {code, message}
   | "chrome" //        anything else a chrome.* API threw
-  | "paused"; //       v5: the person paused booey in this browser; the extension refuses
+  | "paused"; //       the person paused booey in this browser; the extension refuses
 
 export interface ExtErr {
   kind: ExtErrKind;
@@ -109,54 +66,77 @@ export interface ExtErr {
 
 export type Outcome<T = unknown> = { ok: true; result: T } | { ok: false; err: ExtErr };
 
-export type ExtResponse = { id: number } & Outcome;
-
 /**
- * The version handshake. Its `type` and `version` fields keep the v7 names on
- * purpose: a daemon of any version reads them and closes with 4000 on a
- * mismatch, instead of dropping an unrecognised first message and leaving the
- * extension waiting.
+ * The chrome.* calls the daemon may make. Nothing here can take focus unless the
+ * step asked for it: tabs open inactive, windows open unfocused (measured, docs/design.md §2).
  */
+export type ChromeCall =
+  | { api: "tabs.create"; url: string; window?: number }
+  | { api: "tabs.activate"; tab: number }
+  | { api: "tabs.remove"; tab: number }
+  | { api: "windows.create"; url: string }
+  | { api: "windows.focus"; window: number };
+
+export interface ChromeResults {
+  "tabs.create": TabInfo;
+  "tabs.activate": Record<string, never>;
+  "tabs.remove": Record<string, never>;
+  "windows.create": { window: number; tab: TabInfo };
+  "windows.focus": Record<string, never>;
+}
+
+export type DaemonCmd =
+  | ({ id: number; type: "cdp"; tab: number } & CdpCall)
+  /** chrome.debugger.attach (if not yet), install `filter`, then run every `setup` call at once. */
+  | { id: number; type: "attach"; tab: number; filter: WireFilter; setup: CdpCall[] }
+  | { id: number; type: "detach"; tab: number }
+  | { id: number; type: "chrome"; call: ChromeCall };
+
+export type DaemonMsg = DaemonCmd | { type: "ping" };
+
+export interface WireResults {
+  cdp: unknown;
+  attach: { setup: Outcome[] };
+  detach: Record<string, never>;
+  chrome: unknown;
+}
+
+export type WireHandlers = {
+  [K in DaemonCmd["type"]]: (cmd: Extract<DaemonCmd, { type: K }>) => Promise<WireResults[K]>;
+};
+
+/** What Chrome did to tabs and windows; each becomes the fact of the same `k`. */
+export type ChromeFact =
+  | ({ k: "tab.created" } & TabInfo)
+  | { k: "tab.removed"; tab: number }
+  | { k: "tab.activated"; tab: number; window: number }
+  | { k: "tab.updated"; tab: number; url?: string; title?: string }
+  | { k: "tab.moved"; tab: number; window: number }
+  | { k: "window.created"; window: number; type: string }
+  | { k: "window.removed"; window: number }
+  | { k: "window.focused"; window: number | null }
+  | { k: "debugger.detached"; tab: number; reason: string; byPerson?: true };
+
 export interface Hello {
   type: "hello";
   version: number;
-  /** The persistent per-profile browser id. */
   browser: string;
   label: string;
-  tabs: WireTab[];
-  /**
-   * The debugger sessions this extension holds right now. After a WS drop with
-   * the service worker alive, each carries the filter in force. After a service
-   * worker restart the sessions survive in Chrome but the filters do not: the
-   * extension finds its sessions again by probing and reports them with
-   * `filter: null`, and forwards no event until the daemon installs one.
-   */
-  attached: WireAttached[];
+  windows: WindowInfo[];
+  tabs: TabInfo[];
+  /** The debugger sessions this extension holds (found again after a worker restart). */
+  attached: number[];
+  /** The person paused booey in this browser (popup): every command is refused. */
+  paused: boolean;
 }
 
-export interface WireAttached {
-  tab: ChromeTabId;
-  filter: WireFilter | null;
-}
-
-export interface EventStats {
-  /** Passed the filter and went to the daemon. */
-  matched: number;
-  /** Dropped by the filter before any stringify. */
-  filtered: number;
-  /** Passed the filter, then shed under WS backpressure. */
-  shed: number;
-}
-
-export type ExtPush =
+export type ExtMsg =
+  | ({ id: number } & Outcome)
   | Hello
-  | { type: "event"; tab: ChromeTabId; method: string; params: unknown; session?: SessionId }
-  /** The full tab list, debounced; pushed when a tab opens, closes, or changes url, title, or status. */
-  | { type: "tabs"; tabs: WireTab[] }
-  | { type: "detached"; tab: ChromeTabId; reason: string }
-  | { type: "pong"; stats: EventStats };
-
-export type ExtMsg = ExtResponse | ExtPush;
+  | { type: "event"; tab: number; method: string; params: unknown; session?: string }
+  | { type: "chrome"; fact: ChromeFact }
+  | { type: "paused"; paused: boolean }
+  | { type: "pong" };
 
 export type ChromeApi = "tabs" | "attach" | "send";
 

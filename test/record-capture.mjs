@@ -1,6 +1,6 @@
 // Records what real Chromium answers to the exact CDP calls daemon/page/capture.ts
-// makes, for the bench fixtures, into test/fixtures/capture/<name>.json.gz. The
-// unit tests run on these recordings, and the mock's captureSnapshot answer is
+// makes, for the page fixtures, into test/fixtures/capture/<name>.json.gz. The
+// unit tests run on these recordings, and snapshot-builder.ts's answer is
 // checked against their shape, so neither can pass on a shape Chrome never sends.
 //
 // It also records Chrome's own accessible names (Accessibility.getFullAXTree) for
@@ -16,7 +16,7 @@ import { gzipSync } from "node:zlib";
 import { CAPTURE_PARAMS } from "../daemon/page/capture.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const FIXTURES = join(HERE, "fixtures/bench");
+const FIXTURES = join(HERE, "fixtures/pages");
 const OUT = join(HERE, "fixtures/capture");
 
 async function loadPlaywright() {

@@ -15,5 +15,5 @@
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["daemon/**/*.ts", "clients/ts/**/*.ts", "cli/**/*.ts"]
+  "include": ["core/**/*.ts", "lang/**/*.ts", "daemon/**/*.ts", "clients/ts/**/*.ts", "cli/**/*.ts"]
 }

@@ -1,4 +1,4 @@
-// Writes v5/client/sigs.gen.ts: the signature of every verb the SDK exposes as a
+// Writes clients/ts/sigs.gen.ts: the signature of every verb the SDK exposes as a
 // method (docs/design.md §13), from the kernel table and the prelude's defs. A
 // def's result type is what the expander gives a call to it. The SDK derives its
 // method types from this table, so a new def in prelude.booey is a new typed
@@ -7,12 +7,12 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { KERNEL } from "../v5/lang/kernel.ts";
-import { compileScript, PRELUDE } from "../v5/lang/prelude.ts";
-import { readSource } from "../v5/lang/syntax.ts";
+import { KERNEL } from "../lang/kernel.ts";
+import { compileScript, PRELUDE } from "../lang/prelude.ts";
+import { readSource } from "../lang/syntax.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const OUT = "v5/client/sigs.gen.ts";
+const OUT = "clients/ts/sigs.gen.ts";
 
 /** Kernel ops that are plain page verbs; the rest (open, tab, call, query, ...) are written by hand. */
 const KERNEL_VERBS = ["pointer", "key", "keys", "text", "snap", "find", "cdp"];
@@ -52,7 +52,7 @@ for (const def of readSource(PRELUDE, "prelude").source.defs) {
 }
 
 const text = [
-  "// GENERATED from v5/lang/kernel.ts and v5/lang/prelude.booey by scripts/gen-sdk.mjs.",
+  "// GENERATED from lang/kernel.ts and lang/prelude.booey by scripts/gen-sdk.mjs.",
   "// Do not edit: run `npm run gen`. `npm run gen:check` fails when this is stale.",
   "",
   `export const SIGS = ${JSON.stringify(sigs, null, 2)} as const;`,

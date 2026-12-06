@@ -2,16 +2,16 @@
   "$schema": "https://biomejs.dev/schemas/2.5.10/schema.json",
   "files": {
     "includes": [
+      "core/**/*.ts",
+      "lang/**/*.ts",
       "daemon/**/*.ts",
       "clients/ts/**/*.ts",
       "cli/**/*.ts",
-      "v5/**/*.ts",
-      "v5/**/*.mjs",
       "test/**/*.mjs",
       "test/**/*.ts",
       "scripts/**/*.mjs",
       "!node_modules",
-      "!v5/client/sigs.gen.ts",
+      "!clients/ts/sigs.gen.ts",
       "!docs"
     ]
   },

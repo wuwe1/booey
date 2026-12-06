@@ -15,12 +15,12 @@ export const ERRORS = {
   BAD_REQUEST: {
     http: 400,
     retriable: false,
-    when: "a malformed body or query: bad JSON, not exactly one of `script` and `steps`, a bad `/events` filter regex, cursor or `wait`; `shot` of an element in a cross-site frame",
+    when: "a malformed body: not JSON, a bad `since` cursor, a lease of another browser; `close` or `activate` of the person's tab; an unknown key or modifier; `call` arguments to a value that is not a function",
   },
   BAD_SCRIPT: {
     http: 400,
     retriable: false,
-    when: "`/run`: the script or steps did not parse, or a tab-scoped step has no current tab; nothing ran; `errors: [{line, col, message}]`",
+    when: "`/run`: the script, its `args` or its `lib` did not compile (every problem, with line and column); nothing ran",
   },
   AMBIGUOUS_BROWSER: {
     http: 400,
@@ -31,33 +31,33 @@ export const ERRORS = {
   AMBIGUOUS_MATCH: {
     http: 400,
     retriable: false,
-    when: "an action's `--find` matched several elements, or (v5) its `$N` names a `find` that did; the message lists them with their refs (now usable)",
+    when: "an action's `--find`, or a `$N` that names a `find`, matched several elements; the message lists them with their refs (now usable)",
   },
   NOT_FOUND: {
     http: 404,
     retriable: false,
-    when: "an unknown route; a `snap` scope not on the page; `back`/`forward` with no such history entry; `net body` of a request never seen; `cdp --frame` of a frame no snapshot showed, or whose session is gone",
+    when: "an unknown route; `cdp --frame` of a frame not in the tab now",
   },
   UNKNOWN_BROWSER: { http: 404, retriable: false, when: "the selector matched no browser" },
   UNKNOWN_TAB: {
     http: 404,
     retriable: false,
-    when: "no tab with that handle or id, or it closed; `tab /re/` matched none (without `--open`)",
+    when: "no tab with that handle, it closed, or it is in another browser; `tab /re/` matched none",
   },
   UNKNOWN_REF: {
     http: 404,
     retriable: false,
-    when: "a malformed ref, or one no snapshot of this tab showed",
+    when: "a malformed ref, or one no snapshot or find of this tab showed",
   },
   NO_MATCH: {
     http: 404,
     retriable: true,
-    when: "an action's `--find` matched no visible interactive element, or (v5) its `$N` names a `find` that matched none (it may not be rendered yet)",
+    when: "an action's `--find`, or a `$N` that names a `find`, matched no visible interactive element (it may not be rendered yet)",
   },
   TAB_DETACHED: {
     http: 409,
     retriable: true,
-    when: "the debugger went away mid-command (DevTools opened on the tab, or it closed)",
+    when: "the tab's debugger session ended mid-line (DevTools took it, or the tab closed)",
   },
   STALE_REF: {
     http: 409,
@@ -67,23 +67,22 @@ export const ERRORS = {
   NOT_INTERACTABLE: {
     http: 409,
     retriable: true,
-    when: "the element has no box or something covers it (the message names the cover), `select` found no such option, or `shot <ref>` found no box",
+    when: "the element has no box or something covers it (the message names the cover) after `ACTIONABLE_MS`",
   },
   TAB_BUSY: {
     http: 409,
     retriable: true,
-    when: "another run held the tab past `BOOEY_LEASE_WAIT_MS`",
+    when: "another run or lease held the tab past `BOOEY_LEASE_WAIT_MS`, or the lease is running another run",
   },
   DEBUGGER_BUSY: {
     http: 409,
     retriable: false,
     when: "Chrome refused the attach, and the session is not this extension's",
   },
-  NO_DIALOG: { http: 409, retriable: false, when: "`dialog` with no JS dialog open" },
   DIALOG_OPEN: {
     http: 409,
     retriable: true,
-    when: "a JS dialog blocks the page and the command needs the page; the message names the dialog; answer it, then retry",
+    when: "a JS dialog blocks the page and the line needs the page; the message names the dialog; `accept`, `dismiss` or `answer` it",
   },
   CDP_ERROR: {
     http: 422,
@@ -93,40 +92,44 @@ export const ERRORS = {
   PAGE_ERROR: {
     http: 422,
     retriable: false,
-    when: "`eval` threw in the page; the message is the exception text",
+    when: "a page function (`call`, `eval`, a read) threw, or returned another type than `--as` names; the message is the exception text",
   },
   UNKNOWN_LEASE: {
     http: 404,
     retriable: false,
-    when: "v5: the lease was released, ran out its TTL with no run, or belongs to an earlier daemon process",
+    when: "the lease was released, ran out its TTL with no run, or belongs to an earlier daemon process",
   },
   DAEMON_RESTARTED: {
     http: 409,
     retriable: false,
-    when: "v5: a cursor (`since`) from an earlier daemon process; its tabs and leases are gone too",
+    when: "a cursor (`since`) from an earlier daemon process; its tabs and leases are gone too",
   },
   CANCELLED: {
     http: 409,
     retriable: false,
-    when: "v5: the caller closed the request; the run stopped at a line boundary, never mid-dispatch",
+    when: "the caller closed the request; the run stopped at a line boundary, never mid-dispatch",
   },
   EXPECT_FAILED: {
     http: 422,
     retriable: false,
-    when: "v5 `expect`: the predicate did not hold (a value at once, a state or an event within its window); the message says what was expected, the window, and the closest thing seen",
+    when: "`expect`: the predicate did not hold (a value at once, a state or an event within its window); the message says what was expected, the window, and the closest thing seen",
   },
   PAUSED: {
     http: 423,
     retriable: false,
-    when: "v5: the person paused booey in this browser (popup); nothing runs until they resume it",
+    when: "the person paused booey in this browser (popup); nothing runs until they resume it",
   },
   STOPPED: {
     http: 409,
     retriable: false,
-    when: "v5: the person stopped booey on this tab (popup) while the step ran",
+    when: "the person stopped booey on this tab (popup) while the step ran",
   },
   INTERNAL: { http: 500, retriable: false, when: "a daemon bug" },
-  NAV_FAILED: { http: 502, retriable: true, when: "`goto`: Chrome answered `net::ERR_*`" },
+  NAV_FAILED: {
+    http: 502,
+    retriable: true,
+    when: "a navigation (`open`, `goto`, a raw `Page.navigate`) answered `net::ERR_*`",
+  },
   NO_BROWSER: {
     http: 503,
     retriable: true,
@@ -140,12 +143,7 @@ export const ERRORS = {
   TIMEOUT: {
     http: 504,
     retriable: true,
-    when: "a command got no answer within its budget, or the run went over `timeoutMs`",
-  },
-  WAIT_TIMEOUT: {
-    http: 504,
-    retriable: true,
-    when: "`wait`: the condition was not reached within `--timeout`",
+    when: "a command to the extension got no answer within `BOOEY_CMD_TIMEOUT_MS`",
   },
 } as const satisfies Record<string, { http: number; retriable: boolean; when: string }>;
 
