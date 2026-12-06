@@ -1,0 +1,6 @@
+{
+  // v5's extension, checked like v4's (tsconfig.extension.json) against v5/wire.ts.
+  // A separate program: both background.js files declare the same globals.
+  "extends": "./tsconfig.extension.json",
+  "files": ["v5/extension/wire.gen.js", "v5/extension/port.js", "v5/extension/background.js"]
+}

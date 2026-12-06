@@ -5,6 +5,8 @@
 //     start and end, a repair it made
 // A fact records what happened, never what to do about it.
 
+import type { Fingerprint } from "../../daemon/page/refs.ts";
+
 export type TabId = number;
 export type WindowId = number;
 
@@ -34,6 +36,8 @@ export interface RefPin {
   loader: string;
   /** Flat session of an out-of-process frame; null for the tab's own renderer. */
   session: string | null;
+  /** What the element was, for a receipt and for heal (snap --fp). */
+  fp: Fingerprint;
 }
 
 export type Fact =
@@ -50,7 +54,15 @@ export type Fact =
   | { k: "window.focused"; window: WindowId | null }
   | { k: "debugger.detached"; tab: TabId; reason: string }
   /** frameId → loaderId from Page.getFrameTree on a session (read at attach and before a capture). */
-  | { k: "frames"; tab: TabId; session?: string; main?: string; loaders: Record<string, string> }
+  | {
+      k: "frames";
+      tab: TabId;
+      session?: string;
+      main?: string;
+      loaders: Record<string, string>;
+      /** The main document's readyState, read with the tree at attach. */
+      readyState?: string;
+    }
   // ---- the link ----
   | { k: "link.up"; windows: WindowInfo[]; tabs: TabInfo[]; attached: TabId[] }
   | { k: "link.down" }
@@ -61,7 +73,7 @@ export type Fact =
   | { k: "asked"; what: "activate" | "focus" | "open" | "close"; tab?: TabId; window?: WindowId }
   /** A tab or window booey opened for an agent (the answer to its own request). */
   | { k: "owned"; tab?: TabId; window?: WindowId }
-  | { k: "snap"; tab: TabId; refs: RefPin[] }
+  | { k: "snap"; tab: TabId; refs: RefPin[]; ordinals: Record<string, number> }
   | {
       k: "step";
       run: number;

@@ -97,7 +97,8 @@ export type ExtErrKind =
   | "debugger_busy" // attach: "already attached", and a probe shows the session is not ours
   | "no_session" //    -32001: no session with that id (the frame went away)
   | "cdp" //           the browser answered with a CDP error {code, message}
-  | "chrome"; //       anything else a chrome.* API threw
+  | "chrome" //        anything else a chrome.* API threw
+  | "paused"; //       v5: the person paused booey in this browser; the extension refuses
 
 export interface ExtErr {
   kind: ExtErrKind;

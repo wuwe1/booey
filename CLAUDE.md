@@ -53,7 +53,8 @@ node cli/booey.ts <command> [args] [-t t7] [-b label]  # one line: same as `run 
 node cli/booey.ts daemon start|stop|status [--port N]  # any command starts the daemon anyway
 node cli/booey.ts ext path                   # where to point "Load unpacked"
 node cli/booey.ts ext prepare --port N       # copy of extension/ with booey.json {port}; prints the dir
-npm run test:e2e                             # real headless Chromium + own daemon on a free port (CI runs it too)
+npm run test:e2e                             # real headless Chromium + own daemon on a free port (CI runs it too); v4, then v5
+node v5/daemon/server.ts [port]              # the v5 daemon (default 9225, beside v4's 9224); v5/extension is its extension
 npx playwright-core install chromium         # once per playwright-core bump: the Chromium test:e2e runs
 node cli/booey.ts doctor                     # daemon/extension/protocol-version check
 ```
@@ -131,6 +132,13 @@ test/pack.mjs         packs + installs the tarball, drives it from node_modules
 test/bench.mjs        old-vs-new cost benchmark over any checkout; scenarios S1–S8 (fixtures in
                       test/fixtures/bench/), counted by HTTP/WS proxies, never by the code under test
 test/bench-adapters.mjs  the client API per package major; scenarios call only these ops
+v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v4 stays the shipped path
+  core/            facts.ts (the fact union), log.ts (FactLog: mark / since / until / read),
+                   world.ts (the projection, one apply), queries.ts (settled, repairs: the invariant)
+  daemon/          browser.ts (log + world + link), steps.ts (open/snap/click/wait), run.ts, server.ts
+  extension/       v5's copy: forwards tab/window changes as facts, a closed chrome.* list, pause/stop
+  wire.ts          protocol 9 (gen-wire.mjs copies it into extension/wire.gen.js)
+  test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e)
 docs/SPEC.md        protocol contract (authoritative)
 docs/booey-design.md  why it is shaped this way + measured numbers (Chinese)
 .github/workflows/  ci (checks on push) + release (tag → GH release + ext zip)
@@ -401,7 +409,7 @@ is optional.
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (84, among
+pure-function unit tests (97, v5's 13 among them, and among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
@@ -414,7 +422,10 @@ generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` drives real headless Chromium with the repo's extension
+`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=26`: open in an agent window
+that leaves the person's window alone, snap, click receipts, waits, a page-opened tab owned
+by the agent, STALE_REF, the fact log and its long-poll, pause → 423 `PAUSED` and resume).
+Before that it drives real headless Chromium with the repo's extension
 (`PASS=84`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
 overrides), so the browser moves only when package-lock moves. CI's `e2e` job

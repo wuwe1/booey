@@ -1,5 +1,6 @@
-// Writes extension/wire.gen.js from daemon/wire.ts. `--check` writes nothing and
-// fails when the file on disk differs, so `npm run check` catches a stale copy.
+// Writes extension/wire.gen.js from daemon/wire.ts, and v5/extension/wire.gen.js
+// from v5/wire.ts. `--check` writes nothing and fails when a file on disk differs,
+// so `npm run check` catches a stale copy.
 //
 // The extension is a classic service worker script (importScripts), so the copy
 // is plain top-level declarations. Each one carries a JSDoc type pointing back
@@ -9,14 +10,16 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import * as wire from "../daemon/wire.ts";
+import * as v4 from "../daemon/wire.ts";
+import * as v5 from "../v5/wire.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const OUT = resolve(ROOT, "extension/wire.gen.js");
+const TARGETS = [
+  { wire: v4, src: "daemon/wire.ts", out: "extension/wire.gen.js", from: "../daemon/wire.ts" },
+  { wire: v5, src: "v5/wire.ts", out: "v5/extension/wire.gen.js", from: "../wire.ts" },
+];
 const CONSTANTS = ["PROTOCOL_VERSION", "DEFAULT_PORT"];
 const FUNCTIONS = ["matchesFilter", "classifyChromeError"];
-
-const typeOf = (name) => `/** @type {typeof import("../daemon/wire.ts").${name}} */`;
 
 function tidy(src) {
   return src
@@ -28,9 +31,10 @@ function tidy(src) {
     .join("\n");
 }
 
-function render() {
+function render({ wire, src: from_, from }) {
+  const typeOf = (name) => `/** @type {typeof import("${from}").${name}} */`;
   const parts = [
-    "// GENERATED from daemon/wire.ts by scripts/gen-wire.mjs. Do not edit: change",
+    `// GENERATED from ${from_} by scripts/gen-wire.mjs. Do not edit: change`,
     "// wire.ts and run `npm run gen`. `npm run gen:check` fails when this is stale.",
     "",
   ];
@@ -44,18 +48,22 @@ function render() {
   return parts.join("\n");
 }
 
-const want = render();
-if (process.argv.includes("--check")) {
+let stale = false;
+for (const t of TARGETS) {
+  const out = resolve(ROOT, t.out);
+  const want = render(t);
+  if (!process.argv.includes("--check")) {
+    writeFileSync(out, want);
+    console.log(`wrote ${t.out}`);
+    continue;
+  }
   let have = "";
   try {
-    have = readFileSync(OUT, "utf8");
+    have = readFileSync(out, "utf8");
   } catch {}
   if (have !== want) {
-    console.error("gen:check FAIL — extension/wire.gen.js is stale; run `npm run gen`");
-    process.exit(1);
-  }
-  console.log("gen:check OK — extension/wire.gen.js matches daemon/wire.ts");
-} else {
-  writeFileSync(OUT, want);
-  console.log("wrote extension/wire.gen.js");
+    console.error(`gen:check FAIL — ${t.out} is stale; run \`npm run gen\``);
+    stale = true;
+  } else console.log(`gen:check OK — ${t.out} matches ${t.src}`);
 }
+if (stale) process.exit(1);

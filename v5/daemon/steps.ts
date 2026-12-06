@@ -1,0 +1,287 @@
+// The steps of the first slice: open, snap, click, wait (docs/booey-design.md §17.2).
+// Each is a composition of the three primitives over one browser: read the
+// world, mark, send, and wait on the log until a query holds. A receipt is the
+// query "what happened since the mark".
+
+import { ACTIONABLE_MS, SETTLE as V4_SETTLE, WAIT_TIMEOUT_MS } from "../../daemon/config.ts";
+import { BooeyError } from "../../daemon/errors.ts";
+import {
+  buildPageModel,
+  type CaptureInput,
+  capturePage,
+  type FrameSession,
+} from "../../daemon/page/capture.ts";
+import { click as clickAt } from "../../daemon/page/input.ts";
+import { fingerprintOf, parseRef, type ResolvedRef, refOf } from "../../daemon/page/refs.ts";
+import { render } from "../../daemon/page/render.ts";
+import { textWaitExpr } from "../../daemon/page/wait.ts";
+import type { StepOf, WaitCond } from "../../daemon/run/ast.ts";
+import type { RefPin, TabId } from "../core/facts.ts";
+import { type Stamp, WaitTimeout } from "../core/log.ts";
+import { SETTLE, type Settled, type SettleOpts, settled } from "../core/queries.ts";
+import type { Browser } from "./browser.ts";
+
+export interface Ctx {
+  browser: Browser;
+  tab: TabId | null;
+  /** When the previous step began: `wait --response` looks at requests after it. */
+  prevMark: number;
+}
+
+const tabOf = (ctx: Ctx): TabId => {
+  if (ctx.tab === null) throw new BooeyError("BAD_SCRIPT", "no current tab");
+  return ctx.tab;
+};
+
+/** Settle after an action, within the cap; running out is a fact (`quiet: false`), not an error. */
+async function settle(
+  b: Browser,
+  tab: TabId,
+  marked: Stamp,
+  o: Partial<SettleOpts> & { capMs?: number },
+): Promise<Settled> {
+  const test = settled(b.world, tab, marked, { ...SETTLE, ...o });
+  try {
+    return await b.log.until(test, o.capMs ?? V4_SETTLE.capMs);
+  } catch (e) {
+    if (!(e instanceof WaitTimeout)) throw e;
+    const p = b.world.tabs.get(tab)?.page;
+    let requests = 0;
+    for (const r of p?.requests.values() ?? []) if (r.started > marked.seq) requests++;
+    return {
+      ...(p && p.committed > marked.seq ? { navigated: p.url } : {}),
+      requests,
+      quiet: false,
+    };
+  }
+}
+
+function receipt(s: Settled): string {
+  const parts = [
+    s.navigated ? `navigated → ${s.navigated}` : "",
+    s.requests ? `+${s.requests} req` : "",
+    s.dialog ? `dialog open (${s.dialog})` : "",
+    s.quiet ? "" : "still busy at the cap",
+  ].filter(Boolean);
+  return parts.length ? parts.join(", ") : "quiet";
+}
+
+const stamp = (b: Browser): Stamp => ({ seq: b.log.mark(), at: Date.now() });
+
+/**
+ * `open <url>`: a new tab in the agent window (made on first use, unfocused),
+ * attached while still blank, then navigated, so every request of the page is
+ * seen. Nothing here takes focus (measured, §17.6).
+ */
+export async function open(ctx: Ctx, s: StepOf<"open">): Promise<string> {
+  const b = ctx.browser;
+  const w = b.world.agentWindow;
+  let tab: TabId;
+  if (w === null) {
+    const r = await b.chrome({ api: "windows.create", url: "about:blank" });
+    b.log.append({ k: "owned", window: r.window, tab: r.tab.tab });
+    tab = r.tab.tab;
+  } else {
+    const t = await b.chrome({ api: "tabs.create", url: "about:blank", window: w });
+    b.log.append({ k: "owned", tab: t.tab });
+    tab = t.tab;
+  }
+  ctx.tab = tab;
+  await b.attach(tab);
+  const marked = stamp(b);
+  const r = await b.cdp(tab, "Page.navigate", { url: s.url });
+  if (r?.errorText) throw new BooeyError("NAV_FAILED", `${s.url}: ${r.errorText}`);
+  if (s.wait === false) return `tab ${tab}`;
+  const done = await settle(b, tab, marked, { expectNav: true, capMs: WAIT_TIMEOUT_MS });
+  return `tab ${tab} ${receipt(done)}`;
+}
+
+/** `snap`: capture, render, and record which refs the text showed (a fact: the ref projection reads it). */
+export async function snap(ctx: Ctx, s: StepOf<"snap">): Promise<string> {
+  const b = ctx.browser;
+  const tab = tabOf(ctx);
+  await b.attach(tab);
+  const t = b.world.tabs.get(tab);
+  if (!t) throw new BooeyError("UNKNOWN_TAB", `tab ${tab} is gone`);
+  const before = new Map(t.page.docs);
+  const ordinals: Record<string, number> = {};
+  let next = Math.max(0, ...t.ordinals.values()) + 1;
+  const frames: FrameSession[] = [...t.page.sessions].map(([frameId, f]) => {
+    const ordinal = t.ordinals.get(frameId) ?? next++;
+    ordinals[frameId] = ordinal;
+    return { frameId, sessionId: f.session, url: f.url, ordinal };
+  });
+  const input: CaptureInput = await capturePage(b.cdpOf(tab), frames, { ax: s.ax === true });
+  const model = buildPageModel(input);
+  const out = render(model, {
+    ...(s.chars !== undefined ? { budget: s.chars } : {}),
+    ...(s.all ? { all: true } : {}),
+    ...(s.interactive ? { interactive: true } : {}),
+  });
+  const sessionOf = new Map(frames.map((f) => [f.ordinal, f.sessionId]));
+  const refs: RefPin[] = [];
+  for (const i of out.shown) {
+    const n = model.nodes[i];
+    if (!n) continue;
+    // Pinned to the document as it stood before the capture was sent: a
+    // navigation racing the capture leaves the ref stale, never wrong.
+    const loader = before.get(n.frameId) ?? input.loaders?.[n.frameId];
+    if (!loader) continue;
+    refs.push({
+      ref: refOf(n),
+      node: n.node,
+      frameId: n.frameId,
+      loader,
+      session: n.frame === 0 ? null : (sessionOf.get(n.frame) ?? null),
+      fp: fingerprintOf(model, i),
+    });
+  }
+  b.log.append({ k: "frames", tab, loaders: input.loaders ?? {} });
+  b.log.append({ k: "snap", tab, refs, ordinals });
+  return out.text;
+}
+
+/** A ref, through the projection: never shown → UNKNOWN_REF; its document replaced → STALE_REF. */
+export function resolve(b: Browser, tab: TabId, ref: string): ResolvedRef {
+  const t = b.world.tabs.get(tab);
+  const pin = t?.refs.get(ref);
+  if (!t || !pin || !parseRef(ref))
+    throw new BooeyError("UNKNOWN_REF", `${ref}: no snapshot of this tab showed it; snap first`);
+  if (t.page.docs.get(pin.frameId) !== pin.loader)
+    throw new BooeyError(
+      "STALE_REF",
+      `${ref}: its document was replaced (a navigation); snap again`,
+    );
+  return {
+    ref: pin.ref as ResolvedRef["ref"],
+    node: pin.node,
+    session: pin.session,
+    oopif: pin.session ? pin.frameId : null,
+    fp: pin.fp,
+  };
+}
+
+/** `click <ref>`: hit-tested input on the element, then settle; the receipt says what followed. */
+export async function click(ctx: Ctx, s: StepOf<"click">): Promise<string> {
+  const b = ctx.browser;
+  const tab = tabOf(ctx);
+  if (s.ref === undefined)
+    throw new BooeyError(
+      "BAD_SCRIPT",
+      "v5 clicks by ref only so far (--find comes with step references)",
+    );
+  await b.attach(tab);
+  const el = resolve(b, tab, s.ref);
+  const marked = stamp(b);
+  await clickAt(b.cdpOf(tab), el, {
+    waitMs: ACTIONABLE_MS,
+    ...(s.double ? { double: true } : {}),
+    ...(s.right ? { right: true } : {}),
+  });
+  if (s.settle === false) return "dispatched";
+  // The input's answer can beat the navigation request it caused; one round
+  // trip on the tab's session brings it in first (Playwright's inputActionEpilogue).
+  if (!b.world.tabs.get(tab)?.page.dialog) await b.cdp(tab, "Page.enable").catch(() => {});
+  const done = await settle(
+    b,
+    tab,
+    marked,
+    typeof s.settle === "number" ? { capMs: s.settle } : {},
+  );
+  return receipt(done);
+}
+
+/** `wait`: a condition over the log (url, response, idle) or one page-side observer (text, gone). */
+export async function wait(ctx: Ctx, s: StepOf<"wait">): Promise<string> {
+  const b = ctx.browser;
+  const tab = tabOf(ctx);
+  await b.attach(tab);
+  const ms = s.timeout ?? WAIT_TIMEOUT_MS;
+  const c: WaitCond = s.cond;
+  const timeout = (what: string) =>
+    new BooeyError("WAIT_TIMEOUT", `wait ${what}: not within ${ms}ms`);
+  const page = () => b.world.tabs.get(tab)?.page;
+  if ("ms" in c) {
+    await new Promise((r) => setTimeout(r, c.ms));
+    return `waited ${c.ms}ms`;
+  }
+  if ("idle" in c) {
+    const done = await b.log
+      .until(
+        settled(b.world, tab, { seq: b.log.mark(), at: Date.now() }, { ...SETTLE, quietMs: 500 }),
+        ms,
+      )
+      .catch((e) => {
+        throw e instanceof WaitTimeout ? timeout("--idle") : e;
+      });
+    return done.quiet ? "idle" : "busy";
+  }
+  if ("url" in c) {
+    const re = new RegExp(c.url);
+    const url = await b.log
+      .until(() => {
+        const u = page()?.url ?? "";
+        return re.test(u) ? u : undefined;
+      }, ms)
+      .catch((e) => {
+        throw e instanceof WaitTimeout ? timeout(`--url ${c.url}`) : e;
+      });
+    return url;
+  }
+  if ("response" in c) {
+    const re = new RegExp(c.response);
+    const since = ctx.prevMark;
+    const r = await b.log
+      .until(() => {
+        for (const r of page()?.requests.values() ?? [])
+          if (r.started > since && r.ended !== undefined && !r.failed && re.test(r.url)) return r;
+        return undefined;
+      }, ms)
+      .catch((e) => {
+        throw e instanceof WaitTimeout ? timeout(`--response ${c.response}`) : e;
+      });
+    return `${r.status ?? ""} ${r.method} ${r.url}`.trim();
+  }
+  if ("text" in c || "gone" in c) {
+    const want = "text" in c ? c.text : c.gone;
+    const gone = "gone" in c;
+    // One page-side MutationObserver, awaited by one call. Chrome never answers
+    // it once its document is gone, so a main-frame commit starts it over.
+    const deadline = Date.now() + ms;
+    for (;;) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw timeout(gone ? `--gone ${want}` : `--text ${want}`);
+      const commit = page()?.committed ?? 0;
+      const call = b.cdp(tab, "Runtime.evaluate", {
+        expression: textWaitExpr(want, gone, left),
+        awaitPromise: true,
+        returnByValue: true,
+      });
+      const moved = b.log
+        .until(() => ((page()?.committed ?? 0) > commit ? "moved" : undefined), left)
+        .catch(() => "timeout");
+      const what = gone ? `--gone ${want}` : `--text ${want}`;
+      const r = await Promise.race([
+        call.then(
+          (v) => ({ v }),
+          () => ({ v: null }),
+        ),
+        moved,
+      ]);
+      if (typeof r === "string") {
+        if (r === "moved") continue;
+        throw timeout(what);
+      }
+      const value = r.v?.result?.value;
+      if (value === true)
+        return gone ? `${JSON.stringify(want)} gone` : `${JSON.stringify(want)} shown`;
+      if (value === false) throw timeout(what);
+      // Refused ("Execution context was destroyed"): the document is going; wait for the next one.
+      if ((await moved) === "timeout") throw timeout(what);
+    }
+  }
+  throw new BooeyError("BAD_SCRIPT", `wait ${Object.keys(c)[0]} is not in v5 yet`);
+}
+
+export const STEPS = { open, snap, click, wait } as const;
+export type V5Cmd = keyof typeof STEPS;

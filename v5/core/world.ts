@@ -24,8 +24,8 @@ export interface Page {
   /** frameId → loaderId: each frame's current document. */
   docs: Map<string, string>;
   main?: string;
-  /** OOPIF frameId (== targetId) → its flat session. */
-  sessions: Map<string, string>;
+  /** OOPIF frameId (== targetId) → its flat session and URL. */
+  sessions: Map<string, { session: string; url: string }>;
   loading: boolean;
   /** seq and time of the last main-frame load end (or the attach, if it was already loaded). */
   loadEnded: Stamp;
@@ -46,6 +46,8 @@ export interface Tab extends TabInfo {
   attached: boolean;
   page: Page;
   refs: Map<string, RefPin>;
+  /** OOPIF frameId → its ordinal (the n in `f<n>e33`), never reused in this tab. */
+  ordinals: Map<string, number>;
 }
 
 const ZERO: Stamp = { seq: 0, at: 0 };
@@ -75,6 +77,8 @@ export class World {
   tabs = new Map<TabId, Tab>();
   agentWindow: WindowId | null = null;
   linkUp = false;
+  /** Owned before Chrome's tab.created arrived (the answer can come first). */
+  private ownedEarly = new Set<TabId>();
 
   apply(f: Fact & Stamp): void {
     switch (f.k) {
@@ -92,6 +96,7 @@ export class World {
             attached: f.attached.includes(t.tab),
             page: was && f.attached.includes(t.tab) ? was.page : newPage(),
             refs: was?.refs ?? new Map(),
+            ordinals: was?.ordinals ?? new Map(),
           });
         }
         if (this.agentWindow !== null && !this.windows.has(this.agentWindow))
@@ -120,10 +125,11 @@ export class World {
         const { k: _k, seq: _s, at: _a, ...info } = f;
         this.tabs.set(f.tab, {
           ...info,
-          owned: opener?.owned ?? false,
+          owned: (opener?.owned ?? false) || this.ownedEarly.delete(f.tab),
           attached: false,
           page: newPage(),
           refs: new Map(),
+          ordinals: new Map(),
         });
         if (f.active) this.activate(f.tab, f.window);
         return;
@@ -151,6 +157,7 @@ export class World {
         if (f.tab !== undefined) {
           const t = this.tabs.get(f.tab);
           if (t) t.owned = true;
+          else this.ownedEarly.add(f.tab);
         }
         return;
       case "attached": {
@@ -182,6 +189,7 @@ export class World {
         const t = this.tabs.get(f.tab);
         if (!t) return;
         for (const r of f.refs) t.refs.set(r.ref, r);
+        for (const [frame, n] of Object.entries(f.ordinals)) t.ordinals.set(frame, n);
         return;
       }
       case "cdp":
@@ -244,10 +252,15 @@ export class World {
         p.dialog = null;
         return;
       case "Target.attachedToTarget":
-        if (q.targetInfo?.type === "iframe") p.sessions.set(q.targetInfo.targetId, q.sessionId);
+        if (q.targetInfo?.type === "iframe")
+          p.sessions.set(q.targetInfo.targetId, {
+            session: q.sessionId,
+            url: q.targetInfo.url ?? "",
+          });
         return;
       case "Target.detachedFromTarget":
-        for (const [frame, s] of p.sessions) if (s === q.sessionId) p.sessions.delete(frame);
+        for (const [frame, s] of p.sessions)
+          if (s.session === q.sessionId) p.sessions.delete(frame);
         return;
       case "Network.requestWillBeSent": {
         const was = p.requests.get(q.requestId);

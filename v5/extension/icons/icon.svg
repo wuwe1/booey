@@ -1,0 +1,15 @@
+<!-- The extension icon: a browser window, clicked. Edit this, then `npm run icons`
+     writes icon-{16,32,48,128}.png beside it (Chrome takes no SVG icons). -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <rect width="128" height="128" rx="28" fill="#1F2A44"/>
+  <rect x="16" y="22" width="96" height="76" rx="12" fill="#FFFFFF"/>
+  <path d="M16 34 a12 12 0 0 1 12 -12 h72 a12 12 0 0 1 12 12 v6 h-96 Z" fill="#FFC83D"/>
+  <circle cx="29" cy="31" r="4" fill="#1F2A44"/>
+  <circle cx="41" cy="31" r="4" fill="#1F2A44"/>
+  <g stroke="#FF5A5F" stroke-width="6" stroke-linecap="round">
+    <path d="M58 52 l-6 -6"/>
+    <path d="M70 49 v-8"/>
+    <path d="M82 52 l6 -6"/>
+  </g>
+  <path d="M68 58 L68 108 L80 96 L88 114 L97 110 L89 92 L106 92 Z" fill="#1F2A44" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="round"/>
+</svg>

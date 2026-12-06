@@ -95,6 +95,16 @@ export const ERRORS = {
     retriable: false,
     when: "`eval` threw in the page; the message is the exception text",
   },
+  PAUSED: {
+    http: 423,
+    retriable: false,
+    when: "v5: the person paused booey in this browser (popup); nothing runs until they resume it",
+  },
+  STOPPED: {
+    http: 409,
+    retriable: false,
+    when: "v5: the person stopped booey on this tab (popup) while the step ran",
+  },
   INTERNAL: { http: 500, retriable: false, when: "a daemon bug" },
   NAV_FAILED: { http: 502, retriable: true, when: "`goto`: Chrome answered `net::ERR_*`" },
   NO_BROWSER: {
@@ -167,6 +177,7 @@ const BY_KIND: Record<ExtErr["kind"], ErrorCode> = {
   no_session: "CDP_ERROR",
   cdp: "CDP_ERROR",
   chrome: "CDP_ERROR",
+  paused: "PAUSED",
 };
 
 /**
