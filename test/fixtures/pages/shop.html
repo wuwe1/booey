@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Booey Bench Shop</title>
+<title>Booey Test Shop</title>
 <style>
   body { font: 14px system-ui, sans-serif; margin: 0; }
   header { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #ddd; padding: 8px 16px; display: flex; gap: 16px; align-items: center; }
@@ -17,7 +17,7 @@
 </head>
 <body>
 <header>
-  <a href="#top">Booey Bench Shop</a>
+  <a href="#top">Booey Test Shop</a>
   <nav><a href="#products">Products</a> <a href="#orders">Orders</a> <a href="#account">Account</a> <a href="#reviews">Reviews</a></nav>
   <input type="search" placeholder="Search products" aria-label="Search products">
   <span id="cart-count" role="status">Cart (0)</span>
@@ -41,7 +41,7 @@
       <label><input type="checkbox" name="gift"> Gift wrap</label>
       <button type="submit">Save address</button>
     </form>
-    <bench-rating></bench-rating>
+    <shop-rating></shop-rating>
     <iframe id="help-frame" src="frame.html" title="Help center" width="400" height="160"></iframe>
   </section>
 
@@ -96,7 +96,7 @@
   });
 
   customElements.define(
-    "bench-rating",
+    "shop-rating",
     class extends HTMLElement {
       constructor() {
         super();
