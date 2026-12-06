@@ -129,6 +129,51 @@ function daemonPort() {
   return configuredPort;
 }
 
+// ---- toolbar button: the daemon link at a glance ----
+//
+// A grey icon says no daemon is connected; a red "!" says the extension gave up
+// (4000: the daemon speaks another protocol version), which only a reload of
+// this extension undoes. The title says which, and what to do. The greyed PNGs
+// are `npm run icons` output, named icon-off-<size>.png (scripts/gen-icons.mjs).
+
+/** @typedef {"up" | "down" | "stopped"} LinkState */
+
+/** @param {string} name */
+const iconSet = (name) => ({ 16: `icons/${name}-16.png`, 32: `icons/${name}-32.png` });
+
+/**
+ * Shows the link state on the toolbar button. Resolves once Chrome took all
+ * three; rejects when it refused one (a missing icon file, say).
+ * @param {LinkState} state
+ */
+function showLink(state) {
+  const port = daemonPort();
+  const look = {
+    up: { icon: "icon", badge: "", title: `Booey: connected to the daemon on :${port}` },
+    down: {
+      icon: "icon-off",
+      badge: "",
+      title: `Booey: no daemon on :${port}, retrying (any booey command starts one)`,
+    },
+    stopped: {
+      icon: "icon-off",
+      badge: "!",
+      title: "Booey: the daemon speaks another protocol version; reload this extension (booey doctor)",
+    },
+  }[state];
+  return Promise.all([
+    chrome.action.setIcon({ path: iconSet(look.icon) }),
+    chrome.action.setBadgeText({ text: look.badge }),
+    chrome.action.setBadgeBackgroundColor({ color: "#FF5A5F" }),
+    chrome.action.setTitle({ title: look.title }),
+  ]);
+}
+
+/** @param {LinkState} state */
+function setLink(state) {
+  showLink(state).catch((e) => log("toolbar button not updated:", errorText(e)));
+}
+
 function connectDaemon() {
   if (stoppedReconnecting) return;
   if (!portLoaded) {
@@ -144,11 +189,13 @@ function connectDaemon() {
     ws = new WebSocket(url);
   } catch (e) {
     log("ws ctor threw:", errorText(e));
+    setLink("down");
     scheduleReconnect();
     return;
   }
   ws.onopen = () => {
     wsReconnectAttempt = 0;
+    setLink("up");
     log("ws open, sending hello");
     sendHelloToDaemon();
   };
@@ -159,8 +206,10 @@ function connectDaemon() {
     if (ev.code === 4000) {
       log("version mismatch, not reconnecting");
       stoppedReconnecting = true;
+      setLink("stopped");
       return;
     }
+    setLink("down");
     scheduleReconnect();
   };
 }
@@ -637,5 +686,8 @@ function log(...args) {
 }
 
 void ensureHeartbeatDocument();
+// Grey until the link is up. Registered on portReady before connectDaemon's own
+// wait, so it runs first and never paints over an "up" (the title needs the port).
+portReady.then(() => setLink("down"));
 connectDaemon();
 log("background loaded, protocol version", PROTOCOL_VERSION);

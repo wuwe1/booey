@@ -113,7 +113,8 @@ bin/booey           the linked launcher: this checkout's cli/booey.ts with the f
 cli/exit.ts         the CLI's one way out: exit once stdout/stderr flushed
 lint/*.grit         biome GritQL rules (biome.json `overrides`); each message says the fix
 scripts/check-versions.mjs  package/manifest/protocol numbers agree (wire.ts + wire.gen.js); manifest icons
-scripts/gen-icons.mjs  extension/icons/icon.svg → icon-<size>.png for each size the manifest names
+scripts/gen-icons.mjs  extension/icons/icon.svg → icon-<size>.png for each size the manifest names,
+                      and icon-off-<size>.png (greyed) for each toolbar size
 scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail when stale)
 scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
 scripts/ax-diff.mjs  a real tab: refs whose derived name differs from Chrome's (snap --fp vs --ax)
@@ -383,7 +384,9 @@ is optional.
   Keep a backup outside the repo. Never commit or publish it.
 - **`booey doctor`** exists for the typical failure here: you update the daemon,
   you do not reload the extension, the socket closes with `4000`, the extension
-  gives up for good, and the symptom is "nothing happens".
+  gives up for good, and the symptom is "nothing happens". The toolbar button
+  says it too (`showLink` in background.js): grey while no daemon is connected,
+  grey with a red "!" after a `4000`, the title saying what to do.
 - To release: bump both versions, run `npm run check`, tag `v<version>`, and push.
   `.github/workflows/release.yml` builds the GH release. The npm publish is gated
   on the repo variable `NPM_PUBLISH`.
@@ -410,12 +413,14 @@ capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
 `npm run test:e2e` drives real headless Chromium with the repo's extension
-(`PASS=81`). The Chromium is the build of the pinned `playwright-core`
+(`PASS=84`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
 overrides), so the browser moves only when package-lock moves. CI's `e2e` job
 runs it on every push, and dependabot proposes a `playwright-core` bump weekly:
 each bump is a Chrome upgrade checked against what the code holds as measured.
-Last, in a tab of its own, it measures `ANSWERS_DURING_DIALOG` ("dialog probe"): with an alert open, each
+It reads the toolbar button (connected; each of `showLink`'s three looks
+loads its icons, badge and title) and, after everything else, stops the daemon
+and sees the button turn grey. Before that, in a tab of its own, it measures `ANSWERS_DURING_DIALOG` ("dialog probe"): with an alert open, each
 candidate method goes through the extension's session past the `DIALOG_OPEN`
 guard, and the set that answers within 1.5s must equal the table (the failure
 prints the set to paste). It runs /run against the bench shop page served locally: open,
@@ -560,7 +565,9 @@ sessions holds the frame its own setup announced"; answering a CDP refusal with 
 200 `ok:false` fails "422 CDP_ERROR" and the no-`ok:false` sweep; a hand edit
 to `wire.gen.js` fails `gen:check`; dropping `Network.getCookies` from
 `ANSWERS_DURING_DIALOG` and adding `Runtime.evaluate` fails "what Chrome answers
-while an alert is open is ANSWERS_DURING_DIALOG"; a `nameOf` that ignores
+while an alert is open is ANSWERS_DURING_DIALOG"; a missing `icon-off-32.png` fails "each link
+state's icons load"; no `setLink("down")` on a close fails "when the daemon goes
+away, the toolbar button says so"; a `nameOf` that ignores
 `aria-label` fails "contract: derived names equal Chrome's AX names" and lists
 each element with both names; no `Page.enable` barrier in
 `act` fails "a click whose navigation starts 120ms later: navigated →, seen

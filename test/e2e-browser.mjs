@@ -60,6 +60,9 @@ if (!chrome) {
 
 const scratch = mkdtempSync(join(tmpdir(), "booey-e2e-"));
 const daemon = await createDaemon({ port: 0, log: () => {} });
+/** The last check stops the daemon early; the teardown must not close it twice. */
+let stopping;
+const stopDaemon = () => (stopping ??= daemon.close());
 const port = daemon.httpServer.address().port;
 let ctx;
 try {
@@ -306,6 +309,43 @@ try {
   await unclick();
 
   const extWorker = () => ctx.serviceWorkers().find((w) => w.url().endsWith("/background.js"));
+  // The toolbar button shows the daemon link (background.js showLink).
+  const button = () =>
+    extWorker().evaluate(async () => ({
+      title: await chrome.action.getTitle({}),
+      badge: await chrome.action.getBadgeText({}),
+    }));
+  const linked = await button();
+  ok(
+    "the toolbar button says the daemon is connected",
+    /connected to the daemon/.test(linked.title) && linked.badge === "",
+    JSON.stringify(linked),
+  );
+  // Each look: Chrome takes its icon files (setIcon rejects a missing one), badge and title.
+  const looks = await extWorker().evaluate(async () => {
+    const out = {};
+    for (const state of ["stopped", "down", "up"]) {
+      try {
+        await showLink(state);
+        out[state] = {
+          title: await chrome.action.getTitle({}),
+          badge: await chrome.action.getBadgeText({}),
+        };
+      } catch (e) {
+        out[state] = String(e);
+      }
+    }
+    return out;
+  });
+  ok(
+    "...each link state's icons load, with its badge and title",
+    looks.stopped?.badge === "!" &&
+      /reload this extension/.test(looks.stopped.title) &&
+      looks.down?.badge === "" &&
+      /no daemon/.test(looks.down.title) &&
+      /connected to the daemon/.test(looks.up?.title),
+    JSON.stringify(looks),
+  );
   // Chrome says "Another debugger is already attached" when this extension
   // already holds the tab's session. A session the worker does not know about
   // (attached behind its back here) is probed and taken back, not refused.
@@ -939,12 +979,24 @@ try {
       );
       await probeTab.do({ cmd: "close" });
     }
+
+    // Last, since nothing works after it: the daemon goes away, the button turns grey.
+    await stopDaemon();
+    const unlinked = await until(async () => {
+      const s = await button();
+      return /no daemon/.test(s.title) ? s : null;
+    });
+    ok(
+      "when the daemon goes away, the toolbar button says so",
+      unlinked !== null,
+      JSON.stringify(await button()),
+    );
   } finally {
     fixtures.close();
   }
 } finally {
   await ctx?.close().catch(() => {});
-  await daemon.close();
+  await stopDaemon();
   rmSync(scratch, { recursive: true, force: true });
 }
 console.log(`PASS=${PASS} FAIL=${FAIL}`);
