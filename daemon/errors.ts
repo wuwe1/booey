@@ -95,6 +95,11 @@ export const ERRORS = {
     retriable: false,
     when: "`eval` threw in the page; the message is the exception text",
   },
+  EXPECT_FAILED: {
+    http: 422,
+    retriable: false,
+    when: "v5 `expect`: the predicate did not hold (a value at once, a state or an event within its window); the message says what was expected, the window, and the closest thing seen",
+  },
   PAUSED: {
     http: 423,
     retriable: false,

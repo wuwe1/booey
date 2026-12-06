@@ -1,7 +1,7 @@
 // v5 end to end on real headless Chromium: own daemon on a free port, a copy of
-// v5/extension with that port baked in. The first slice: open, snap, click, wait,
-// the fact log, the invariant "leave the person's windows as you found them",
-// and the person's pause.
+// v5/extension with that port baked in: the language on a real page (open,
+// snap, find, the actions, expect, query, a def), the fact log, the invariant
+// "leave the person's windows as you found them", and the person's stop and pause.
 //
 //   node v5/test/e2e.mjs        (npm run test:e2e:v5)
 import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -147,29 +147,73 @@ try {
   const snap = await run("snap", t);
   const ref = (name) => new RegExp(`(e\\d+)[^\\n]*${name}`).exec(snap.body.text)?.[1];
   ok("snap shows the buttons with refs", ref("Add to cart") && ref("Load"), snap.body.text);
-  const add = await run(`click ${ref("Add to cart")}\nwait --text "1 item"`, t);
+  const add = await run(`click ${ref("Add to cart")}\nexpect text "1 item"`, t);
   ok(
-    "click, then wait --text sees its effect",
-    add.status === 200 && /"1 item" shown/.test(add.body.text),
+    "click, then expect text sees its effect",
+    add.status === 200 && /^held/.test(add.body.steps[1]?.result ?? ""),
     add.body.text,
+  );
+  const already = await run('expect text "1 item"', t);
+  ok(
+    "expect says when it held at once (it verified nothing new)",
+    already.body.steps[0]?.result === "held at once",
+    already.body.text,
+  );
+  const missing = await run("expect text nowhere-on-the-page --within 300", t);
+  ok(
+    "a state that does not come within its window is 422 EXPECT_FAILED, saying what and how long",
+    missing.status === 422 &&
+      missing.body.steps[0]?.error?.code === "EXPECT_FAILED" &&
+      /did not appear within 300ms/.test(missing.body.steps[0]?.error?.message ?? ""),
+    missing.body.text,
   );
   const quiet = add.body.steps[0]?.result;
   ok("a click that starts nothing settles quiet", quiet === "quiet", quiet);
 
-  const load = await run(`click ${ref("Load")}\nwait --response /api/3`, t);
+  const load = await run(
+    `click ${ref("Load")}\nexpect response /api\\/3/ status 2xx\nexpect no request /track/\nquery requests /api/`,
+    t,
+  );
   ok(
     "a click that fetches waits for its requests (+3 req)",
     /\+3 req/.test(load.body.steps[0]?.result ?? ""),
     load.body.text,
   );
   ok(
-    "wait --response finds the click's request",
-    /200 GET .*\/api\/3/.test(load.body.steps[1]?.result ?? ""),
+    "expect response finds the click's request, already in the window since the click's mark",
+    /^held at once: 200 GET .*\/api\/3/.test(load.body.steps[1]?.result ?? ""),
+    load.body.text,
+  );
+  ok("expect no request: none in the window", load.body.steps[2]?.ok === true, load.body.text);
+  ok(
+    "query requests lists them as data",
+    ((load.body.steps[3]?.result ?? "").match(/"status": 200/g) ?? []).length >= 3,
     load.body.text,
   );
 
-  const later = await run(`click ${ref("Later")}\nwait --text Thanks!`, t);
-  ok("wait --text for text added 300ms later", later.status === 200, later.body.text);
+  const later = await run(`click ${ref("Later")}\nexpect text Thanks!`, t);
+  ok(
+    "expect text for text added 300ms later waits for it",
+    later.status === 200 && /^held after \d+ms$/.test(later.body.steps[1]?.result ?? ""),
+    later.body.text,
+  );
+  const read = await run(
+    `gettext ${ref("Add to cart")}\nexpect $1 = "Add to cart"\nexpect $1 = "Remove"`,
+    t,
+  );
+  ok(
+    "gettext reads a value; expect on a value is checked once, and a mismatch says what it got",
+    read.body.steps[0]?.result === "Add to cart" &&
+      read.body.steps[1]?.ok &&
+      read.body.steps[2]?.error?.code === "EXPECT_FAILED" &&
+      /got "Add to cart"/.test(read.body.steps[2]?.error?.message ?? ""),
+    read.body.text,
+  );
+  const defd = await run(
+    'def addone\n  click --find "Add to cart"\n  expect text "1 item"\naddone',
+    t,
+  );
+  ok("a def in the script runs as one line", defd.status === 200, defd.body.text);
 
   // ---- a step's result by number: find, then $_ ----
   const byStep = await run('find "Add to cart" --role button\nclick $_', t);
@@ -177,7 +221,7 @@ try {
     "find then click $_: one match, clicked",
     byStep.status === 200 &&
       /^1 match\n/.test(byStep.body.steps[0]?.result ?? "") &&
-      byStep.body.steps[1]?.step === "click $1",
+      byStep.body.steps[1]?.step === "click $_",
     byStep.body.text,
   );
   const sugar = await run('click --find "Add to cart"', t);
@@ -240,7 +284,7 @@ try {
   );
 
   const mark2 = (await api("GET", "/status")).body.browsers[0].head;
-  const spa = await run(`click ${ref("Routed")}\nwait --text routed`, t);
+  const spa = await run(`click ${ref("Routed")}\nexpect text routed`, t);
   ok(
     "a link the page handles itself is left to the page",
     spa.status === 200 && !/opened/.test(spa.body.text),
@@ -289,7 +333,7 @@ try {
     actions.push(r);
     return r;
   };
-  await act('fill --find Email a@b.example\nfind Notes\ntype " there" $_');
+  await act('fill --find Email a@b.example\nfind Notes\ntype $_ " there"');
   ok(
     "fill --find replaces the value; type $_ adds to what is there",
     (await formPage().evaluate(() => [email.value, notes.value].join("|"))) ===
@@ -300,9 +344,10 @@ try {
   ok("select picks the option by its label", (await formPage().evaluate(() => size.value)) === "m");
   const checked = await act("check --find Subscribe\ncheck --find Subscribe");
   ok(
-    "check clicks once; checking again says already checked",
+    "check clicks once; checking again skips the click (--unless)",
     (await formPage().evaluate(() => sub.checked)) &&
-      /already checked$/.test(checked.body.steps[1]?.result ?? ""),
+      /^e\d+ quiet$/.test(checked.body.steps[0]?.result ?? "") &&
+      /skipped pointer \(--unless\)$/.test(checked.body.steps[1]?.result ?? ""),
     checked.body.text,
   );
   await act("uncheck --find Subscribe");
@@ -326,8 +371,11 @@ try {
     / opened .*\/terms behind, in t\d+/.test(enter.body.steps[0]?.result ?? ""),
     enter.body.text,
   );
-  await act("scroll down 500");
-  ok("scroll down 500 scrolls the page", (await formPage().evaluate(() => scrollY)) === 500);
+  await act("scroll down");
+  ok(
+    "scroll down scrolls the page a viewport",
+    (await formPage().evaluate(() => scrollY === innerHeight)) === true,
+  );
   ok(
     "every action succeeded and none needed a repair (the person was not disturbed)",
     actions.every((r) => r.status === 200 && !r.body.steps.some((x) => x.repaired)),
@@ -358,10 +406,12 @@ try {
     `${Date.now() - t0}ms`,
   );
 
-  const bad = await run("goto https://example.com", t);
+  const bad = await run("snap\nfrobnicate e1\nclick $5", t);
   ok(
-    "a command v5 does not have yet is 400 BAD_SCRIPT",
-    bad.status === 400 && /not in v5 yet/.test(bad.body.error),
+    "a script with problems is 400 BAD_SCRIPT, every line's, and nothing runs",
+    bad.status === 400 &&
+      /line 2:1: unknown command frobnicate/.test(bad.body.error) &&
+      /line 3:7: \$5/.test(bad.body.error),
     JSON.stringify(bad.body),
   );
 
@@ -383,7 +433,7 @@ try {
   );
 
   const t1 = Date.now();
-  const waiting = run("wait --text never-there --timeout 8000", t);
+  const waiting = run("expect text never-there --within 8000", t);
   await sleep(500);
   await popup.evaluate(() => {
     const li = [...document.querySelectorAll("#tabs li")].find(
@@ -393,7 +443,7 @@ try {
   });
   const stoppedRun = await waiting;
   ok(
-    "Stop in the popup ends the run's wait at once: 409 STOPPED",
+    "Stop in the popup ends the run's expect at once: 409 STOPPED",
     stoppedRun.status === 409 &&
       stoppedRun.body.steps[0]?.error?.code === "STOPPED" &&
       Date.now() - t1 < 3000,

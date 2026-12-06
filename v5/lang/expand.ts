@@ -516,7 +516,7 @@ function fits(type: ParamType, v: Val): boolean {
     case "rest":
       return v.type === "string" || (v.k === "lit" && v.type === "num") || v.type === "tab";
     case "regex":
-      return v.type === "regex" || v.type === "string";
+      return v.type === "regex" || v.type === "string" || v.type === "tab";
     default:
       return v.type === type;
   }

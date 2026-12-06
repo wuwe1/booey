@@ -96,7 +96,10 @@ async function objectOf(cdp: CdpCall, backendNodeId: number, session?: string): 
   return object.objectId;
 }
 
-/** Run a page function on the element; returns its by-value result. `extra` joins the call's params. */
+/**
+ * Run a page function on the element; returns its by-value result. `extra` joins
+ * the call's params. The function throwing is 422 PAGE_ERROR.
+ */
 export async function callOn(
   cdp: CdpCall,
   el: ResolvedRef,
@@ -123,7 +126,13 @@ export async function callOn(
     },
     s,
   );
+  if (r?.exceptionDetails) throw pageError(r.exceptionDetails);
   return r?.result?.value;
+}
+
+/** A page exception as 422 PAGE_ERROR, with the page's own description. */
+export function pageError(d: { text?: string; exception?: { description?: string } }): BooeyError {
+  return new BooeyError("PAGE_ERROR", d.exception?.description ?? d.text ?? "the page threw");
 }
 
 const area = (q: number[]): number =>
@@ -308,6 +317,40 @@ export async function click(
 ): Promise<void> {
   const p = await actionablePoint(cdp, el, o.waitMs);
   await mouse(cdp, p, { clicks: o.double ? 2 : 1, button: o.right ? "right" : "left" });
+}
+
+/**
+ * One pointer action at the element's centre, after the hit test: `click`
+ * (`count` presses, each with its clickCount), or a single down / move / up.
+ */
+export async function pointer(
+  cdp: CdpCall,
+  el: ResolvedRef,
+  action: "click" | "down" | "move" | "up",
+  o: { waitMs: number; button?: "left" | "right" | "middle"; count?: number },
+): Promise<void> {
+  const p = await actionablePoint(cdp, el, o.waitMs);
+  const button = o.button ?? "left";
+  await cdp("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y });
+  const ev = (type: string, clickCount: number) =>
+    cdp("Input.dispatchMouseEvent", { type, x: p.x, y: p.y, button, clickCount });
+  if (action === "down") await ev("mousePressed", 1);
+  if (action === "up") await ev("mouseReleased", 1);
+  if (action !== "click") return;
+  for (let n = 1; n <= (o.count ?? 1); n++) {
+    await ev("mousePressed", n);
+    await ev("mouseReleased", n);
+  }
+}
+
+/** One full key event per character: capitals with Shift, a newline as Enter, a tab as Tab. */
+export async function typeKeys(cdp: CdpCall, text: string): Promise<void> {
+  for (const c of text) {
+    if (c === "\n") await press(cdp, null, "Enter");
+    else if (c === "\t") await press(cdp, null, "Tab");
+    else if (/^[A-Z]$/.test(c)) await press(cdp, null, `Shift+${c}`);
+    else await press(cdp, null, c);
+  }
 }
 
 export async function hover(cdp: CdpCall, el: ResolvedRef, o: { waitMs: number }): Promise<void> {

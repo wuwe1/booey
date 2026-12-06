@@ -53,7 +53,7 @@ export const KERNEL = {
     summary: "a new tab in the agent window, attached, then navigated; it becomes the current tab",
   },
   tab: {
-    params: [{ name: "which", type: "string" }],
+    params: [{ name: "which", type: "regex" }],
     flags: {},
     result: "tab",
     effect: "read",
@@ -156,7 +156,7 @@ export const KERNEL = {
   query: {
     params: [
       { name: "what", type: ["requests", "tabs", "body", "url", "title", "dialog"] },
-      { name: "arg", type: "string", optional: true },
+      { name: "arg", type: "regex", optional: true },
     ],
     flags: { bodies: "bool", chars: "num" },
     result: "json",
