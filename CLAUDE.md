@@ -85,7 +85,7 @@ daemon/
   ops.ts           the kernel's page and tab work: open, tab, close, activate, capture, snap, find,
                    resolve a ref, settle, receipt, query
   expect.ts        expect: a value once, a state by a page-side observer, an event from the log
-  guard.ts         the new-tab guard: an isolated-world click listener armed for one line
+  guard.ts         the new-tab guard: isolated-world click and submit listeners armed for one line
   browser.ts       Browser: one link, its FactLog and World, attach, cdp (the DIALOG_OPEN guard), leases
   wire.ts          protocol 9: the daemon ↔ extension union, PROTOCOL_VERSION, DEFAULT_PORT,
                    RECONNECT_MAX_MS, matchesFilter, classifyChromeError (copied into the extension)
@@ -154,9 +154,9 @@ docs/SPEC.md        the contract (English); docs/design.md the reasons (Chinese)
   `NOT_INTERACTABLE` naming the cover. Never act on a position or a path. Never
   retry after dispatch.
 - **Don't disturb the person.** Tabs open inactive in an agent window created
-  unfocused. The guard opens a `target=_blank` link behind. After each line,
-  focus changes and activations booey did not ask for are undone, in booey's own
-  windows only. `activate` never takes OS focus. Stop and pause live in the
+  unfocused. The guard opens a `target=_blank` link or GET form behind. After
+  each line, focus changes and activations booey did not ask for are undone, in
+  booey's own windows only. `activate` never takes OS focus. Stop and pause live in the
   extension, next to `chrome.debugger`, so they work when the daemon does not.
 - **The extension decides nothing.** It forwards events through the daemon's
   compiled filter, executes commands, reports tab and window changes as facts,
@@ -235,7 +235,7 @@ install the git tag; `prepare` builds it.
 ## Testing
 
 `npm run check` runs everything below; all of it must be green before you say
-done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=134`, and
+done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=138`, and
 `test:pack` `PASS=18`, each with no failure.
 
 - **Unit, no browser.** `core.test.ts` feeds facts and checks the projection,
@@ -254,7 +254,9 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=134`, and
   `NO_MATCH`; click receipts (quiet, `+N req`, `navigated →` for anchor, form GET
   and POST, `location.href`); every expect kind and its failure text; the
   new-tab guard (a `target=_blank` click and Enter on a focused link open behind,
-  with no focus and no activation; a link the page handles is left alone); a file
+  with no focus and no activation; a link the page handles is left alone; a GET
+  form with target `_blank`, by its button or by Enter in a field, opens its URL
+  behind; a form the page handles is left alone); a file
   input opens no dialog; `STALE_REF`, `UNKNOWN_REF`, an inserted twin, below the
   fold, a covered element; a ref after a detach; a session attached behind the
   worker's back; a service-worker restart that keeps the attachment and its
@@ -275,7 +277,9 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=134`, and
   cancel fails the cancel check. A client that sends no `since` fails "an expect
   in the next call still sees the click's response". A CLI that keeps no mark
   fails the CLI's next-call check; no retry after `DAEMON_RESTARTED` fails the
-  kept-mark check. No wait for the browser's hello fails the new-daemon check.
+  kept-mark check. No wait for the browser's hello fails the new-daemon check. No
+  submit listener in the guard fails the three form checks and "no window took
+  focus".
   The `Page.enable` barrier has no check with teeth on real Chrome yet (issue
   #12). Keep them that way. An assertion that passes under the bug it names is
   worse than none.

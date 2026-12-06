@@ -55,6 +55,18 @@ const PAGES = {
       document.addEventListener('keydown', (e) => { if (e.key === 'x') out('pressed x'); });
     </script>
   </main>`,
+  "/search": `<!doctype html><title>search</title><main>
+    <form action="/results" target=_blank>
+      <label>Query <input name=q></label><input type=hidden name=lang value=en>
+      <input name=action type=hidden value=shadowed>
+      <button>Search</button>
+    </form>
+    <form action="/results" target=_blank onsubmit="event.preventDefault();document.getElementById('out').textContent='handled'">
+      <button>Handled</button>
+    </form>
+    <p id=out>-</p>
+  </main>`,
+  "/results": "<!doctype html><title>results</title><h1>Results</h1>",
   "/next": "<!doctype html><title>next</title><h1>Next</h1>",
   "/terms": "<!doctype html><title>terms</title><h1>Terms</h1>",
   "/twin": `<!doctype html><title>twin</title>
@@ -298,6 +310,44 @@ try {
     agentWin?.tabs.find((x) => x.active)?.url.endsWith("/shop"),
     JSON.stringify(agentWin),
   );
+
+  // ---- a GET form with target=_blank: opened behind like a link ----
+  {
+    const s = (await run(`open ${site}/search`)).body.tab;
+    const front = async () =>
+      (await windows())
+        .find((w) => w.tabs.some((x) => x.url.endsWith("/search")))
+        ?.tabs.find((x) => x.active)?.url;
+    const behind = (r) =>
+      / opened (\S+) behind, in t\d+/.exec(r.body.steps.at(-1)?.result ?? "")?.[1];
+    const before = await front();
+    const clicked = await run("fill --find Query shoes\nclick --find Search --role button", s);
+    ok(
+      "a GET form with target=_blank: the guard opens its URL behind (fields, hidden ones, not the shadowing name)",
+      behind(clicked) === `${site}/results?q=shoes&lang=en&action=shadowed`,
+      clicked.body.text,
+    );
+    ok(
+      "…and nothing needed a repair: the agent window's front tab is the one it was",
+      !clicked.body.steps.some((x) => x.repaired) && (await front()) === before,
+      `${clicked.body.text} front=${await front()} before=${before}`,
+    );
+    const entered = await run("fill --find Query boots\npress Enter", s);
+    ok(
+      "Enter in the form's field (implicit submission) opens behind too",
+      behind(entered) === `${site}/results?q=boots&lang=en&action=shadowed` &&
+        !entered.body.steps.some((x) => x.repaired),
+      entered.body.text,
+    );
+    const handled = await run('click --find Handled\nexpect text "handled"', s);
+    ok(
+      "a form the page handles itself is left alone",
+      handled.status === 200 && !behind({ body: { steps: handled.body.steps.slice(0, 1) } }),
+      handled.body.text,
+    );
+    for (const x of (await api("GET", "/status")).body.browsers[0].tabs)
+      if (/\/(search|results)/.test(x.url)) await run("close", x.handle);
+  }
   const focusFacts = (await facts(mark)).filter(
     (f) => f.k === "window.focused" || f.k === "tab.activated",
   );

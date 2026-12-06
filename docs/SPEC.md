@@ -256,9 +256,13 @@ resolve its element → arm the new-tab guard → mark → dispatch (an open dia
 - **Dialog.** A JS dialog blocks the page. While one is open, a command Chrome
   would not answer (`ANSWERS_DURING_DIALOG` in `daemon/methods.ts`, measured) is
   409 `DIALOG_OPEN`; `accept`, `dismiss` or `answer` close it.
-- **New-tab guard.** A line that can make a click arms an isolated-world
-  listener; a `target=_blank` link the page did not handle itself opens behind,
-  in the agent window, instead of in front.
+- **New-tab guard.** A line that can make a click or a key arms an
+  isolated-world listener. A `target=_blank` link, or a GET form submitted with
+  target `_blank` (the submitter's `formtarget`, `formmethod`, `formaction`
+  first), that the page did not handle itself opens behind, in the agent window,
+  instead of in front. A form's URL is its fields as `FormData(form, submitter)`,
+  UTF-8 urlencoded into the action's query. A POST form is not stopped: the
+  invariant repairs what it opens.
 - **Invariant.** A focus change or a tab activation the line did not ask for is
   undone after it, in booey's own windows only, and reported as `↺`.
 - Input is never retried after it was dispatched.

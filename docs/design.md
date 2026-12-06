@@ -48,19 +48,20 @@ booey 让 agent 驱动一个人**已经登录**的 Chrome，同时不打扰这�
 **由此定下的做法：**
 - **agent 的标签页开在 agent 自己的窗口里**，这个窗口用 `windows.create({focused:false})` 建。页面再开新标签页，最坏也只是把 agent 窗口提到前面，不会换掉人正在看的标签页。
 - **新标签页守卫**（`guard.ts`）：
-  - 它是装在名为 `booey` 的 isolated world 里的一个 click 监听，挂在 window 上，在冒泡阶段触发。页面看不到它，也删不掉它。
+  - 它是装在名为 `booey` 的 isolated world 里的 click 和 submit 监听，挂在 window 上，在冒泡阶段触发。页面看不到它，也删不掉它。
   - 它只在 booey 为某一次输入布置之后才生效，人自己的点击不受影响。
   - 因为在冒泡阶段，页面自己的处理函数先跑。页面已经 `preventDefault` 掉的链接（单页应用的路由）不去动。
   - 只拦 `_blank`。拦下的 URL 交给扩展，用 `tabs.create({active:false})` 开在 agent 窗口里。
   - 会产生 click 事件的动作都要布置守卫，包括在聚焦的链接上按 Enter。
-  - 变异检查：守卫不布置时，e2e 里页面开出的标签页被切到前台，四个断言失败。
+  - **GET 表单**带 `target=_blank` 时也拦：按浏览器的规则算出 URL（提交按钮的 `formaction`、`formmethod`、`formtarget` 优先，字段用 `FormData(form, submitter)`，UTF-8 编码进 action 的 query），同样交给扩展在后台打开。在输入框里按 Enter（隐式提交）也会触发 submit。表单的属性经原型读取，因为名为 `action`、`method` 的字段会遮住它们。
+  - 变异检查：守卫不布置时，e2e 里页面开出的标签页被切到前台，四个断言失败；去掉 submit 监听，表单那三项和"没有窗口拿到焦点"失败。
 - **修复是兜底**：每一步结束后都检查一遍不变量（§5）。
 - **`activate` 只能作用于 agent 窗口里的标签页，没有"抢系统焦点"这个选项。**
 - **文件选择框**：attach 时发出 `Page.setInterceptFileChooserDialog`，原生对话框就不会弹出。
 - **下载气泡不关。** `chrome.downloads.setUiOptions` 作用于整个浏览器，关掉后人自己的下载也看不到了，这本身就是打扰。agent 触发的下载，气泡出现在 agent 窗口里。
 - **还没覆盖的：**
   - `window.open` 拦不了：要拦就得改主世界的 `window.open`，页面看得到，OAuth 这类 popup 也需要 `opener`。
-  - 带 `target=_blank` 的表单提交（#11）。
+  - 带 `target=_blank` 的 **POST** 表单（#11）：新标签页没法像页面那样把它发出去（Origin、SameSite cookie 都会不同），所以放行。
 
   这两种情况只能靠修复。人在别的应用里、Chrome 却被拉到前台，扩展修不了，只能写进回执。
 
