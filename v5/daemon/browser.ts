@@ -1,5 +1,5 @@
 // One browser: its fact log, the world projected from it, and the link to its
-// extension (docs/booey-design.md §17.2). Every message the extension pushes is
+// extension (docs/design.md §4). Every message the extension pushes is
 // appended as a fact; every command goes out through `send`, whose answer comes
 // back here. Policy (what to attach, when to repair) lives in the steps; this
 // file only moves facts and commands.
@@ -59,7 +59,7 @@ class Link {
 /**
  * Sent with every fresh attach, at once, in one round trip. Focus emulation is
  * what keeps a background or minimized agent tab rendering at full speed
- * (measured, §17.6). The frame tree and readyState seed the documents and the
+ * (measured, docs/design.md §2). The frame tree and readyState seed the documents and the
  * load state that no event before the attach could tell.
  */
 const SETUP: CdpCall[] = [

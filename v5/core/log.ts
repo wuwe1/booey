@@ -1,4 +1,4 @@
-// The fact log: one per browser, append-only, every fact numbered (docs/booey-design.md §17.2).
+// The fact log: one per browser, append-only, every fact numbered (docs/design.md §3).
 //
 // Everything the daemon knows about a browser is a fact here or a projection of
 // these facts (world.ts). "What happened since X" is always the same arithmetic:

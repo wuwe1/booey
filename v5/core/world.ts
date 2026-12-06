@@ -1,4 +1,4 @@
-// The projection of one browser's facts (docs/booey-design.md §17.2): windows,
+// The projection of one browser's facts (docs/design.md §3): windows,
 // tabs, focus, what booey owns, and per tab the documents, load state, requests,
 // dialog and refs. `apply` is the only writer. It is deterministic in (state,
 // fact): replaying a recorded log rebuilds the same world, which is how the unit

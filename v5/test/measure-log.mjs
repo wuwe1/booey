@@ -1,4 +1,4 @@
-// How big the fact log gets on request-heavy pages (docs/booey-design.md §17.7).
+// How big the fact log gets on request-heavy pages (docs/design.md §3).
 // Headless Chromium, the v5 daemon in-process; prints bytes per fact kind and the
 // heap the log holds. Not part of any suite.
 //

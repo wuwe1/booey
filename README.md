@@ -40,7 +40,7 @@ L3 *(optional)*: cached actions that heal by element identity
 or one-shot consumer never touches it.
 
 Booey is **not** an agent: no LLM, no agent loop, no action cache. Those belong to
-the caller ([design doc](docs/booey-design.md) §6.3 / §11).
+the caller ([design doc](docs/design.md) §1, §9).
 
 ## Multi-browser
 
@@ -248,7 +248,7 @@ Package entry points:
 - [`docs/SPEC.md`](docs/SPEC.md) — protocol v8: the WS/HTTP contract, the
   concurrency model, event subscriptions, sessions, the page model, actions, and
   the error codes.
-- [`docs/booey-design.md`](docs/booey-design.md) — why it is shaped this way, with
+- [`docs/design.md`](docs/design.md) — why it is shaped this way, with
   the measured numbers behind each choice, and what is deliberately not built
   (Chinese).
 

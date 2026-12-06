@@ -1,4 +1,4 @@
-// The daemon ↔ extension wire of v5 (protocol 9). See docs/booey-design.md §17.
+// The daemon ↔ extension wire of v5 (protocol 9). See docs/design.md §3.
 //
 // What changed from v4 (daemon/wire.ts): the extension reports what Chrome does
 // to tabs and windows as it happens (`chrome` pushes, each one a fact), instead
@@ -22,7 +22,7 @@ export const DEFAULT_PORT = 9225;
 
 /**
  * The chrome.* calls the daemon may make. Nothing here can take focus unless the
- * step asked for it: tabs open inactive, windows open unfocused (measured, §17.6).
+ * step asked for it: tabs open inactive, windows open unfocused (measured, docs/design.md §2).
  */
 export type ChromeCall =
   | { api: "tabs.create"; url: string; window?: number }

@@ -120,7 +120,7 @@ scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail 
 scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
 scripts/ax-diff.mjs  a real tab: refs whose derived name differs from Chrome's (snap --fp vs --ax)
 scripts/measure-focus.mjs  headful, by hand (macOS): agent-tab liveness under focus emulation and
-                      what takes focus; numbers in booey-design.md §17.6, re-run after a Chrome bump
+                      what takes focus; numbers in docs/design.md §2, re-run after a Chrome bump
 tsconfig.extension.json  type-checks background.js (classic SW scripts) against wire.ts
 test/integration.mjs  protocol-level end-to-end harness
 test/client.mjs       drives clients/ts against the daemon
@@ -143,7 +143,7 @@ v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v
   test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e),
                    measure-log.mjs (by hand: the log's bytes per fact kind on request-heavy pages)
 docs/SPEC.md        protocol contract (authoritative)
-docs/booey-design.md  why it is shaped this way + measured numbers (Chinese)
+docs/design.md      why it is shaped this way: principles, measured numbers, sources (Chinese)
 .github/workflows/  ci (checks on push) + release (tag → GH release + ext zip)
 dist/               build output, gitignored, publish only
 ```
@@ -719,12 +719,11 @@ and `Test.dirtyOnSnapshot` push an event for an unattached tab and mid-capture.
   written against. Drift is a real defect.
 - **Two docs, two jobs. Do not merge them and do not duplicate across them.**
   `docs/SPEC.md` is normative and present-tense: what the wire, the endpoints, and
-  the error codes are, in English. `docs/booey-design.md` is the reasoning: why
-  this shape, what was measured (with numbers), what was rejected, and what is
-  left unbuilt, in Chinese. They cover the same features on purpose. When they
-  disagree, SPEC wins and the design doc gets a dated note (修订); do not
-  silently rewrite it, because the superseded reasoning is the useful part.
-- **LLM 推理与动作缓存是调用方的**（设计文档 §6.3 / §11）。daemon 提供快照、按 ref
+  the error codes are, in English. `docs/design.md` is the reasoning: why this
+  shape, with the measured numbers and the sources, in Chinese. Neither keeps a
+  history: when the design changes, rewrite the doc to say what is true now. The
+  superseded reasoning lives in git, not in the doc.
+- **LLM 推理与动作缓存是调用方的**（docs/design.md §1、§9）。daemon 提供快照、按 ref
   执行和指纹（`snap --fp`、动作的 `target`）；愈合在客户端的 `clients/ts/heal.ts`
   （`replay` / `record`），不内置 LLM、不内置 `key → CachedAction[]` 缓存 KV——调用方
   自己存、命中就重放、`needsInference` 时用自己的 LLM 重新推理、`record` 后写回。别把

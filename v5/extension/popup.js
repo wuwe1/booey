@@ -1,5 +1,5 @@
 // @ts-check
-// The v5 popup is for the person whose browser this is (docs/booey-design.md §17.3):
+// The v5 popup is for the person whose browser this is (docs/design.md §2):
 // is booey working here, on which tabs; stop it; pause it; and when something is
 // wrong, the one thing to do about it. Stop and pause go to the background
 // script, which executes them itself, so they work with the daemon gone.

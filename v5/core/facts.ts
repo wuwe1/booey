@@ -1,4 +1,4 @@
-// The facts of one browser (docs/booey-design.md §17.2). Three sources:
+// The facts of one browser (docs/design.md §3). Three sources:
 //   Chrome, through the extension: CDP events, chrome.tabs / chrome.windows events
 //   the link: up (with what the browser holds now) and down
 //   booey itself: what it asked Chrome to do, what a snapshot showed, a step's

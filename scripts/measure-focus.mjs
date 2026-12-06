@@ -1,7 +1,7 @@
 // Headful measurement (macOS): what keeps a background agent tab alive, and what
 // takes focus from the person. Not part of `npm run check`: it opens real windows
 // and switches apps, so a human runs it (`node scripts/measure-focus.mjs`) after a
-// Chrome bump and compares with docs/booey-design.md §17.5.
+// Chrome bump and compares with docs/design.md §2.
 //
 // Raw Chromium (the pinned playwright-core build, none of Playwright's flags) over
 // --remote-debugging-port, which is fine for a measurement. A tiny extension

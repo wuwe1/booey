@@ -1,4 +1,4 @@
-// The v5 daemon: one process, many browsers (docs/booey-design.md §17.2).
+// The v5 daemon: one process, many browsers (docs/design.md §1).
 // Three routes, the same for every caller (agent, CLI, client, the popup):
 //   POST /run                         a script; the transcript
 //   GET  /log?browser=&since=&wait=   the facts themselves, long-polled

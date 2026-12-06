@@ -1,5 +1,5 @@
 // @ts-check
-// booey v5 extension background (docs/booey-design.md §17).
+// booey v5 extension background (docs/design.md §2).
 //
 // The extension decides nothing. It forwards what Chrome does (CDP events the
 // daemon subscribed to, and every tab and window change, each as one fact), it
@@ -248,7 +248,7 @@ const COMMANDS = {
 
 /**
  * The closed list of chrome.* calls. None takes focus: a tab opens inactive, a
- * window unfocused (measured, docs/booey-design.md §17.6). Only `tabs.activate`
+ * window unfocused (measured, docs/design.md §2). Only `tabs.activate`
  * and `windows.focus` change what the person sees, and only a step asks for them.
  * @param {ChromeCall} c
  */

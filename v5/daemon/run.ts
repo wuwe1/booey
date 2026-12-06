@@ -1,6 +1,6 @@
 // POST /run for v5: the v4 grammar (daemon/run/parse.ts) parses and checks the
 // whole script first; then each step runs between a mark and the invariant
-// (docs/booey-design.md §17.2): whatever a step changed in what the person sees,
+// (docs/design.md §5): whatever a step changed in what the person sees,
 // and did not ask for, is put back, and the receipt says so.
 
 import { BooeyError, ERRORS, type ErrorCode } from "../../daemon/errors.ts";

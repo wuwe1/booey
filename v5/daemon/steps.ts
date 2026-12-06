@@ -1,4 +1,4 @@
-// The v5 steps (docs/booey-design.md §17.2).
+// The v5 steps (docs/design.md §5, §6).
 // Each is a composition of the three primitives over one browser: read the
 // world, mark, send, and wait on the log until a query holds. A receipt is the
 // query "what happened since the mark".
@@ -76,7 +76,7 @@ const stamp = (b: Browser): Stamp => ({ seq: b.log.mark(), at: Date.now() });
 /**
  * `open <url>`: a new tab in the agent window (made on first use, unfocused),
  * attached while still blank, then navigated, so every request of the page is
- * seen. Nothing here takes focus (measured, §17.6).
+ * seen. Nothing here takes focus (measured, docs/design.md §2).
  */
 export async function open(ctx: Ctx, s: StepOf<"open">): Promise<string> {
   const b = ctx.browser;

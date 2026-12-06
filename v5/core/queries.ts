@@ -1,4 +1,4 @@
-// Queries over the world since a mark (docs/booey-design.md §17.2): settle after
+// Queries over the world since a mark (docs/design.md §5): settle after
 // an action, and the invariant "leave the person's windows as you found them".
 // Pure functions of (world, mark, facts since the mark): the unit tests drive
 // them with recorded facts, no browser.
@@ -89,7 +89,7 @@ export interface Repair {
  *
  * Window focus is given back only when a Chrome window had it at the mark: when
  * the person was in another app, giving focus to a Chrome window would itself
- * bring Chrome to the front (measured, §17.6), so that is only reported.
+ * bring Chrome to the front (measured, docs/design.md §2), so that is only reported.
  */
 export function repairs(
   world: World,

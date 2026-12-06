@@ -174,7 +174,7 @@ test("settle: a dialog ends it at once and says so", async () => {
 
 test("invariant: a tab the agent's page opened in front of the person's tab is switched back", () => {
   const { log, world } = browser();
-  // The agent's tab sits in the person's window this time (the worst case, §17.6).
+  // The agent's tab sits in the person's window this time (the worst case, docs/design.md §2).
   log.append({ k: "tab.moved", tab: 2, window: 1 });
   log.append({ k: "tab.activated", tab: 1, window: 1 });
   const before = world.view();

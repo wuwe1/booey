@@ -1,4 +1,4 @@
-// The new-tab guard (docs/booey-design.md §17.6): a click booey dispatches on a
+// The new-tab guard (docs/design.md §2): a click booey dispatches on a
 // link that would open a new tab is stopped in the page and opened by the
 // extension instead, in the background of the agent window. Measured: a tab the
 // page opens takes focus (its window's, and often the app's); a tab the
