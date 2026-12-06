@@ -34,6 +34,11 @@ export const LEASE_WAIT_MS = envNum("BOOEY_LEASE_WAIT_MS", 10_000);
  * redial of the extension and a margin: a daemon a caller just started, or one
  * whose browser's worker just restarted, is not refused in the gap.
  */
+/**
+ * How long the daemon lives with no request in flight and no lease (a connected
+ * browser alone does not keep it): the next caller starts it again.
+ */
+export const IDLE_EXIT_MS = envNum("BOOEY_IDLE_EXIT_MS", 30 * 60_000);
 export const BROWSER_WAIT_MS = envNum("BOOEY_BROWSER_WAIT_MS", RECONNECT_MAX_MS + 1_000);
 
 // ---- /run budgets ----

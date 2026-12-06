@@ -11,6 +11,13 @@ booey 让 agent 驱动一个人**已经登录**的 Chrome，同时不打扰这�
 - **用扩展，不用 `--remote-debugging-port`。** 人的浏览器不需要用特殊参数重启，登录状态也不会丢。扩展通过 `chrome.debugger` 说 CDP。
 - **`Runtime.evaluate` 经 `chrome.debugger` 执行，不受页面 CSP 限制。** 改用 `executeScript` 注入的话，页面的 CSP 可以拦下它。
 - **一个本地 daemon 同时管多个浏览器**，按浏览器 id 或 label 寻址。
+- **daemon 的生命周期：调用方拉起，空闲退出，旧代码让位。**
+  - 没有谁"负责"开它：第一个调用方发现端口上没人，就把它拉起来；两个同时拉，只有一个能绑定端口。
+  - 没有请求在跑、也没有租约，满 30 分钟（`BOOEY_IDLE_EXIT_MS`）就退出。只连着浏览器不算在用，否则浏览器开着它就永远不退。
+  - 退出一律先排空：立刻停止监听，让新的 daemon 能绑定端口；手上的请求答完再走。
+  - 调用方每次先比较代码指纹（`core/`、`lang/`、`daemon/` 的哈希和最新修改时间）。`bin/booey` 跑的是工作目录，改了代码，正在跑的 daemon 就是旧的；调用方的代码更新时让它排空退出，再拉起自己的。只认"更新"，两份不同的安装才不会互相踢。
+  - 标签页句柄的计数存在 `/tmp/booey-<port>.handles`，下一个 daemon 接着编号：旧句柄只会是 `UNKNOWN_TAB`，不会指到另一个标签页。
+  - 先例：Browser MCP（最后一个会话离开 10 分钟后退出，新版本让旧 daemon 排空）、dev-browser、agent-browser、browser-use 都是"调用方拉起、空闲退出、版本交接"。由浏览器拉起（native messaging，Claude in Chrome、KeePassXC 的做法）能让 daemon 跟着浏览器走，还能去掉扩展的保活手段，代价是每种浏览器装一份 host 清单、单条消息 1 MB 上限和一次协议改动，留作以后评估。
 - **没有特权调用方。** agent、CLI、`clients/ts` 和扩展的 popup 用的是同一套 HTTP 接口。
 - **代价：** 挂着调试器时，Chrome 会显示"扩展正在调试此浏览器"的黄色横幅，这条横幅隐藏不了。
 

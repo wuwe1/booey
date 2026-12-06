@@ -10,6 +10,7 @@ import { closeSync, existsSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Fact } from "../../core/facts.ts";
+import { type CodeId, codeId } from "../../daemon/code.ts";
 import { ERRORS, type ErrorCode } from "../../daemon/errors.ts";
 import { DEFAULT_PORT } from "../../daemon/wire.ts";
 import { SIGS } from "./sigs.gen.ts";
@@ -325,6 +326,7 @@ export class Booey {
   readonly port: number;
   private readonly o: BooeyOptions;
   private starting: Promise<void> | null = null;
+  private checked: Promise<void> | null = null;
 
   constructor(o: BooeyOptions = {}) {
     this.o = o;
@@ -437,6 +439,10 @@ export class Booey {
     body?: unknown,
     signal?: AbortSignal,
   ): Promise<{ status: number; json: unknown }> {
+    if (this.o.autoStart !== false) {
+      this.checked ??= this.handoff();
+      await this.checked;
+    }
     const call = () =>
       fetch(`http://127.0.0.1:${this.port}${path}`, {
         method,
@@ -478,6 +484,26 @@ export class Booey {
 
   private start(): Promise<void> {
     return startDaemon(this.port);
+  }
+
+  /**
+   * Once per client, before its first request: a daemon that runs older code
+   * than this client (the working tree edited since it started, or an older
+   * install) is asked to drain and end. It stops listening at once, so the
+   * request that follows finds the port free and starts this code. A daemon
+   * with newer code is used as it is.
+   */
+  private async handoff(): Promise<void> {
+    const base = `http://127.0.0.1:${this.port}`;
+    const st = (await fetch(`${base}/status`).then(
+      (r) => r.json(),
+      () => null,
+    )) as { code?: CodeId } | null;
+    if (!st) return;
+    const mine = codeId();
+    if (st.code && (st.code.id === mine.id || st.code.time >= mine.time)) return;
+    await fetch(`${base}/shutdown`, { method: "POST" }).catch(() => {});
+    for (let i = 0; i < 100 && (await answers(this.port)); i++) await sleep(50);
   }
 }
 

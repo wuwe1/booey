@@ -80,8 +80,10 @@ Then load the extension **in each browser** (Chrome needs a person to point at a
 directory): `chrome://extensions` → Developer mode → "Load unpacked" → the
 directory `booey ext path` prints. Set a label in its popup.
 
-- The daemon listens on **9225**. `booey ext prepare --port N` writes a copy of
-  the extension that dials another port.
+- The daemon listens on **9225**. Nobody has to start it: the first call does,
+  it ends after 30 minutes unused, and a call from newer code (an edited
+  checkout) replaces it. `booey ext prepare --port N` writes a copy of the
+  extension that dials another port.
 - The manifest pins a `key`, so the extension ID (and with it each browser's id
   and label in `chrome.storage.local`) stays the same whatever directory you load.
 - The daemon and the extension must speak the same protocol. After an update,

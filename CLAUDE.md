@@ -40,7 +40,7 @@ flake's node, so an edit here is live for every caller at once.
 npm install
 npx playwright-core install chromium   # once per playwright-core bump: the Chromium the tests run
 npm run check                          # THE gate: version:check, gen:check, typecheck, lint, unit, e2e, pack
-npm run test:unit                      # no browser: core, lang, sdk, capture, refs, port, wire-gen
+npm run test:unit                      # no browser: core, lang, sdk, daemon, capture, refs, port, wire-gen
 npm run test:e2e                       # real headless Chromium + this extension + its own daemon on a free port
 npm run test:pack                      # packs the tarball, installs it, drives it from node_modules in Chromium
 npm run gen / npm run gen:check        # write / verify wire.gen.js, SPEC's generated blocks, sigs.gen.ts
@@ -80,7 +80,7 @@ lang/               the language (docs/design.md §6–§8)
   predicate.ts     expect's three kinds (value, state, event)
   args.ts          the caller's `args` as typed literals: values never enter the text
 daemon/
-  server.ts        the four routes + the WS; boot id; pid file once it listens
+  server.ts        the four routes + the WS; boot id; pid file once it listens; idle end, drain
   run.ts           POST /run: compile, leases, cursors; class Run: one envelope per line, transcript
   ops.ts           the kernel's page and tab work: open, tab, close, activate, capture, snap, find,
                    resolve a ref, settle, receipt, query
@@ -91,6 +91,7 @@ daemon/
                    RECONNECT_MAX_MS, matchesFilter, classifyChromeError (copied into the extension)
   methods.ts       CDP_READS and ANSWERS_DURING_DIALOG: the two measured method tables
   config.ts        timeouts, SETTLE, BASE_EVENTS, compileFilter
+  code.ts          codeId(): the hash and newest mtime of core/ lang/ daemon/ (the handoff)
   errors.ts        ERRORS (code → status, retriable, when) + BooeyError; the only status numbers
   page/            capture.ts (one captureSnapshot per renderer → PageModel), render.ts (agent text,
                    find), refs.ts (refs pinned to documents; fingerprints), input.ts (hit test,
@@ -105,7 +106,7 @@ bin/booey           the linked launcher: this checkout's cli/booey.ts with the f
 lint/*.grit         biome GritQL rules; each message says the fix
 scripts/            gen-wire, gen-spec, gen-sdk (each with `--check`), check-versions, gen-icons,
                     ax-diff, measure-focus
-test/               core.test.ts, lang.test.ts, sdk.test.ts (every verb's line against the real
+test/               daemon.test.ts (lifetime: idle, drain, handles, handoff), core.test.ts, lang.test.ts, sdk.test.ts (every verb's line against the real
                     compiler), sdk-types.ts (tsc only: @ts-expect-error on each wrong call),
                     capture.test.ts + refs.test.ts (on recorded Chromium output; snapshot-builder.ts
                     builds snapshots in Chrome's shape), port.test.ts, wire-gen.test.ts, e2e.mjs,
@@ -189,9 +190,16 @@ docs/SPEC.md        the contract (English); docs/design.md the reasons (Chinese)
   `since` with `-t`. A kept mark refused with `DAEMON_RESTARTED` is dropped and
   the call runs again: that refusal comes before any line runs. The daemon keeps
   no "previous call"; a run with no `since` looks from its own start.
-- **The client starts the daemon** when the port refuses the connection
-  (`/tmp/booey-<port>.log`). The daemon writes `/tmp/booey-<port>.pid` only once
-  it listens, so a start that lost a race claims nothing. A run waits for its
+- **The daemon's lifetime.** The client starts it when the port refuses the
+  connection (`/tmp/booey-<port>.log`). It writes `/tmp/booey-<port>.pid` only
+  once it listens, so a start that lost a race claims nothing. It ends after
+  `BOOEY_IDLE_EXIT_MS` with no request in flight and no lease; a connected
+  browser does not count. `/shutdown` and the idle end both drain: stop
+  listening at once, answer what is in flight, then end. Before its first
+  request a client compares `code` in `/status` with its own `codeId()` and
+  replaces a daemon with older code (the working tree edited since it started);
+  never one with newer code. Tab handles continue across daemons
+  (`/tmp/booey-<port>.handles`), so an old handle never names another tab. A run waits for its
   browser's hello up to `BOOEY_BROWSER_WAIT_MS` (one redial: `RECONNECT_MAX_MS`
   + 1s), so the first run on a daemon just started is not `NO_BROWSER`.
 
@@ -235,10 +243,13 @@ install the git tag; `prepare` builds it.
 ## Testing
 
 `npm run check` runs everything below; all of it must be green before you say
-done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=138`, and
+done or commit. Expect `test:unit` with 69 pass, `test:e2e` `PASS=138`, and
 `test:pack` `PASS=18`, each with no failure.
 
-- **Unit, no browser.** `core.test.ts` feeds facts and checks the projection,
+- **Unit, no browser.** `daemon.test.ts` checks the lifetime: an idle daemon
+  ends, a request in flight keeps it and it keeps listening, `/shutdown` drains,
+  handles continue, and a client replaces a daemon with older code but not one
+  with newer (copies of the tree in other processes). `core.test.ts` feeds facts and checks the projection,
   settle and the invariant. `lang.test.ts` checks expansion, hygiene, `--find`,
   the static errors with line and column, `args` (a value stays a value), and
   libs and their no-shadowing. `sdk.test.ts` sends every verb in `sigs.gen.ts`
@@ -279,7 +290,9 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=138`, and
   fails the CLI's next-call check; no retry after `DAEMON_RESTARTED` fails the
   kept-mark check. No wait for the browser's hello fails the new-daemon check. No
   submit listener in the guard fails the three form checks and "no window took
-  focus".
+  focus". In `daemon.test.ts`: no idle timer, a timer a request does not clear, a
+  drain that does not wait, no handoff, and a handoff that ignores which code is
+  newer each fail their test.
   The `Page.enable` barrier has no check with teeth on real Chrome yet (issue
   #12). Keep them that way. An assertion that passes under the bug it names is
   worse than none.
@@ -358,8 +371,9 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=138`, and
   `chrome.alarms` (30s floor; resurrection only).
 - **`windows.create({state: "minimized"})` takes focus** (measured). The agent
   window is created with `focused: false` instead.
-- The daemon's files are per port: `/tmp/booey-<port>.{pid,log,marks.json}`.
-  `booey daemon stop` removes the pid file and the marks.
+- The daemon's files are per port: `/tmp/booey-<port>.{pid,log,marks.json,handles}`.
+  `booey daemon stop` removes the pid file and the marks; `handles` stays, so no
+  handle is reused.
 
 ## Git
 

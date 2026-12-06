@@ -46,7 +46,7 @@
     "build": "rm -rf dist && tsc -p tsconfig.build.json && cp lang/prelude.booey dist/lang/",
     "prepare": "npm run build",
     "test": "npm run test:unit && npm run test:e2e",
-    "test:unit": "node --test test/capture.test.ts test/refs.test.ts test/port.test.ts test/wire-gen.test.ts test/core.test.ts test/lang.test.ts test/sdk.test.ts",
+    "test:unit": "node --test test/capture.test.ts test/refs.test.ts test/port.test.ts test/wire-gen.test.ts test/core.test.ts test/lang.test.ts test/sdk.test.ts test/daemon.test.ts",
     "test:e2e": "node test/e2e.mjs",
     "test:pack": "node test/pack.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.extension.json",

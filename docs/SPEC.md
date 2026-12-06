@@ -27,7 +27,9 @@ routes; there is no privileged consumer.
   caller just started is not refused in the gap before the browser redials.
 - **Tab.** A handle `t<n>` from one daemon-wide counter: unique across browsers,
   alive as long as the tab and the daemon. A handle names its browser, so a run
-  with `tab` needs no `browser`.
+  with `tab` needs no `browser`. The counter continues across daemons on one port
+  (`/tmp/booey-<port>.handles`): a handle from an earlier daemon is 404
+  `UNKNOWN_TAB`, never another tab.
 - **Ref.** `e<n>` names an element a `snap` or `find` showed; `f<k>e<n>` one in
   frame `f<k>` (an out-of-process frame). A ref is a backendNodeId pinned to the
   document that showed it: it works until that frame navigates (409 `STALE_REF`)
@@ -44,7 +46,7 @@ routes; there is no privileged consumer.
 | `POST /run` | compile a script, then run it line by line; the transcript and each line's value |
 | `GET /log?browser=&since=&wait=&limit=` | the facts after a cursor, long-polled |
 | `GET /status` | the browsers, their link, their agent tabs |
-| `POST /shutdown` | stop the daemon |
+| `POST /shutdown` | drain, then end (see Lifetime) |
 | `GET /ext` (WebSocket) | the extension's link |
 
 Every failure is non-2xx with `{error, code, retriable}`. `error` is a sentence;
@@ -133,9 +135,25 @@ on the next fact; it never polls.
 
 ### GET /status
 
-`{version, browsers: [{id, label, up, paused, head, agentWindow, tabs: [{handle, url, title}]}]}`.
-`version` is the protocol. `tabs` lists the tabs booey opened. `head` is the
-browser's log head as a cursor.
+`{version, code: {id, time}, browsers: [{id, label, up, paused, head, agentWindow, tabs: [{handle, url, title}]}]}`.
+`version` is the protocol. `code` identifies the code the daemon runs: a hash
+of `core/`, `lang/` and `daemon/`, and their newest mtime. `tabs` lists the tabs
+booey opened. `head` is the browser's log head as a cursor.
+
+### Lifetime
+
+- A caller starts the daemon when nothing listens on the port (the client and
+  the CLI do it themselves).
+- It ends after `BOOEY_IDLE_EXIT_MS` (30 min) with no request in flight and no
+  lease. A connected browser alone does not keep it; the extension redials the
+  next one.
+- `POST /shutdown` and the idle end both **drain**: the daemon stops listening at
+  once (a new daemon can bind), answers the requests it has, with
+  `Connection: close`, and then ends. Leases end with it.
+- **Handoff.** Before its first request, a client reads `/status`. If the
+  daemon's `code.id` differs from its own and its `code.time` is older (or it
+  has no `code`), the client asks it to drain and starts its own. A daemon with
+  newer code is used as it is, so two installs on one port never take turns.
 
 ## The language
 
@@ -397,8 +415,9 @@ kernel table and the prelude); each call is one `/run` whose values are all
 `args`, carrying the previous call's `mark` as `since`. `batch` runs several lines
 in one run; `hold` takes a lease; every failure is one `BooeyError` with `code`,
 `status` and the run. The client starts the daemon (detached, logging to
-`/tmp/booey-<port>.log`) when nothing listens on the port; the daemon writes
-`/tmp/booey-<port>.pid` once it listens.
+`/tmp/booey-<port>.log`) when nothing listens on the port, and hands off from a
+daemon with older code (see Lifetime); the daemon writes `/tmp/booey-<port>.pid`
+once it listens.
 
 The CLI (`booey`) is the same: `booey run '<script>'` (or `-f file`, or `-`),
 `booey <line>` for one line, `booey daemon start|stop|status`, `booey ext
