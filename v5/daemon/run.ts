@@ -289,7 +289,8 @@ class Run {
     if (type === "void" || v === undefined) return "";
     if (type === "refs") return this.found.get(id)?.text ?? (v as string[]).join(" ");
     if (type === "tab") return this.handle(v as TabId);
-    const s = typeof v === "string" ? v : JSON.stringify(v, null, Array.isArray(v) ? 1 : 0);
+    const flat = typeof v === "string" ? v : JSON.stringify(v);
+    const s = flat.length > 120 && typeof v === "object" ? JSON.stringify(v, null, 1) : flat;
     return s.length > READ_MAX
       ? `${s.slice(0, READ_MAX)}… (${s.length} chars; query or get less)`
       : s;
@@ -344,6 +345,9 @@ class Run {
     if (tab !== null && op.op !== "close") {
       await this.lease(tab);
       this.current = tab;
+      // Attached before any ref resolves: a detach forgets the documents, and
+      // the attach reads them again (a ref of a document still loaded works).
+      if (op.op !== "activate" && op.op !== "query") await b.attach(tab);
     }
     const a = op.args;
     const f = op.flags;
@@ -427,7 +431,10 @@ class Run {
           e.navigates = true;
           e.capMs = WAIT_TIMEOUT_MS;
         }
-        return this.act(op, need(), e, null, (cdp) => cdp(method, params, session));
+        const answer = await this.act(op, need(), e, null, (cdp) => cdp(method, params, session));
+        const failed = (answer as { errorText?: string } | undefined)?.errorText;
+        if (op.navigates && failed) throw new BooeyError("NAV_FAILED", `${method}: ${failed}`);
+        return answer;
       }
       case "query": {
         const arg = a.arg ? this.val(a.arg as Val) : undefined;
@@ -461,22 +468,35 @@ class Run {
     const name = this.str(op.args.fn);
     const src = this.program.fns[name] ?? name;
     const args = ((op.args.args as Val[] | undefined) ?? []).map((v) => this.val(v));
-    const isFn =
-      /^(?:async\s+)?function\b/.test(src) || /^(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>/.test(src);
+    // A function source is a value like any other expression: evaluated, and
+    // if what it gives is a function, called with the arguments (and the element
+    // as this). An expression or an IIFE gives its value.
+    const expr = /^(?:async\s+)?function\b/.test(src) ? `(${src})` : src;
     const el = op.args.el ? this.element(op.args.el, tab, e) : null;
     const perform = async (cdp: CdpCall) => {
       if (el)
-        return input.callOn(cdp, el.at, isFn ? src : `function(){return (${src})}`, args, {
+        return input.callOn(
+          cdp,
+          el.at,
+          `function(...a){const v=(${expr});return typeof v==="function"?v.apply(this,a):v}`,
+          args,
+          { awaitPromise: true },
+        );
+      const ev = async (expression: string) => {
+        const r = await cdp("Runtime.evaluate", {
+          expression,
           awaitPromise: true,
+          returnByValue: true,
         });
-      const expression = isFn ? `(${src})(${args.map((x) => JSON.stringify(x)).join(",")})` : src;
-      const r = await cdp("Runtime.evaluate", {
-        expression,
-        awaitPromise: true,
-        returnByValue: true,
-      });
-      if (r?.exceptionDetails) throw input.pageError(r.exceptionDetails);
-      return r?.result?.value;
+        if (r?.exceptionDetails) throw input.pageError(r.exceptionDetails);
+        return r?.result;
+      };
+      const r = await ev(expr);
+      if (r?.type === "function")
+        return (await ev(`(${expr})(${args.map((x) => JSON.stringify(x)).join(",")})`))?.value;
+      if (args.length)
+        throw new BooeyError("BAD_REQUEST", `call: arguments go to a function; ${name} is not one`);
+      return r?.value;
     };
     const v =
       op.effect === "act"

@@ -4,12 +4,13 @@
 // "leave the person's windows as you found them", and the person's stop and pause.
 //
 //   node v5/test/e2e.mjs        (npm run test:e2e:v5)
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { ANSWERS_DURING_DIALOG } from "../../daemon/sched.ts";
 import { createDaemon } from "../daemon/server.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -52,6 +53,20 @@ const PAGES = {
   </main>`,
   "/next": "<!doctype html><title>next</title><h1>Next</h1>",
   "/terms": "<!doctype html><title>terms</title><h1>Terms</h1>",
+  "/twin": `<!doctype html><title>twin</title>
+    <ul id=list><li><button onclick="this.dataset.clicked=1">Add B</button></li></ul>
+    <button onclick="this.dataset.clicked=1">Under</button>
+    <div style="height:3000px"></div>
+    <button onclick="this.dataset.clicked=1">Deep</button>`,
+  "/nav": `<!doctype html><title>nav</title>
+    <a href="/shop">To the shop</a>
+    <button onclick="alert('hi there');this.textContent='alerted'">Alert</button>
+    <form action="/shop"><button>Form GET</button></form>
+    <form method=post action="/shop"><button>Form POST</button></form>
+    <button onclick="location.href='/shop'">Assign location</button>
+    <button>Plain</button>
+    <input id=q aria-label=Query>
+    <button onclick="Promise.all(['r1','r2','r3'].map(i=>fetch('/api/'+i)))">Fetch</button>`,
 };
 const fixtures = http.createServer((req, res) => {
   if (req.url.startsWith("/api/")) {
@@ -62,13 +77,19 @@ const fixtures = http.createServer((req, res) => {
     return;
   }
   res.setHeader("content-type", "text/html");
-  res.end(PAGES[req.url] ?? "<!doctype html><title>404</title>");
+  const path = new URL(req.url, "http://x").pathname;
+  const bench = ["/shop.html", "/twins.html", "/oopif.html", "/oopif-frame.html"];
+  if (bench.includes(path))
+    return res.end(readFileSync(join(HERE, "../../test/fixtures/bench", path)));
+  if (path === "/aria.html")
+    return res.end(readFileSync(join(HERE, "../../test/fixtures/aria.html")));
+  res.end(PAGES[path] ?? "<!doctype html><title>404</title>");
 });
 await new Promise((r) => fixtures.listen(0, "127.0.0.1", r));
 const site = `http://127.0.0.1:${fixtures.address().port}`;
 
 // ---- daemon + browser ----
-const { http: daemonHttp } = createDaemon();
+const { http: daemonHttp, daemon } = createDaemon();
 await new Promise((r) => daemonHttp.listen(0, "127.0.0.1", r));
 const port = daemonHttp.address().port;
 const scratch = mkdtempSync(join(tmpdir(), "booey-v5-e2e-"));
@@ -381,6 +402,540 @@ try {
     actions.every((r) => r.status === 200 && !r.body.steps.some((x) => x.repaired)),
     actions.map((r) => r.body.text).join("\n"),
   );
+
+  // ---- measured Chrome behaviour, each checked here (docs/design.md §11) ----
+  const refIn = (text, re) => text?.match(re)?.[1];
+  const idOf = (h) => daemon.byHandle(h)?.tab;
+  const until = async (fn, ms = 5000) => {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = await fn().catch(() => null);
+      if (v) return v;
+      if (Date.now() > end) return null;
+      await sleep(50);
+    }
+  };
+  // Playwright, the harness's own CDP client, dismisses every dialog nobody
+  // listens for; a listener that does nothing leaves it to booey.
+  ctx.on("dialog", () => {});
+
+  const tw = await run(`open ${site}/twin\nsnap --all`);
+  const twTab = tw.body.tab;
+  const twText = tw.body.steps[1]?.result ?? "";
+  const twPage = () => ctx.pages().find((p) => p.url().endsWith("/twin"));
+  /** The texts of the buttons clicked since the last call. */
+  const clicked = () =>
+    twPage().evaluate(() =>
+      [...document.querySelectorAll("[data-clicked]")].map((x) => {
+        delete x.dataset.clicked;
+        return x.textContent;
+      }),
+    );
+  const [refB, refDeep, refUnder] = ["Add B", "Deep", "Under"].map((n) =>
+    refIn(twText, new RegExp(`(e\\d+) button "${n}"`)),
+  );
+  ok("snap --all shows every button, below the fold too", refB && refDeep && refUnder, twText);
+
+  const bogus = await run("cdp Bogus.enable", twTab);
+  ok(
+    "a CDP method Chrome refuses is 422 CDP_ERROR, with Chrome's reason parsed out",
+    bogus.status === 422 &&
+      bogus.body.steps[0]?.error?.code === "CDP_ERROR" &&
+      /Bogus\.enable.*wasn't found/.test(bogus.body.steps[0]?.error?.message ?? ""),
+    bogus.body.text,
+  );
+  await run(
+    `eval document.getElementById("list").insertAdjacentHTML("afterbegin", '<li><button onclick="this.dataset.clicked=1">Add B</button></li>')`,
+    twTab,
+  );
+  await run(`click ${refB}`, twTab);
+  const second = await twPage().evaluate(
+    () => document.querySelector("#list li:nth-child(2) button").dataset.clicked,
+  );
+  ok(
+    "an identical twin inserted above: the ref still clicks the original",
+    second === "1" && JSON.stringify(await clicked()) === '["Add B"]',
+  );
+  await run(`click ${refDeep}`, twTab);
+  ok("a button below the fold is scrolled to and clicked", (await clicked())[0] === "Deep");
+  await run(
+    `eval document.body.insertAdjacentHTML("beforeend", '<div id=cover style="position:fixed;inset:0"></div>')`,
+    twTab,
+  );
+  const covered = await run(`click ${refUnder}`, twTab);
+  ok(
+    "a covered element is 409 NOT_INTERACTABLE, naming the cover",
+    covered.status === 409 &&
+      covered.body.steps[0]?.error?.code === "NOT_INTERACTABLE" &&
+      /div#cover/.test(covered.body.steps[0]?.error?.message ?? ""),
+    covered.body.text,
+  );
+  ok("...and is never clicked", (await clicked()).length === 0);
+  await run('eval document.getElementById("cover").remove()', twTab);
+
+  // backendNodeIds outlive a debugger session (measured): after a detach (the
+  // person's pause and resume), the next use attaches again and a ref of the same
+  // document still clicks.
+  await worker().evaluate(() => setPaused(true));
+  await until(async () =>
+    (await facts()).some((f) => f.k === "debugger.detached" && f.tab === idOf(twTab)),
+  );
+  await worker().evaluate(() => setPaused(false));
+  await sleep(200);
+  const reattached = await run(`click ${refB}`, twTab);
+  ok(
+    "after a detach, the next use attaches again and a ref of the same document still clicks",
+    reattached.status === 200 && (await clicked())[0] === "Add B",
+    reattached.body.text,
+  );
+
+  // "Another debugger is already attached" is our own session: one the worker
+  // does not know about (attached behind its back here) is probed and taken back.
+  await worker().evaluate(() => setPaused(true));
+  await sleep(200);
+  await worker().evaluate(() => setPaused(false));
+  await sleep(200);
+  const direct = await worker().evaluate(
+    (id) =>
+      new Promise((r) =>
+        chrome.debugger.attach({ tabId: id }, "1.3", () =>
+          r(chrome.runtime.lastError?.message ?? "ok"),
+        ),
+      ),
+    idOf(twTab),
+  );
+  ok("a session attached behind the worker's back", direct === "ok", direct);
+  const adopted = await run("call document.title --read --as string", twTab);
+  ok(
+    "the next use takes our own session back: no DEBUGGER_BUSY",
+    adopted.status === 200 && adopted.body.steps[0]?.result === "twin",
+    adopted.body.text,
+  );
+
+  // A service worker restart: Chrome keeps the extension's debugger sessions
+  // (measured); the new worker finds them by probing and reports them in hello,
+  // and the daemon keeps the attachment and its refs.
+  await worker().evaluate(() => {
+    globalThis.beforeRestart = true;
+  });
+  const swMark = (await api("GET", "/status")).body.browsers[0].head;
+  const sw = await ctx.newCDPSession(twPage());
+  const versions = new Map();
+  sw.on("ServiceWorker.workerVersionUpdated", (e) => {
+    for (const v of e.versions) versions.set(v.versionId, v);
+  });
+  await sw.send("ServiceWorker.enable");
+  const running = await until(async () =>
+    [...versions.values()].find(
+      (v) => v.scriptURL.endsWith("/background.js") && v.runningStatus === "running",
+    ),
+  );
+  await sw.send("ServiceWorker.stopWorker", { versionId: running.versionId });
+  const relinked = await until(async () => {
+    const since = await facts(swMark);
+    return since.some((f) => f.k === "link.down") && since.some((f) => f.k === "link.up");
+  }, 15000);
+  ok("the restarted worker says hello again", !!relinked);
+  const fresh = await until(() =>
+    worker()
+      .evaluate((id) => [globalThis.beforeRestart === undefined, attachedTabs.has(id)], idOf(twTab))
+      .then((x) => (x[0] ? x : null)),
+  );
+  ok(
+    "the worker really restarted, and found our session again by probing",
+    JSON.stringify(fresh) === "[true,true]",
+    JSON.stringify(fresh),
+  );
+  ok(
+    "...and the daemon kept the attachment",
+    !(await facts(swMark)).some((f) => f.k === "debugger.detached" && f.tab === idOf(twTab)),
+  );
+  const afterSw = await run(`click ${refB}`, twTab);
+  ok(
+    "...and a ref from before the restart still clicks",
+    afterSw.status === 200 && (await clicked())[0] === "Add B",
+    afterSw.body.text,
+  );
+  const reloaded = await run("reload", twTab);
+  ok(
+    "...and its events flow again: reload reports navigated →",
+    /navigated → .*\/twin/.test(reloaded.body.steps[0]?.result ?? ""),
+    reloaded.body.text,
+  );
+
+  // ---- page functions and raw CDP ----
+  const thrown = await run('eval throw new Error("boom")', twTab);
+  ok(
+    "eval that throws is 422 PAGE_ERROR with the exception text",
+    thrown.status === 422 &&
+      thrown.body.steps[0]?.error?.code === "PAGE_ERROR" &&
+      /^\(eval:1\) Error: boom/.test(thrown.body.steps[0].error.message),
+    thrown.body.text,
+  );
+  const rawEval = await run('cdp Runtime.evaluate {"expression":"throw 1"}', twTab);
+  ok(
+    "raw cdp Runtime.evaluate keeps exceptionDetails in a success",
+    rawEval.status === 200 && /exceptionDetails/.test(rawEval.body.steps[0]?.result ?? ""),
+    rawEval.body.text,
+  );
+
+  // ---- settle: the Page.enable barrier brings in a navigation the click requested ----
+  const nav = (await run(`open ${site}/nav`)).body.tab;
+  const navRef = async (name) =>
+    refIn(
+      (await run(`goto ${site}/nav\nsnap`, nav)).body.steps[1]?.result,
+      new RegExp(`(e\\d+) (?:button|link) "${name}"`),
+    );
+  for (const [name, want] of [
+    ["To the shop", /navigated → .*\/shop(,|$)/],
+    ["Form GET", /navigated → .*\/shop\?/],
+    ["Form POST", /navigated → .*\/shop(,|$)/],
+    ["Assign location", /navigated → .*\/shop(,|$)/],
+  ]) {
+    const r = await run(`click ${await navRef(name)}`, nav);
+    ok(
+      `a click on "${name}" reports navigated →`,
+      want.test(r.body.steps[0]?.result ?? ""),
+      r.body.text,
+    );
+  }
+  {
+    const ref = await navRef("Plain");
+    const t0 = Date.now();
+    const r = await run(`click ${ref}`, nav);
+    ok(
+      `a click that requested no navigation pays no 150ms grace (${Date.now() - t0}ms)`,
+      r.body.steps[0]?.result === "quiet" && Date.now() - t0 < 240,
+      r.body.text,
+    );
+  }
+  {
+    const ref = await navRef("Alert");
+    const t0 = Date.now();
+    const r = await run(`click ${ref}\naccept\ngettext ${ref}`, nav);
+    ok(
+      "a click that opens an alert returns at once with the dialog in its receipt",
+      /dialog open \(alert: hi there\)/.test(r.body.steps[0]?.result ?? "") &&
+        Date.now() - t0 < 3000,
+      r.body.text,
+    );
+    ok(
+      "accept answers it, and the page runs on",
+      r.status === 200 && r.body.steps[2]?.result === "alerted",
+      r.body.text,
+    );
+  }
+
+  // ---- expect on a real page: one observer in the page, no polling ----
+  await run(`goto ${site}/nav`, nav);
+  const late = await run(
+    'eval setTimeout(() => document.body.insertAdjacentHTML("beforeend", "<p id=late>late text</p>"), 300), 1\nexpect text "late text"',
+    nav,
+  );
+  ok(
+    "expect text holds when the text appears (300ms later)",
+    /^held after \d+ms$/.test(late.body.steps[1]?.result ?? ""),
+    late.body.text,
+  );
+  const gone = await run(
+    'eval setTimeout(() => document.getElementById("late").remove(), 200), 1\nexpect not text "late text"',
+    nav,
+  );
+  ok(
+    "expect not text holds when it leaves (200ms later)",
+    /^held after/.test(gone.body.steps[1]?.result ?? ""),
+    gone.body.text,
+  );
+  const hidden = await run(
+    'eval document.body.insertAdjacentHTML("beforeend", "<p style=display:none>secret words</p>"), 1\nexpect text "secret words" --within 400',
+    nav,
+  );
+  ok(
+    "hidden text never counts (rendered text): 422 EXPECT_FAILED",
+    hidden.status === 422 && hidden.body.steps[1]?.error?.code === "EXPECT_FAILED",
+    hidden.body.text,
+  );
+  const across = await run(
+    'eval setTimeout(() => { location.href = "/nav" }, 200), 1\nexpect text "To the shop" --within 3000',
+    nav,
+  );
+  ok(
+    "expect text arms again in the next document after a navigation",
+    across.status === 200,
+    across.body.text,
+  );
+  {
+    const ref = await navRef("Plain");
+    const r = await run(
+      `eval (() => { const b = [...document.querySelectorAll("button")].find((x) => x.textContent === "Plain"); b.style.visibility = "hidden"; setTimeout(() => { b.style.visibility = "" }, 250); return 1 })()\nexpect ${ref} visible`,
+      nav,
+    );
+    ok(
+      "expect <ref> visible holds when its element shows again",
+      /^held after/.test(r.body.steps[1]?.result ?? ""),
+      r.body.text,
+    );
+    const v = await run(
+      `eval setTimeout(() => { document.getElementById("q").value = "typed" ; document.getElementById("q").dispatchEvent(new Event("input")) }, 200), 1\nfind Query\nexpect $2 value typed`,
+      nav,
+    );
+    ok(
+      "expect value holds on an input event (no DOM mutation)",
+      /^held after/.test(v.body.steps[2]?.result ?? ""),
+      v.body.text,
+    );
+  }
+
+  // ---- query: requests and bodies ----
+  {
+    const r = await run(
+      `goto ${site}/nav\nfind Fetch\nclick $2\nexpect response /api\\/r3/\nquery requests /api/ --bodies`,
+      nav,
+    );
+    const rows = JSON.parse(r.body.steps[4]?.result ?? "[]");
+    ok(
+      "query requests --bodies: this document's responses with their bodies",
+      rows.filter((x) => /"n":"r\d"/.test(x.body ?? "")).length === 3,
+      r.body.text,
+    );
+    const body = await run(`query body ${rows.at(-1)?.id}`, nav);
+    ok(
+      "query body <id> is that response's body",
+      /"n":"r/.test(body.body.steps[0]?.result ?? ""),
+      body.body.text,
+    );
+    const later = await run(`goto ${site}/nav\nquery requests /api/ --bodies`, nav);
+    const old = JSON.parse(later.body.steps[1]?.result ?? "[]");
+    ok(
+      "...and says so for an earlier document's, whose bodies Chrome dropped",
+      old.length >= 3 && old.slice(0, 3).every((x) => /^\(no body/.test(x.body ?? "")),
+      later.body.text,
+    );
+  }
+
+  // ---- a cross-site frame: its own renderer, its own session ----
+  {
+    const oo = (await run(`open ${site}/oopif.html`)).body.tab;
+    let last = "";
+    const sendRef = await until(async () => {
+      last = (await run("snap", oo)).body.steps[0]?.result ?? "";
+      return refIn(last, /(f\d+e\d+) button "Send feedback"/);
+    });
+    ok("the cross-site frame's button gets a frame ref", !!sendRef, last);
+    const frame = sendRef ? /^(f\d+)/.exec(sendRef)[1] : "f1";
+    const where = await run(
+      `cdp Runtime.evaluate {"expression":"location.href","returnByValue":true} --frame ${frame}`,
+      oo,
+    );
+    ok(
+      "cdp --frame evaluates in the out-of-process frame",
+      where.body.steps[0]?.result?.includes(
+        `localhost:${fixtures.address().port}/oopif-frame.html`,
+      ),
+      where.body.text,
+    );
+    const hit = await run(
+      `click ${sendRef}\ncdp Runtime.evaluate {"expression":"window.clicks","returnByValue":true} --frame ${frame}`,
+      oo,
+    );
+    ok(
+      "...where a frame-ref click landed",
+      /"value":1/.test(hit.body.steps[1]?.result ?? ""),
+      hit.body.text,
+    );
+    await run("close", oo);
+  }
+
+  // ---- names: the daemon's, against Chrome's own AX names on this Chromium ----
+  {
+    const named = (await run(`open ${site}/aria.html`)).body.tab;
+    const misses = [];
+    let compared = 0;
+    const namesOf = (text) =>
+      new Map(
+        [...(text ?? "").matchAll(/^\s*((?:f\d+)?e\d+) (\S+)(?: ("(?:[^"\\]|\\.)*"))?/gm)].map(
+          (m) => [m[1], m[3] ?? ""],
+        ),
+      );
+    for (const path of ["/aria.html", "/shop.html", "/twins.html"]) {
+      const r = await run(`goto ${site}${path}\nsnap --all\nsnap --all --ax`, named);
+      const [ours, ax] = [1, 2].map((i) => namesOf(r.body.steps[i]?.result));
+      ok(
+        `contract: ${path} shows the same refs with and without --ax (${ours.size})`,
+        ours.size > 0 && ours.size === ax.size && [...ours.keys()].every((k) => ax.has(k)),
+        `${ours.size} vs ${ax.size}`,
+      );
+      for (const [ref, name] of ours) {
+        if (!ax.has(ref)) continue;
+        compared++;
+        if (ax.get(ref) !== name) misses.push(`${path} ${ref} ax=${ax.get(ref)} ours=${name}`);
+      }
+    }
+    ok(
+      `contract: derived names equal Chrome's AX names (${compared} refs, ${ctx.browser()?.version() ?? ""})`,
+      compared > 50 && misses.length === 0,
+      `\n    ${misses.join("\n    ")}`,
+    );
+    const found = await run(
+      `goto ${site}/aria.html\nfill --find "Display name" Grace\ncheck --find Weekly --role radio\neval [document.getElementById("name").value, document.querySelectorAll("input[type=radio]")[1].checked]`,
+      named,
+    );
+    ok(
+      "fill --find and check --find act on the one match",
+      found.status === 200 && /^\["Grace",true\]/.test(found.body.steps[3]?.result ?? ""),
+      found.body.text,
+    );
+    const several = await run("click --find Delete --role button", named);
+    ok(
+      "click --find matching two buttons is AMBIGUOUS_MATCH, listing both",
+      several.body.steps[0]?.error?.code === "AMBIGUOUS_MATCH" &&
+        /button "Delete"/.test(several.body.text) &&
+        /button "Delete project"/.test(several.body.text),
+      several.body.text,
+    );
+    await run("close", named);
+  }
+
+  // ---- ANSWERS_DURING_DIALOG, measured, not believed ----
+  // With an alert open, each candidate goes through the extension's own debugger
+  // session (past the daemon's DIALOG_OPEN guard) and answers within PROBE_MS or
+  // not; an error answer counts as an answer. The measured set must equal the
+  // table, so a Chrome that changed fails and prints the table it needs.
+  {
+    const probe = (await run(`open ${site}/nav\nsnap`)).body;
+    const pTab = probe.tab;
+    const pid = idOf(pTab);
+    const alRef = refIn(probe.steps[1]?.result, /(e\d+) button "Alert"/);
+    const pin = (await facts())
+      .filter((f) => f.k === "snap" && f.tab === pid)
+      .flatMap((f) => f.refs)
+      .find((r) => r.ref === alRef);
+    const node = pin?.node;
+    const PROBE_MS = 1500;
+    const send = (method, params) =>
+      worker().evaluate(
+        ([id, m, p, ms]) =>
+          new Promise((res) => {
+            const t = setTimeout(() => res(false), ms);
+            chrome.debugger.sendCommand({ tabId: id }, m, p, () => {
+              clearTimeout(t);
+              void chrome.runtime.lastError;
+              res(true);
+            });
+          }),
+        [pid, method, params, PROBE_MS],
+      );
+    const dialogOpen = async () =>
+      JSON.parse((await run("query dialog", pTab)).body.steps[0]?.result ?? "null");
+    const openAlert = async () => {
+      await run('eval setTimeout(() => alert("probe"), 0), 1', pTab);
+      return !!(await until(dialogOpen));
+    };
+    const closeAlert = async () => {
+      if (await dialogOpen()) await send("Page.handleJavaScriptDialog", { accept: true });
+      await until(async () => !(await dialogOpen()));
+    };
+    const tree = await worker().evaluate(
+      (id) =>
+        new Promise((r) => chrome.debugger.sendCommand({ tabId: id }, "Page.getFrameTree", {}, r)),
+      pid,
+    );
+    const leaveOpen = {
+      "Browser.getVersion": {},
+      "DOM.describeNode": { backendNodeId: node },
+      "DOM.focus": { backendNodeId: node },
+      "DOM.getBoxModel": { backendNodeId: node },
+      "DOM.getContentQuads": { backendNodeId: node },
+      "DOM.getDocument": { depth: 0 },
+      "DOM.getFrameOwner": { frameId: tree?.frameTree?.frame?.id },
+      "DOM.getNodeForLocation": { x: 1, y: 1 },
+      "DOM.resolveNode": { backendNodeId: node },
+      "DOM.scrollIntoViewIfNeeded": { backendNodeId: node },
+      "DOMSnapshot.captureSnapshot": { computedStyles: [] },
+      "Emulation.setFocusEmulationEnabled": { enabled: true },
+      "Input.dispatchKeyEvent": { type: "keyUp", key: "Shift" },
+      "Input.dispatchMouseEvent": { type: "mouseMoved", x: 1, y: 1 },
+      "Input.insertText": { text: "" },
+      "Network.enable": {},
+      "Network.getCookies": {},
+      "Network.getResponseBody": { requestId: "probe" },
+      "Page.bringToFront": {},
+      "Page.captureScreenshot": {},
+      "Page.enable": {},
+      "Page.getFrameTree": {},
+      "Page.getLayoutMetrics": {},
+      "Page.getNavigationHistory": {},
+      "Runtime.evaluate": { expression: "1" },
+      "Runtime.getProperties": { objectId: "probe" },
+      "Runtime.releaseObjectGroup": { objectGroup: "probe" },
+    };
+    const closing = {
+      "Page.handleJavaScriptDialog": async () => ({ accept: true }),
+      "Page.navigate": async () => ({ url: `${site}/nav` }),
+      "Page.reload": async () => ({}),
+      "Page.navigateToHistoryEntry": async () => {
+        const h = await worker().evaluate(
+          (id) =>
+            new Promise((r) =>
+              chrome.debugger.sendCommand({ tabId: id }, "Page.getNavigationHistory", {}, r),
+            ),
+          pid,
+        );
+        return { entryId: h.entries[Math.max(0, h.currentIndex - 1)].id };
+      },
+    };
+    const measured = new Set();
+    const opened = [await openAlert()];
+    const got = await Promise.all(Object.entries(leaveOpen).map(([m, p]) => send(m, p)));
+    for (const [i, m] of Object.keys(leaveOpen).entries()) if (got[i]) measured.add(m);
+    await closeAlert();
+    for (const [m, params] of Object.entries(closing)) {
+      opened.push(await openAlert());
+      if (await send(m, await params())) measured.add(m);
+      await closeAlert();
+    }
+    const probed = new Set([...Object.keys(leaveOpen), ...Object.keys(closing)]);
+    const want = [...measured].sort();
+    ok("dialog probe: every alert opened", opened.every(Boolean), JSON.stringify(opened));
+    ok(
+      "dialog probe: every ANSWERS_DURING_DIALOG entry is probed",
+      [...ANSWERS_DURING_DIALOG].every((m) => probed.has(m)),
+    );
+    ok(
+      "dialog probe: what Chrome answers while an alert is open is ANSWERS_DURING_DIALOG",
+      JSON.stringify(want) === JSON.stringify([...ANSWERS_DURING_DIALOG].sort()),
+      `Chrome ${ctx.browser()?.version() ?? ""} answers: new Set(${JSON.stringify(want)})`,
+    );
+    await run("close", pTab);
+  }
+
+  // ---- the toolbar button: each link state loads its icons, badge and title ----
+  {
+    const looks = await worker().evaluate(async () => {
+      const out = {};
+      for (const state of ["stopped", "down", "up"]) {
+        try {
+          await showLink(state);
+          out[state] = {
+            title: await chrome.action.getTitle({}),
+            badge: await chrome.action.getBadgeText({}),
+          };
+        } catch (e) {
+          out[state] = String(e);
+        }
+      }
+      return out;
+    });
+    ok(
+      "each link state's icons load, with its badge and title",
+      looks.stopped?.badge === "!" &&
+        /reload this extension/.test(looks.stopped.title) &&
+        looks.down?.badge === "" &&
+        /no daemon/.test(looks.down.title) &&
+        /connected to the daemon/.test(looks.up?.title),
+      JSON.stringify(looks),
+    );
+  }
 
   // ---- the log ----
   const all = await facts();

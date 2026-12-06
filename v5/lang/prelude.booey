@@ -93,9 +93,11 @@ def scroll dir:string
 
 def goto url:string
   cdp Page.navigate {"url": $url}
+  expect navigated
 
 def reload
   cdp Page.reload
+  expect navigated
 
 def back
   call historyBack

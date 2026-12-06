@@ -435,7 +435,7 @@ generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=56`, scripts in the new language: open in an agent window
+`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=101`, scripts in the new language: open in an agent window
 that leaves the person's window alone, snap, click receipts, `expect text` (held at once, held
 after N ms, 422 `EXPECT_FAILED` saying what and how long), `expect response` already in the
 window since the click's mark (a window from the expect itself fails it), `expect no request`,
@@ -450,7 +450,18 @@ opened behind by the new-tab guard with no focus or activation fact (a guard tha
 fails four checks: the page's tab comes to the front and the agent window takes focus), a link
 the page handles itself left alone, a file input that opens no dialog, STALE_REF, the fact log and its long-poll, the popup's state and tab list,
 `BAD_SCRIPT` naming every line, its Stop ending a run's expect at once with 409 `STOPPED`, pause →
-423 `PAUSED` and resume).
+423 `PAUSED` and resume; and the measured Chrome behaviours ported from v4: `cdp Bogus.enable` is
+422 `CDP_ERROR` with Chrome's reason, an inserted identical twin leaves its ref on the original,
+a button below the fold, a covered element 409 `NOT_INTERACTABLE` naming the cover, a ref of the
+same document after a detach (resolving before the attach fails it), a session attached behind
+the worker's back taken back, a service-worker restart that keeps the attachment and its refs,
+`PAGE_ERROR` vs raw `cdp`, every way a click navigates reported, a plain click with no 150ms
+grace, an alert ending the click at once and `accept`, `expect` text / not text / hidden /
+across a navigation / `visible` / `value` on an input event, `query requests --bodies` and an
+earlier document's dropped bodies, `cdp --frame` and a frame-ref click in a cross-site frame,
+derived names equal to Chrome's AX names, `--find` on aria.html, `ANSWERS_DURING_DIALOG`
+measured, and the toolbar button's three looks. The `Page.enable` barrier has no check with
+teeth on real Chrome (issue #12).
 Before that it drives real headless Chromium with the repo's extension
 (`PASS=84`). The Chromium is the build of the pinned `playwright-core`
 (devDependency, exact version; `chromium.executablePath()`, `BOOEY_CHROME`
