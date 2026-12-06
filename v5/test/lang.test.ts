@@ -258,6 +258,12 @@ test("an argument bound to a literal works as a flag's value and in a predicate"
   );
 });
 
+test("a rest parameter given one $name takes its value, not its text", () => {
+  const r = withArgs("eval $js", { js: "1 + 2" });
+  assert.ok("program" in r);
+  assert.deepEqual(r.program.units[0]!.ops[0]!.args.fn, { k: "lit", type: "string", v: "1 + 2" });
+});
+
 test("a lib's defs are callable, cannot shadow, and errors name the file", () => {
   const lib = [{ name: "site.booey", text: 'def addb\n  click --find "Add B"\n' }];
   const r = withArgs("addb", {}, lib);

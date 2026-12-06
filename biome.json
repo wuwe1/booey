@@ -11,6 +11,7 @@
       "test/**/*.ts",
       "scripts/**/*.mjs",
       "!node_modules",
+      "!v5/client/sigs.gen.ts",
       "!docs"
     ]
   },

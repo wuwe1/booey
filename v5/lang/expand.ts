@@ -305,7 +305,13 @@ function expandLine(
         if (p.optional) continue;
         throw new ExpandErr(line.src.length + 1, `${cmd} needs <${p.name}>; usage: ${usage}`);
       }
-      bound.set(p.name, lit("string", line.src.slice(t.col - 1).trim()));
+      // The rest of the line as written; a lone `$name` is that value, not its text.
+      bound.set(
+        p.name,
+        pos.length === 1 && t.kind === "param"
+          ? check({ ...p, type: "string" }, tokVal(st, sc, t), t)
+          : lit("string", line.src.slice(t.col - 1).trim()),
+      );
       pos.length = 0;
       continue;
     }

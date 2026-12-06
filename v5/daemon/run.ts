@@ -56,6 +56,8 @@ export interface Line {
   result?: string;
   /** The line's value as data (a find's refs, a tab's handle, a call's JSON). */
   value?: unknown;
+  /** The value's type in the language (refs, tab, string, json, ...): how a client reads it. */
+  type?: string;
   error?: { code: string; message: string };
   repaired?: string[];
 }
@@ -322,7 +324,7 @@ class Run {
           step,
           ok: !error,
           ...(result !== undefined ? { result } : {}),
-          ...(value !== undefined ? { value } : {}),
+          ...(value !== undefined ? { value, type: unit.type } : {}),
           ...(error ? { error } : {}),
           ...(repaired.length ? { repaired } : {}),
         });

@@ -118,6 +118,8 @@ scripts/gen-icons.mjs  extension/icons/icon.svg → icon-<size>.png for each siz
                       and icon-off-<size>.png (greyed) for each toolbar size
 scripts/gen-wire.mjs  daemon/wire.ts → extension/wire.gen.js (`--check`: fail when stale)
 scripts/gen-spec.mjs  COMMAND_SPECS + ERRORS → the two generated blocks of docs/SPEC.md (`--check`)
+scripts/gen-sdk.mjs  v5's kernel table + prelude defs → v5/client/sigs.gen.ts, the verbs' signatures
+                      (`--check`; biome skips the generated file so the check sees what was written)
 scripts/ax-diff.mjs  a real tab: refs whose derived name differs from Chrome's (snap --fp vs --ax)
 scripts/measure-focus.mjs  headful, by hand (macOS): agent-tab liveness under focus emulation and
                       what takes focus; numbers in docs/design.md §2, re-run after a Chrome bump
@@ -146,8 +148,14 @@ v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v
                    expand.ts (hygienic macro expansion + every static check → the IR), ir.ts,
                    args.ts (the caller's `args` as typed literals: values never enter the text),
                    prelude.booey (the verbs, written in the language), prelude.ts
+  client/          the typed SDK (docs/design.md §13): index.ts (booey() → open / tab / run / log;
+                   Tab: one method per verb, typed from sigs.gen.ts, each call one /run carrying the
+                   previous call's mark as `since`; `batch` several lines in one run with Pending values;
+                   `hold` a lease; tagged templates bind every `${}` as an argument), sigs.gen.ts (generated)
   wire.ts          protocol 9 (gen-wire.mjs copies it into extension/wire.gen.js)
-  test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e),
+  test/            core.test.ts (facts only, no browser), sdk.test.ts (every verb's line against the
+                   real compiler), sdk-types.ts (tsc only: `@ts-expect-error` on each wrong call),
+                   e2e.mjs (real Chromium, part of test:e2e),
                    measure-log.mjs (by hand: the log's bytes per fact kind on request-heavy pages)
 docs/SPEC.md        protocol contract (authoritative)
 docs/design.md      why it is shaped this way: principles, measured numbers, sources (Chinese)
@@ -422,7 +430,7 @@ is optional.
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (114, v5's 28 among them, and among
+pure-function unit tests (117, v5's 31 among them, and among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
@@ -436,7 +444,7 @@ generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=118`, scripts in the new language: open in an agent window
+`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=130`, scripts in the new language: open in an agent window
 that leaves the person's window alone, snap, click receipts, `expect text` (held at once, held
 after N ms, 422 `EXPECT_FAILED` saying what and how long), `expect response` already in the
 window since the click's mark (a window from the expect itself fails it), `expect no request`,
@@ -468,7 +476,12 @@ window across calls (and without it the response is not in the window), 409 `DAE
 and `/log`'s `reset` for another process's cursor, a lease held across runs (another caller waits,
 then 409 `TAB_BUSY`; goes once released; 404 `UNKNOWN_LEASE` after; a TTL that ends an unused
 one), and a caller that went away stopping the run at the next line. A lease released at each
-run's end fails the `TAB_BUSY` check; no line-boundary cancel fails the last. The `Page.enable` barrier has no check with
+run's end fails the `TAB_BUSY` check; no line-boundary cancel fails the last. Then the SDK on the
+same daemon: open, `find` as `Ref` objects, a read, a tagged template whose value carries a quote,
+`--find` and a newline, an expect in the next call that still sees the click's response (an SDK
+that sends no `since` fails it), a `batch` handing back named values, `call` with arguments,
+`query`, a `BooeyError` with code, status and run, `hold` keeping another caller out until its
+function ends, and `log()` yielding the next fact. The `Page.enable` barrier has no check with
 teeth on real Chrome (issue #12).
 Before that it drives real headless Chromium with the repo's extension
 (`PASS=84`). The Chromium is the build of the pinned `playwright-core`

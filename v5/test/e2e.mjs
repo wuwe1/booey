@@ -1095,6 +1095,86 @@ try {
     );
   }
 
+  // ---- the typed client (v5/client) on the same daemon ----
+  {
+    const { booey, byText, Ref, BooeyError } = await import("../client/index.ts");
+    const c = booey({ port, autoStart: false });
+    const t = await c.open(`${site}/nav`);
+    ok("sdk: open gives a Tab with its handle", /^t\d+$/.test(t.handle), t.handle);
+    const refs = await t.find("Query");
+    ok(
+      "sdk: find gives Ref objects",
+      refs.length === 1 && refs[0] instanceof Ref && /^e\d+$/.test(refs[0].id),
+      JSON.stringify(refs),
+    );
+    await t.fill(refs[0], "hello");
+    ok("sdk: a read gives its string", (await t.getvalue(byText("Query"))) === "hello");
+    const tricky = 'x" --find Alert\nclick e1';
+    await t.run`fill --find ${"Notes"} ${tricky}`;
+    ok(
+      "sdk: a tagged template binds every ${} as an argument, never as text",
+      (await t.getvalue(byText("Notes"))) === tricky,
+    );
+    await t.click(byText("Fetch"));
+    const held = await t.expect`response ${/api\/r3/}`.catch((e) => e.message);
+    ok(
+      "sdk: an expect in the next call still sees the click's response (since carried)",
+      /^held at once: 200/.test(held),
+      held,
+    );
+    const { v, n } = await t.batch((b) => {
+      const q = b.find("Query");
+      b.fill(q, "batched");
+      return { v: b.getvalue(q), n: b.eval("1 + 2") };
+    });
+    ok(
+      "sdk: a batch hands back its lines' values by name",
+      v === "batched" && n === 3,
+      `${v} ${n}`,
+    );
+    ok(
+      "sdk: call passes its arguments by value",
+      (await t.call("(a, b) => a + b", { args: [2, "3"] })) === "23",
+    );
+    ok("sdk: query url", String(await t.query("url")).endsWith("/nav"));
+    const err = await t.click(byText("Nope")).catch((e) => e);
+    ok(
+      "sdk: a failed line throws one BooeyError with the code, the status and the run",
+      err instanceof BooeyError && err.code === "NO_MATCH" && err.status === 404 && !!err.run,
+      `${err?.code} ${err?.status} ${err?.message}`,
+    );
+
+    // hold: a lease for the length of a function; another caller waits, then TAB_BUSY.
+    const other = booey({ port, autoStart: false });
+    const busy = await t.hold(async (h) => {
+      await h.snap();
+      return (await other.tab(t.handle)).snap().catch((e) => e);
+    });
+    ok(
+      "sdk: hold keeps another caller out (409 TAB_BUSY)",
+      busy instanceof BooeyError && busy.code === "TAB_BUSY",
+      String(busy?.message ?? busy).slice(0, 120),
+    );
+    const after = await (await other.tab(t.handle)).snap().then(
+      () => "ok",
+      (e) => e.code,
+    );
+    ok("sdk: ...and lets go when the function ends", after === "ok", after);
+
+    // log(): the facts, long-polled, from a cursor on.
+    const ac = new AbortController();
+    const { browsers } = await c.status();
+    const seen = (async () => {
+      for await (const f of c.log({ since: browsers[0].head, signal: ac.signal }))
+        if (f.k === "snap") return f;
+    })().catch(() => null);
+    await t.snap();
+    const fact = await Promise.race([seen, sleep(3000).then(() => null)]);
+    ac.abort();
+    ok("sdk: log() yields the next fact as it lands", fact?.k === "snap", JSON.stringify(fact));
+    await t.close();
+  }
+
   // ---- the log ----
   const all = await facts();
   const kinds = new Set(all.map((f) => f.k));
