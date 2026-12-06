@@ -92,7 +92,7 @@ await new Promise((r) => fixtures.listen(0, "127.0.0.1", r));
 const site = `http://127.0.0.1:${fixtures.address().port}`;
 
 // ---- daemon + browser ----
-const { http: daemonHttp, daemon } = createDaemon();
+let { http: daemonHttp, daemon, close: closeDaemon } = createDaemon();
 await new Promise((r) => daemonHttp.listen(0, "127.0.0.1", r));
 const port = daemonHttp.address().port;
 const scratch = mkdtempSync(join(tmpdir(), "booey-e2e-"));
@@ -1310,11 +1310,27 @@ try {
   await sleep(200);
   const resumed = await run("snap", t);
   ok("resumed: the next step attaches again and runs", resumed.status === 200, resumed.body.text);
+
+  // ---- a daemon a caller just started: the browser redials into it ----
+  // The old daemon goes as a process does; the extension backs off (1s, 2s, ...),
+  // so a run that comes the moment the new one listens finds no browser yet.
+  await closeDaemon();
+  await sleep(3_500);
+  ({ http: daemonHttp, daemon, close: closeDaemon } = createDaemon());
+  await new Promise((r) => daemonHttp.listen(port, "127.0.0.1", r));
+  const early = await run(`open ${site}/next`);
+  ok(
+    "a run the moment a new daemon listens waits for the browser's redial, then runs",
+    early.status === 200,
+    early.body.text ?? JSON.stringify(early.body),
+  );
+  const h = early.body.tab;
+  if (h) await run("close", h);
 } catch (e) {
   ok("no exception", false, e instanceof Error ? e.stack : String(e));
 } finally {
   await ctx.close();
-  daemonHttp.close();
+  await closeDaemon();
   fixtures.close();
   rmSync(scratch, { recursive: true, force: true });
 }

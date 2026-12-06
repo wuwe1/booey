@@ -7,6 +7,9 @@ const PROTOCOL_VERSION = 9;
 /** @type {typeof import("../daemon/wire.ts").DEFAULT_PORT} */
 const DEFAULT_PORT = 9225;
 
+/** @type {typeof import("../daemon/wire.ts").RECONNECT_MAX_MS} */
+const RECONNECT_MAX_MS = 5000;
+
 /** @type {typeof import("../daemon/wire.ts").matchesFilter} */
 const matchesFilter = function matchesFilter(f, method) {
   if (f.exact.includes(method)) return true;

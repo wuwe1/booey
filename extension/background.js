@@ -27,8 +27,7 @@
 /** @typedef {import("../core/facts.ts").WindowInfo} WindowInfo */
 
 importScripts("wire.gen.js", "port.js");
-const RECONNECT_BASE_MS = 1_000;
-const RECONNECT_MAX_MS = 5_000;
+const RECONNECT_BASE_MS = 1_000; // RECONNECT_MAX_MS comes from wire.gen.js: the daemon waits that long for a browser
 const WS_BUFFER_LIMIT_BYTES = 4 * 1024 * 1024; // above this, shed CDP events (never answers or chrome facts)
 const KEEPALIVE_ALARM = "booey-keepalive";
 const KEEPALIVE_PERIOD_MIN = 0.5; // Chrome's floor

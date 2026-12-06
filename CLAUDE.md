@@ -88,7 +88,7 @@ daemon/
   guard.ts         the new-tab guard: an isolated-world click listener armed for one line
   browser.ts       Browser: one link, its FactLog and World, attach, cdp (the DIALOG_OPEN guard), leases
   wire.ts          protocol 9: the daemon ↔ extension union, PROTOCOL_VERSION, DEFAULT_PORT,
-                   matchesFilter, classifyChromeError (both copied into the extension)
+                   RECONNECT_MAX_MS, matchesFilter, classifyChromeError (copied into the extension)
   methods.ts       CDP_READS and ANSWERS_DURING_DIALOG: the two measured method tables
   config.ts        timeouts, SETTLE, BASE_EVENTS, compileFilter
   errors.ts        ERRORS (code → status, retriable, when) + BooeyError; the only status numbers
@@ -191,7 +191,9 @@ docs/SPEC.md        the contract (English); docs/design.md the reasons (Chinese)
   no "previous call"; a run with no `since` looks from its own start.
 - **The client starts the daemon** when the port refuses the connection
   (`/tmp/booey-<port>.log`). The daemon writes `/tmp/booey-<port>.pid` only once
-  it listens, so a start that lost a race claims nothing.
+  it listens, so a start that lost a race claims nothing. A run waits for its
+  browser's hello up to `BOOEY_BROWSER_WAIT_MS` (one redial: `RECONNECT_MAX_MS`
+  + 1s), so the first run on a daemon just started is not `NO_BROWSER`.
 
 ## Distribution
 
@@ -233,7 +235,7 @@ install the git tag; `prepare` builds it.
 ## Testing
 
 `npm run check` runs everything below; all of it must be green before you say
-done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=133`, and
+done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=134`, and
 `test:pack` `PASS=18`, each with no failure.
 
 - **Unit, no browser.** `core.test.ts` feeds facts and checks the projection,
@@ -263,7 +265,8 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=133`, and
   the toolbar's looks; the popup (state, Stop → 409 `STOPPED`, pause → 423
   `PAUSED`, resume); the `/run` program interface (args, values, libs, `since`,
   `DAEMON_RESTARTED`, `/log` reset, leases and `TAB_BUSY`, the TTL, a caller that
-  went away); the typed client on the same daemon; and the CLI as separate
+  went away); a run the moment a new daemon listens (it waits for the
+  browser's redial); the typed client on the same daemon; and the CLI as separate
   processes (an expect in the next call sees the previous call's request; a kept
   mark from an earlier daemon is dropped).
 - **Assertions have teeth, checked by mutation.** A guard that never arms fails
@@ -272,9 +275,10 @@ done or commit. Expect `test:unit` with 63 pass, `test:e2e` `PASS=133`, and
   cancel fails the cancel check. A client that sends no `since` fails "an expect
   in the next call still sees the click's response". A CLI that keeps no mark
   fails the CLI's next-call check; no retry after `DAEMON_RESTARTED` fails the
-  kept-mark check. The `Page.enable` barrier has no check with teeth on real
-  Chrome yet (issue #12). Keep them that way. An assertion that passes under the
-  bug it names is worse than none.
+  kept-mark check. No wait for the browser's hello fails the new-daemon check.
+  The `Page.enable` barrier has no check with teeth on real Chrome yet (issue
+  #12). Keep them that way. An assertion that passes under the bug it names is
+  worse than none.
 - The e2e sets `BOOEY_LEASE_WAIT_MS=1500` so `TAB_BUSY` is reachable. Waits in
   tests use `setTimeout` polling or the log, never shell `sleep`.
 - There is no mock browser: a mock agrees only with its own assumptions. A

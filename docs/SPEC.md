@@ -20,7 +20,11 @@ routes; there is no privileged consumer.
 - **Browser.** A persistent random id per Chrome profile (minted in
   `chrome.storage.local` on first run) and a label the person sets in the popup.
   A `/run` names one with `browser` (id or label). With one browser connected it
-  may be left out; with several it is 400 `AMBIGUOUS_BROWSER`.
+  may be left out; with several it is 400 `AMBIGUOUS_BROWSER`. A run whose
+  browser is not connected yet, or not connected now, waits for its hello up to
+  `BOOEY_BROWSER_WAIT_MS` (`RECONNECT_MAX_MS` + 1s: one redial of the
+  extension), then fails 503 `NO_BROWSER` or 404 `UNKNOWN_BROWSER`. A daemon a
+  caller just started is not refused in the gap before the browser redials.
 - **Tab.** A handle `t<n>` from one daemon-wide counter: unique across browsers,
   alive as long as the tab and the daemon. A handle names its browser, so a run
   with `tab` needs no `browser`.
@@ -316,7 +320,7 @@ Network request events, Target.
 | `AMBIGUOUS_TAB` | 400 |  | `tab /re/` matched several tabs |
 | `AMBIGUOUS_MATCH` | 400 |  | an action's `--find`, or a `$N` that names a `find`, matched several elements; the message lists them with their refs (now usable) |
 | `NOT_FOUND` | 404 |  | an unknown route; `cdp --frame` of a frame not in the tab now |
-| `UNKNOWN_BROWSER` | 404 |  | the selector matched no browser |
+| `UNKNOWN_BROWSER` | 404 |  | the selector matched no browser within BOOEY_BROWSER_WAIT_MS |
 | `UNKNOWN_TAB` | 404 |  | no tab with that handle, it closed, or it is in another browser; `tab /re/` matched none |
 | `UNKNOWN_REF` | 404 |  | a malformed ref, or one no snapshot or find of this tab showed |
 | `NO_MATCH` | 404 | ✓ | an action's `--find`, or a `$N` that names a `find`, matched no visible interactive element (it may not be rendered yet) |
@@ -336,7 +340,7 @@ Network request events, Target.
 | `STOPPED` | 409 |  | the person stopped booey on this tab (popup) while the step ran |
 | `INTERNAL` | 500 |  | a daemon bug |
 | `NAV_FAILED` | 502 | ✓ | a navigation (`open`, `goto`, a raw `Page.navigate`) answered `net::ERR_*` |
-| `NO_BROWSER` | 503 | ✓ | no browser is connected (the message says to load the extension) |
+| `NO_BROWSER` | 503 | ✓ | no browser connected within BOOEY_BROWSER_WAIT_MS (the message says to load the extension) |
 | `EXT_DISCONNECTED` | 503 | ✓ | the browser's link is down, mid-command or while it reconnects |
 | `TIMEOUT` | 504 | ✓ | a command to the extension got no answer within `BOOEY_CMD_TIMEOUT_MS` |
 <!-- END GENERATED: errors -->
@@ -376,7 +380,8 @@ change; `{type: "paused", paused}`; `{type: "pong"}`.
 Chrome's error text is read once, in the extension (`classifyChromeError`):
 `no_tab`, `not_attached`, `debugger_busy`, `no_session`, `cdp` (with Chrome's
 code), `chrome`, `paused`. The daemon maps kinds to codes and never reads the
-text. The extension redials with a backoff from 1s to 5s.
+text. The extension redials with a backoff from 1s to `RECONNECT_MAX_MS` (5s,
+in `wire.ts`).
 
 ## Clients
 

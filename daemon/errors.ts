@@ -38,7 +38,11 @@ export const ERRORS = {
     retriable: false,
     when: "an unknown route; `cdp --frame` of a frame not in the tab now",
   },
-  UNKNOWN_BROWSER: { http: 404, retriable: false, when: "the selector matched no browser" },
+  UNKNOWN_BROWSER: {
+    http: 404,
+    retriable: false,
+    when: "the selector matched no browser within BOOEY_BROWSER_WAIT_MS",
+  },
   UNKNOWN_TAB: {
     http: 404,
     retriable: false,
@@ -133,7 +137,7 @@ export const ERRORS = {
   NO_BROWSER: {
     http: 503,
     retriable: true,
-    when: "no browser is connected (the message says to load the extension)",
+    when: "no browser connected within BOOEY_BROWSER_WAIT_MS (the message says to load the extension)",
   },
   EXT_DISCONNECTED: {
     http: 503,

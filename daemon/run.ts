@@ -13,7 +13,7 @@ import { argVals } from "../lang/args.ts";
 import type { Op, Program, Unit, Val } from "../lang/ir.ts";
 import { compileScript } from "../lang/prelude.ts";
 import type { Browser } from "./browser.ts";
-import { ACTIONABLE_MS, READ_MAX, WAIT_TIMEOUT_MS } from "./config.ts";
+import { ACTIONABLE_MS, BROWSER_WAIT_MS, READ_MAX, WAIT_TIMEOUT_MS } from "./config.ts";
 import { BooeyError, ERRORS, type ErrorCode } from "./errors.ts";
 import { expect } from "./expect.ts";
 import * as ops from "./ops.ts";
@@ -29,6 +29,8 @@ export interface Daemon {
   handleOf(b: Browser, tab: TabId): string;
   byHandle(h: string): { browser: Browser; tab: TabId } | undefined;
   nextRun(): number;
+  /** Resolves true on the next browser's hello, false once `signal` aborts. */
+  nextHello(signal: AbortSignal): Promise<boolean>;
 }
 
 export interface RunBody {
@@ -107,23 +109,51 @@ function touch(d: Daemon, l: Lease): void {
 /** How long an input may take to be answered before a dialog it opened counts as its end. */
 const ACT_MS = 60_000;
 
-function pickBrowser(d: Daemon, sel: string | undefined): Browser {
+/** The browser `sel` names (or the only one), null while none matches. */
+function pickBrowser(d: Daemon, sel: string | undefined): Browser | null {
   const all = [...d.browsers.values()];
-  if (sel !== undefined) {
-    const hit = all.filter((b) => b.id === sel || b.label === sel);
-    if (hit.length === 1 && hit[0]) return hit[0];
+  const hit = sel === undefined ? all : all.filter((b) => b.id === sel || b.label === sel);
+  if (hit.length > 1)
     throw new BooeyError(
-      hit.length ? "AMBIGUOUS_BROWSER" : "UNKNOWN_BROWSER",
-      `browser ${sel}: ${hit.length} match`,
+      "AMBIGUOUS_BROWSER",
+      sel === undefined
+        ? `${all.length} browsers are connected: pass -b <id|label>`
+        : `browser ${sel}: ${hit.length} match`,
     );
+  return hit[0] ?? null;
+}
+
+/**
+ * The picked browser once its link is up. A browser that is not here yet, or
+ * not connected now, gets one redial of the extension (BROWSER_WAIT_MS), woken
+ * by each hello: a daemon a caller just started is not refused in the gap. After
+ * that a known browser is returned anyway (its commands fail EXT_DISCONNECTED).
+ */
+async function reachBrowser(
+  d: Daemon,
+  pick: () => Browser | null,
+  sel: string | undefined,
+  signal?: AbortSignal,
+): Promise<Browser> {
+  const budget = AbortSignal.timeout(BROWSER_WAIT_MS);
+  const until = signal ? AbortSignal.any([budget, signal]) : budget;
+  for (;;) {
+    const b = pick();
+    if (b && (b.up || until.aborted)) return b;
+    if (until.aborted || !(await d.nextHello(until))) {
+      const late = pick();
+      if (late) return late;
+      throw sel === undefined
+        ? new BooeyError(
+            "NO_BROWSER",
+            `no browser connected within ${BROWSER_WAIT_MS}ms: load extension/ (booey ext path)`,
+          )
+        : new BooeyError(
+            "UNKNOWN_BROWSER",
+            `browser ${sel}: none connected within ${BROWSER_WAIT_MS}ms`,
+          );
+    }
   }
-  if (all.length === 1 && all[0]) return all[0];
-  if (all.length === 0)
-    throw new BooeyError("NO_BROWSER", "no browser is connected: load extension/ (booey ext path)");
-  throw new BooeyError(
-    "AMBIGUOUS_BROWSER",
-    `${all.length} browsers are connected: pass -b <id|label>`,
-  );
 }
 
 const badScript = (errors: { line: number; col: number; message: string }[]) =>
@@ -164,9 +194,17 @@ export async function run(
   if (body.tab !== undefined) {
     const h = d.byHandle(body.tab);
     if (!h) throw new BooeyError("UNKNOWN_TAB", `${body.tab}: no such tab`);
-    browser = h.browser;
+    browser = await reachBrowser(d, () => h.browser, h.browser.label || h.browser.id, signal);
     start = h.tab;
-  } else browser = lease?.b ?? pickBrowser(d, body.browser);
+  } else {
+    const fixed = lease?.b;
+    browser = await reachBrowser(
+      d,
+      () => fixed ?? pickBrowser(d, body.browser),
+      body.browser,
+      signal,
+    );
+  }
   if (lease && lease.b !== browser)
     throw new BooeyError("BAD_REQUEST", "that lease holds tabs of another browser");
 

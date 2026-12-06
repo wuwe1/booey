@@ -1,7 +1,7 @@
 // The daemon's constants. The wire's (PROTOCOL_VERSION, DEFAULT_PORT) live in
 // wire.ts; the CDP method tables in methods.ts.
 
-import type { WireFilter } from "./wire.ts";
+import { RECONNECT_MAX_MS, type WireFilter } from "./wire.ts";
 
 /**
  * Parse a positive-finite number from the environment, falling back
@@ -29,6 +29,12 @@ export const HEARTBEAT_MS = 25_000; // daemon→ext ping cadence (keeps MV3 SW a
 export const ACTIONABLE_MS = envNum("BOOEY_ACTIONABLE_MS", 2_000);
 /** How long another caller's run waits for a tab a run or a lease holds, then TAB_BUSY. */
 export const LEASE_WAIT_MS = envNum("BOOEY_LEASE_WAIT_MS", 10_000);
+/**
+ * How long a run waits for its browser to (re)connect, then NO_BROWSER. One
+ * redial of the extension and a margin: a daemon a caller just started, or one
+ * whose browser's worker just restarted, is not refused in the gap.
+ */
+export const BROWSER_WAIT_MS = envNum("BOOEY_BROWSER_WAIT_MS", RECONNECT_MAX_MS + 1_000);
 
 // ---- /run budgets ----
 

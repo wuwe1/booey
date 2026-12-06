@@ -15,7 +15,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TARGETS = [
   { wire, src: "daemon/wire.ts", out: "extension/wire.gen.js", from: "../daemon/wire.ts" },
 ];
-const CONSTANTS = ["PROTOCOL_VERSION", "DEFAULT_PORT"];
+const CONSTANTS = ["PROTOCOL_VERSION", "DEFAULT_PORT", "RECONNECT_MAX_MS"];
 const FUNCTIONS = ["matchesFilter", "classifyChromeError"];
 
 function tidy(src) {

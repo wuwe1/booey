@@ -18,12 +18,18 @@ import { BooeyError, ERRORS } from "./errors.ts";
 import { type Daemon, type Lease, type RunBody, run } from "./run.ts";
 import { DEFAULT_PORT, type ExtMsg, type Hello, PROTOCOL_VERSION } from "./wire.ts";
 
-export function createDaemon(): { daemon: Daemon; http: ReturnType<typeof createServer> } {
+export function createDaemon(): {
+  daemon: Daemon;
+  http: ReturnType<typeof createServer>;
+  /** Drop every browser's link and stop listening: as a process that ends. */
+  close(): Promise<void>;
+} {
   const browsers = new Map<string, Browser>();
   const handles = new Map<string, { browser: Browser; tab: TabId }>();
   const byTab = new Map<Browser, Map<TabId, string>>();
   let handleN = 0;
   let runN = 0;
+  const hellos = new Set<() => void>();
   const boot = randomUUID().slice(0, 8);
   const daemon: Daemon = {
     boot,
@@ -45,6 +51,19 @@ export function createDaemon(): { daemon: Daemon; http: ReturnType<typeof create
     },
     byHandle: (h) => handles.get(h),
     nextRun: () => ++runN,
+    nextHello: (signal) =>
+      new Promise((done) => {
+        if (signal.aborted) return done(false);
+        const end = (v: boolean) => () => {
+          hellos.delete(arrived);
+          signal.removeEventListener("abort", gone);
+          done(v);
+        };
+        const arrived = end(true);
+        const gone = end(false);
+        hellos.add(arrived);
+        signal.addEventListener("abort", gone, { once: true });
+      }),
   };
 
   const http = createServer((req, res) => {
@@ -143,9 +162,15 @@ export function createDaemon(): { daemon: Daemon; http: ReturnType<typeof create
       }
       browser = b;
       b.connect(ws, h);
+      for (const wake of [...hellos]) wake();
     }
   });
-  return { daemon, http };
+  const close = () =>
+    new Promise<void>((done) => {
+      for (const c of wss.clients) c.terminate();
+      http.close(() => done());
+    });
+  return { daemon, http, close };
 }
 
 function bodyOf(req: IncomingMessage): Promise<unknown> {

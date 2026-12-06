@@ -17,6 +17,8 @@ import type { TabInfo, WindowInfo } from "../core/facts.ts";
 
 export const PROTOCOL_VERSION = 9;
 export const DEFAULT_PORT = 9225;
+/** The extension redials a lost daemon at least this often (backoff from 1s). */
+export const RECONNECT_MAX_MS = 5_000;
 
 export type SessionId = string;
 
