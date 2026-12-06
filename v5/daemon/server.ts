@@ -1,12 +1,13 @@
 // The v5 daemon: one process, many browsers (docs/design.md §1).
 // Three routes, the same for every caller (agent, CLI, client, the popup):
-//   POST /run                         a script; the transcript
-//   GET  /log?browser=&since=&wait=   the facts themselves, long-polled
+//   POST /run                         a script (args, lib, since, lease); the transcript and values
+//   GET  /log?browser=&since=&wait=   the facts themselves, long-polled; cursors are boot.seq
 //   GET  /status                      a projection: browsers, their link, their tabs
 // plus POST /shutdown, and the extension's WS at /ext.
 //
 //   node v5/daemon/server.ts [port]
 
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { type WebSocket, WebSocketServer } from "ws";
 import { HEARTBEAT_MS } from "../../daemon/config.ts";
@@ -14,7 +15,7 @@ import { BooeyError, ERRORS } from "../../daemon/errors.ts";
 import type { TabId } from "../core/facts.ts";
 import { DEFAULT_PORT, type ExtMsg, type Hello, PROTOCOL_VERSION } from "../wire.ts";
 import { Browser } from "./browser.ts";
-import { type Daemon, type RunBody, run } from "./run.ts";
+import { type Daemon, type Lease, type RunBody, run } from "./run.ts";
 
 export function createDaemon(): { daemon: Daemon; http: ReturnType<typeof createServer> } {
   const browsers = new Map<string, Browser>();
@@ -22,8 +23,11 @@ export function createDaemon(): { daemon: Daemon; http: ReturnType<typeof create
   const byTab = new Map<Browser, Map<TabId, string>>();
   let handleN = 0;
   let runN = 0;
+  const boot = randomUUID().slice(0, 8);
   const daemon: Daemon = {
+    boot,
     browsers,
+    leases: new Map<string, Lease>(),
     handleOf(b, tab) {
       let m = byTab.get(b);
       if (!m) {
@@ -59,17 +63,26 @@ export function createDaemon(): { daemon: Daemon; http: ReturnType<typeof create
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://x");
     if (req.method === "POST" && url.pathname === "/run") {
-      const { status, reply } = await run(daemon, (await bodyOf(req)) as RunBody);
+      // The caller going away stops the run at its next line boundary.
+      const gone = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) gone.abort();
+      });
+      const { status, reply } = await run(daemon, (await bodyOf(req)) as RunBody, gone.signal);
       return json(res, status, reply);
     }
     if (req.method === "GET" && url.pathname === "/log") {
       const sel = url.searchParams.get("browser");
       const b = [...browsers.values()].find((x) => sel === null || x.id === sel || x.label === sel);
       if (!b) throw new BooeyError("NO_BROWSER", "no such browser");
-      const since = Number(url.searchParams.get("since") ?? 0);
+      // A cursor is boot.seq; one from another process reads from the start, reset.
+      const cur = /^([\w-]+)\.(\d+)$/.exec(url.searchParams.get("since") ?? "");
+      const reset = !!cur && cur[1] !== boot;
+      const since = cur && !reset ? Number(cur[2]) : 0;
       const wait = Math.min(Number(url.searchParams.get("wait") ?? 0), 30_000);
       const limit = Number(url.searchParams.get("limit") ?? 500);
-      return json(res, 200, await b.log.read(since, wait, limit));
+      const r = await b.log.read(since, reset ? 0 : wait, limit);
+      return json(res, 200, { ...r, head: `${boot}.${r.head}`, reset });
     }
     if (req.method === "GET" && url.pathname === "/status") {
       return json(res, 200, {
@@ -79,7 +92,7 @@ export function createDaemon(): { daemon: Daemon; http: ReturnType<typeof create
           label: b.label,
           up: b.up,
           paused: b.paused,
-          head: b.log.mark(),
+          head: `${boot}.${b.log.mark()}`,
           agentWindow: b.world.agentWindow,
           tabs: [...b.world.tabs.values()]
             .filter((t) => t.owned)

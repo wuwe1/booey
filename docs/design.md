@@ -300,7 +300,7 @@ Playwright 的 web-first assertion、Selenium 的显式等待、运行时验证�
 - **浏览器之间并行，标签页之间并行。** 在一个标签页内，动作独占，纯读操作可以重叠。
   - 实测：三个标签页同时取 AX 树，跨标签页并发快 4.19 倍，同一标签页内只快 1.36 倍。
   - 单次 CDP 往返 1.0ms，所以收益主要来自跨标签页。
-- **一次 run 对它动过的标签页持有租约**：别的调用方的动作排在后面，读操作照常进行。这是多个 agent 共用一个浏览器时的本质复杂度。booey 只做这一件事，不做全局队列。
+- **一次 run 对它动过的标签页持有租约**：别的调用方的动作排在后面，读操作照常进行。这是多个 agent 共用一个浏览器时的本质复杂度。booey 只做这一件事，不做全局队列。程序要跨几次调用持有标签页，拿一个显式的、有 TTL 的租约（§13）。
 - 打开的对话框会阻塞页面：只有浏览器进程这一侧的命令还会被回答，那个集合是实测得到的。所以对话框的回答走浏览器级的队列，否则它会排在被对话框卡住的那个输入后面，自己等自己。
 
 ## 11. 每个实测的 Chrome 行为都要有三样东西
@@ -337,6 +337,26 @@ Playwright 的 web-first assertion、Selenium 的显式等待、运行时验证�
 
 **断言必须在它点名的那个 bug 下失败。** 每个重要的断言都做过变异检查：把对应的保护拿掉，断言就必须失败。一个在 bug 存在时照样通过的断言，比没有还糟。
 
+## 13. 程序怎么用：控制流留在宿主语言
+
+booey 的语言只有直线代码，没有 `if` 和循环（§8）。agent 在两次 run 之间自己分支；一个写好、长期运行的程序，则在宿主语言（TypeScript、shell）里分支和循环，每次调用 booey 跑一段直线的、带 `expect` 的事务。这和 SQL 嵌在宿主程序里是同一个模式，Playwright 也是这样。给语言加控制流，静态检查和"每行一个执行流程"都要重做，也和"没有或"冲突。
+
+为了让程序用得好，`/run` 在脚本之外还接受几样东西：
+
+- **参数按值绑定，不拼进文本。** `args` 里的值在编译之前绑定到顶层的 `$name`，成为中间语言里的字面量。这就是 SQL 的 prepared statement：值里的引号、换行、`#` 永远只是值，不会变成脚本。flag 的值和 `expect` 的谓词也能用参数。JSON 本身没有 ref、tab、正则这几个类型，用 `{"ref": "e12"}`、`{"tab": "t3"}`、`{"re": "…", "flags": "i"}` 表示（WebDriver BiDi 的 `LocalValue` 是同一个思路）。
+- **每一行的结果是数据。** 应答的每一步带 `value`：find 给 ref 列表，读给字符串，`call` 给 JSON。回执文本只给人看。
+- **定义库随请求发。** 程序自己的 `.booey` 文件（只有 `def` 和 `fn`）放在 `lib` 里，每次 run 都带上。daemon 不保存定义，所以重启也不会丢；不能覆盖 prelude 的名字，出错时写明是哪个文件。真的嫌解析慢了，再改成按内容哈希缓存（Redis `EVALSHA` 的做法），并且缓存缺失时由客户端自动补发。
+- **事件窗口可以跨调用。** 一次方法调用就是一次 run 时，`click` 和下一次调用里的 `expect response` 隔着两次 run。应答里的 `mark` 是这次最后一个动作的 mark，下次作为 `since` 传回，事件窗口就和写在同一个脚本里一样。Playwright 要求先注册监听器、再做动作（`Promise.all`），否则会漏事件；booey 的日志可以回看，不需要这一套。
+- **游标是 `boot.seq`。** daemon 每个进程有一个 boot id。别的进程的游标在 `/log` 上读成 `reset`，在 `/run` 上是 `DAEMON_RESTARTED`。不带 boot 的数字游标会在 daemon 重启后悄悄读到另一个进程的事实。
+- **租约要显式拿，有 TTL。**
+  - 一次 run 的租约在 run 结束时释放。程序要跨几次调用独占一个标签页，就拿一个租约（`lease: true`），之后的 run 带上它的 id，用完 `release`。
+  - 租约在最后一次 run 之后 `ttlMs` 内没有新的 run 就自动结束。程序崩溃时靠这个兜底，不靠客户端的清理代码（PostgreSQL 的 `idle_in_transaction_session_timeout` 是同一个道理）。
+  - 不做隐式持有：什么时候结束说不清的租约，会让长期运行的程序一直占着标签页。
+  - 别的调用方最多等 `LEASE_WAIT_MS`，然后是 `TAB_BUSY`。人在 popup 上按 Stop 会作废租约。
+- **调用方走了，run 在下一个行边界停。** 绝不停在派发中途：输入可能已经到了页面，停在中间只会让结果说不清。HTTP 连接一断，这次 run 就不再开始新的一行。
+
+SDK 只是这些字段的类型化外壳：方法签名由内核表和 prelude 的签名生成，ref 是品牌类型，错误是一个带 `code` 的 `BooeyError`，自动重试只限请求还没发出去的情况。
+
 ## 参考
 
 - Barman 等，Ringer: Web Automation by Demonstration，OOPSLA 2016（以及 Barman 的博士论文，UCB/EECS-2015-266）
@@ -358,3 +378,4 @@ Playwright 的 web-first assertion、Selenium 的显式等待、运行时验证�
 - Lamport，Time, Clocks, and the Ordering of Events，CACM 1978；Schneider，The State Machine Approach，ACM Computing Surveys 1990
 - Playwright 文档：Assertions、Actionability；Selenium 文档：Waits
 - browser-use（1.0）、Stagehand 的源码
+- W3C WebDriver BiDi（`script.callFunction` 的 `LocalValue`、会话和连接分开）；postgres.js（标签模板、`sql.begin`）；Redis `EVALSHA`

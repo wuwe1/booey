@@ -5,6 +5,7 @@
 // invariant: whatever a line changed in what the person sees, and did not ask
 // for, is put back, and the receipt says so.
 
+import { randomUUID } from "node:crypto";
 import { ACTIONABLE_MS, READ_MAX, WAIT_TIMEOUT_MS } from "../../daemon/config.ts";
 import { BooeyError, ERRORS, type ErrorCode } from "../../daemon/errors.ts";
 import type { CdpCall } from "../../daemon/page/capture.ts";
@@ -13,6 +14,7 @@ import type { ResolvedRef } from "../../daemon/page/refs.ts";
 import type { TabId } from "../core/facts.ts";
 import type { Stamp } from "../core/log.ts";
 import { repairs } from "../core/queries.ts";
+import { argVals } from "../lang/args.ts";
 import type { Op, Program, Unit, Val } from "../lang/ir.ts";
 import { compileScript } from "../lang/prelude.ts";
 import type { Browser } from "./browser.ts";
@@ -20,7 +22,10 @@ import { expect } from "./expect.ts";
 import * as ops from "./ops.ts";
 
 export interface Daemon {
+  /** This process's id: a cursor or lease from another process is not ours. */
+  boot: string;
   browsers: Map<string, Browser>;
+  leases: Map<string, Lease>;
   handleOf(b: Browser, tab: TabId): string;
   byHandle(h: string): { browser: Browser; tab: TabId } | undefined;
   nextRun(): number;
@@ -28,8 +33,20 @@ export interface Daemon {
 
 export interface RunBody {
   script?: string;
+  /** Values for `$name` at the top level, bound before the script compiles (never spliced). */
+  args?: Record<string, unknown>;
+  /** Definition files sent with every run: defs and fns only. */
+  lib?: { name: string; text: string }[];
   tab?: string;
   browser?: string;
+  /** The previous call's `mark`: an event expect's window starts there. */
+  since?: string;
+  /** true: take a lease that outlives this run; an id: run inside that lease. */
+  lease?: true | string;
+  /** The lease's TTL: it ends this long after its last run unless another comes. */
+  leaseMs?: number;
+  /** End the lease after this run. */
+  release?: boolean;
 }
 
 export interface Line {
@@ -37,6 +54,8 @@ export interface Line {
   step: string;
   ok: boolean;
   result?: string;
+  /** The line's value as data (a find's refs, a tab's handle, a call's JSON). */
+  value?: unknown;
   error?: { code: string; message: string };
   repaired?: string[];
 }
@@ -46,6 +65,41 @@ export interface RunReply {
   steps: Line[];
   tab: string | null;
   text: string;
+  boot: string;
+  /** The last action's mark as a cursor: the next call's `since`. */
+  mark: string;
+  lease?: { id: string; ttlMs: number };
+}
+
+/**
+ * A caller's hold on tabs across several runs (a transaction's analogue): its
+ * runs take tabs into it and keep them; another caller waits, then TAB_BUSY.
+ * It ends on `release`, on the person's Stop, or `ttlMs` after its last run.
+ */
+export interface Lease {
+  id: string;
+  b: Browser;
+  tabs: Map<TabId, () => void>;
+  /** The seq it began at: a Stop after it voids it. */
+  began: number;
+  ttlMs: number;
+  timer?: ReturnType<typeof setTimeout>;
+  busy: boolean;
+}
+
+export const LEASE_TTL_MS = 30_000;
+
+function endLease(d: Daemon, l: Lease): void {
+  clearTimeout(l.timer);
+  for (const release of l.tabs.values()) release();
+  l.tabs.clear();
+  d.leases.delete(l.id);
+}
+
+function touch(d: Daemon, l: Lease): void {
+  clearTimeout(l.timer);
+  l.timer = setTimeout(() => endLease(d, l), l.ttlMs);
+  l.timer.unref?.();
 }
 
 /** How long an input may take to be answered before a dialog it opened counts as its end. */
@@ -73,15 +127,39 @@ function pickBrowser(d: Daemon, sel: string | undefined): Browser {
   );
 }
 
-export async function run(d: Daemon, body: RunBody): Promise<{ status: number; reply: RunReply }> {
+const badScript = (errors: { line: number; col: number; message: string }[]) =>
+  new BooeyError(
+    "BAD_SCRIPT",
+    errors.map((e) => (e.line ? `line ${e.line}:${e.col}: ${e.message}` : e.message)).join("\n"),
+  );
+
+export async function run(
+  d: Daemon,
+  body: RunBody,
+  signal?: AbortSignal,
+): Promise<{ status: number; reply: RunReply }> {
   if (typeof body.script !== "string")
     throw new BooeyError("BAD_SCRIPT", 'send the script as {script: "..."}');
-  const compiled = compileScript(body.script, { tab: body.tab !== undefined });
-  if ("errors" in compiled)
-    throw new BooeyError(
-      "BAD_SCRIPT",
-      compiled.errors.map((e) => `line ${e.line}:${e.col}: ${e.message}`).join("\n"),
-    );
+  const args = argVals(body.args ?? {});
+  if ("errors" in args) throw badScript(args.errors);
+  const compiled = compileScript(body.script, {
+    tab: body.tab !== undefined,
+    params: args.params,
+    ...(body.lib ? { lib: body.lib } : {}),
+    allowEmpty: body.lease !== undefined,
+  });
+  if ("errors" in compiled) throw badScript(compiled.errors);
+
+  let lease: Lease | undefined;
+  if (typeof body.lease === "string") {
+    lease = d.leases.get(body.lease);
+    if (!lease)
+      throw new BooeyError(
+        "UNKNOWN_LEASE",
+        `${body.lease}: released, timed out, or not this daemon's`,
+      );
+    if (lease.busy) throw new BooeyError("TAB_BUSY", "this lease is running another run");
+  }
   let browser: Browser;
   let start: TabId | null = null;
   if (body.tab !== undefined) {
@@ -89,8 +167,40 @@ export async function run(d: Daemon, body: RunBody): Promise<{ status: number; r
     if (!h) throw new BooeyError("UNKNOWN_TAB", `${body.tab}: no such tab`);
     browser = h.browser;
     start = h.tab;
-  } else browser = pickBrowser(d, body.browser);
-  return new Run(d, browser, compiled.program, start).go();
+  } else browser = lease?.b ?? pickBrowser(d, body.browser);
+  if (lease && lease.b !== browser)
+    throw new BooeyError("BAD_REQUEST", "that lease holds tabs of another browser");
+
+  let since: number | undefined;
+  if (body.since !== undefined) {
+    const m = /^([\w-]+)\.(\d+)$/.exec(body.since);
+    if (!m) throw new BooeyError("BAD_REQUEST", `since: a cursor is boot.seq, got ${body.since}`);
+    if (m[1] !== d.boot)
+      throw new BooeyError(
+        "DAEMON_RESTARTED",
+        "since: that cursor is from an earlier daemon process",
+      );
+    since = Math.min(Number(m[2]), browser.log.mark());
+  }
+  if (body.lease === true) {
+    lease = {
+      id: randomUUID(),
+      b: browser,
+      tabs: new Map(),
+      began: browser.log.mark(),
+      ttlMs: body.leaseMs ?? LEASE_TTL_MS,
+      busy: false,
+    };
+    // A lease taken on a tab holds it from now, before any line acts on it.
+    if (start !== null) lease.tabs.set(start, await browser.lease([start]));
+    d.leases.set(lease.id, lease);
+  }
+  return new Run(d, browser, compiled.program, start, {
+    ...(since !== undefined ? { since } : {}),
+    ...(lease ? { lease } : {}),
+    ...(signal ? { signal } : {}),
+    release: body.release === true,
+  }).go();
 }
 
 /** What one line's envelope gathers while its ops run. */
@@ -114,7 +224,7 @@ class Run {
   private readonly found = new Map<number, ops.Found>();
   /** Op id → the seq its line began at: `--since $N`. */
   private readonly lineMark = new Map<number, number>();
-  private readonly held = new Map<TabId, () => void>();
+  private readonly held: Map<TabId, () => void>;
   private readonly begun: number;
   private readonly id: number;
   /** The previous action's mark: an event expect's window starts here. */
@@ -125,16 +235,30 @@ class Run {
   private readonly b: Browser;
   private readonly program: Program;
   private readonly start: TabId | null;
+  private readonly o: { since?: number; lease?: Lease; signal?: AbortSignal; release: boolean };
 
-  constructor(d: Daemon, b: Browser, program: Program, start: TabId | null) {
+  constructor(
+    d: Daemon,
+    b: Browser,
+    program: Program,
+    start: TabId | null,
+    o: { since?: number; lease?: Lease; signal?: AbortSignal; release: boolean },
+  ) {
     this.d = d;
     this.b = b;
     this.program = program;
     this.start = start;
-    this.begun = b.log.mark();
-    this.actMark = this.begun;
+    this.o = o;
+    this.begun = o.lease?.began ?? b.log.mark();
+    this.actMark = o.since ?? b.log.mark();
     this.current = start;
     this.id = d.nextRun();
+    // A lease's tabs stay held between its runs; a run's own go back at its end.
+    this.held = o.lease?.tabs ?? new Map();
+    if (o.lease) {
+      o.lease.busy = true;
+      clearTimeout(o.lease.timer);
+    }
   }
 
   async go(): Promise<{ status: number; reply: RunReply }> {
@@ -148,6 +272,12 @@ class Run {
           out.push({ line: unit.line, step, ok: false });
           continue;
         }
+        if (this.o.signal?.aborted) {
+          const message = "the caller closed the request; stopped before this line";
+          out.push({ line: unit.line, step, ok: false, error: { code: "CANCELLED", message } });
+          failed = "CANCELLED";
+          continue;
+        }
         const before = b.world.view();
         const mark = b.log.mark();
         b.log.append({
@@ -159,9 +289,12 @@ class Run {
           ...(this.current !== null ? { tab: this.current } : {}),
         });
         let result: string | undefined;
+        let value: unknown;
         let error: Line["error"];
         try {
           result = await this.line(unit, mark);
+          if (unit.result !== null && this.values.has(unit.result))
+            value = this.data(unit.result, unit.type);
         } catch (e) {
           const be = this.stopped()
             ? new BooeyError(
@@ -189,19 +322,30 @@ class Run {
           step,
           ok: !error,
           ...(result !== undefined ? { result } : {}),
+          ...(value !== undefined ? { value } : {}),
           ...(error ? { error } : {}),
           ...(repaired.length ? { repaired } : {}),
         });
       }
     } finally {
-      for (const release of this.held.values()) release();
+      const l = this.o.lease;
+      if (!l) for (const release of this.held.values()) release();
+      else {
+        l.busy = false;
+        if (this.o.release || this.stopped()) endLease(this.d, l);
+        else touch(this.d, l);
+      }
     }
     const handle = this.current === null ? null : this.handle(this.current);
+    const l = this.o.lease;
     const reply: RunReply = {
       ok: failed === null,
       steps: out,
       tab: handle,
       text: transcript(out, b, this.current, handle),
+      boot: this.d.boot,
+      mark: `${this.d.boot}.${this.actMark}`,
+      ...(l && this.d.leases.has(l.id) ? { lease: { id: l.id, ttlMs: l.ttlMs } } : {}),
     };
     return { status: failed ? ERRORS[failed].http : 200, reply };
   }
@@ -282,6 +426,14 @@ class Run {
     if (e.notRun.length) parts.push(`a dialog opened: not run ${e.notRun.join(", ")}`);
     const text = parts.join(", ");
     return e.named.length ? `${e.named.join(" ")} ${text}`.trim() : text;
+  }
+
+  /** A line's value as data: a find's refs, a tab's handle, the rest as they are. */
+  private data(id: number, type: string): unknown {
+    const v = this.values.get(id);
+    if (type === "void" || v === undefined) return undefined;
+    if (type === "tab") return this.handle(v as TabId);
+    return v;
   }
 
   private show(id: number, type: string): string {

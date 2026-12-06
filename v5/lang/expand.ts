@@ -69,33 +69,53 @@ interface State {
 export interface CompileOptions {
   /** A starting tab was given (`-t`): tab-scoped steps may come before any `open`. */
   tab: boolean;
+  /** The caller's arguments: `$name` at the top level, bound before anything runs. */
+  params?: Map<string, Val>;
+  /** Definition files the caller sends with every run (defs and fns only). */
+  lib?: { name: string; text: string }[];
+  /** A script with no commands is not an error (a run that only takes or ends a lease). */
+  allowEmpty?: boolean;
 }
 
-/** Compile a script against the prelude. */
+/** Compile a script against the prelude and the caller's libraries. */
 export function compile(script: string, prelude: string, opts: CompileOptions): Compiled {
   const pre = readSource(prelude, "prelude");
   if (pre.errors.length)
     throw new Error(`prelude: line ${pre.errors[0]!.line}: ${pre.errors[0]!.message}`);
   if (pre.source.lines.length) throw new Error("prelude: only def and fn lines belong there");
+  const errors: CompileError[] = [];
+  const libs = (opts.lib ?? []).map(({ name, text }) => {
+    const r = readSource(text, name);
+    for (const e of r.errors)
+      errors.push({ line: e.line, col: e.col, message: `${name}: ${e.message}` });
+    for (const l of r.source.lines)
+      errors.push({
+        line: l.line,
+        col: 1,
+        message: `${name}: a library holds def and fn lines only`,
+      });
+    return r.source;
+  });
   const src = readSource(script, "script");
-  const errors: CompileError[] = src.errors.map((e) => ({
-    line: e.line,
-    col: e.col,
-    message: e.message,
-  }));
+  errors.push(...src.errors.map((e) => ({ line: e.line, col: e.col, message: e.message })));
 
   const defs = new Map<string, { def: Def; index: number }>();
-  for (const def of [...pre.source.defs, ...src.source.defs]) {
+  const all = [pre.source, ...libs, src.source];
+  for (const def of all.flatMap((s) => s.defs)) {
+    const prior = defs.get(def.name)?.def.origin;
     const clash =
       isKernel(def.name) || ["expect", "def", "fn"].includes(def.name)
         ? "a primitive"
-        : defs.has(def.name)
-          ? defs.get(def.name)!.def.origin === "prelude"
+        : prior === undefined
+          ? null
+          : prior === "prelude"
             ? "a shipped definition (pick another name)"
-            : "already defined"
-          : null;
+            : prior === def.origin
+              ? "already defined"
+              : `already defined in ${prior}`;
     const bad = def.params.find((p) => !VALUE_TYPES.includes(p.type));
-    if (clash) errors.push({ line: def.line, col: 5, message: `${def.name} is ${clash}` });
+    const where = def.origin === "script" || def.origin === "prelude" ? "" : `${def.origin}: `;
+    if (clash) errors.push({ line: def.line, col: 5, message: `${where}${def.name} is ${clash}` });
     else if (bad)
       errors.push({
         line: def.line,
@@ -105,7 +125,7 @@ export function compile(script: string, prelude: string, opts: CompileOptions): 
     else defs.set(def.name, { def, index: defs.size });
   }
   const fns = new Map<string, Fn>();
-  for (const fn of [...pre.source.fns, ...src.source.fns]) {
+  for (const fn of all.flatMap((s) => s.fns)) {
     if (fns.has(fn.name))
       errors.push({ line: fn.line, col: 4, message: `fn ${fn.name} is already defined` });
     else fns.set(fn.name, fn);
@@ -119,9 +139,9 @@ export function compile(script: string, prelude: string, opts: CompileOptions): 
     fns,
     line: 0,
   };
-  const top: Scope = { results: [], params: new Map(), path: [], def: null };
+  const top: Scope = { results: [], params: new Map(opts.params), path: [], def: null };
   const units: Unit[] = [];
-  if (!src.source.lines.length && !errors.length)
+  if (!src.source.lines.length && !errors.length && !opts.allowEmpty)
     errors.push({ line: 1, col: 1, message: "the script has no commands" });
   for (const line of src.source.lines) {
     st.ops = [];
@@ -155,6 +175,45 @@ export function compile(script: string, prelude: string, opts: CompileOptions): 
 interface Split {
   positional: Tok[];
   flags: Map<string, { tok: Tok; value: Tok | null }>;
+}
+
+/**
+ * A `$name` bound to a literal (the caller's argument, or a def's literal
+ * argument) as the literal's own token: where the grammar wants a literal (a
+ * flag's value, an expect predicate), an argument works like the text it stands
+ * for, without ever being spliced into the text.
+ */
+function litTok(sc: Scope, t: Tok): Tok {
+  if (t.kind !== "param") return t;
+  const v = sc.params.get(t.text.slice(1));
+  if (!v) throw noParam(sc, t);
+  if (v.k !== "lit") return t;
+  const col = t.col;
+  switch (v.type) {
+    case "num":
+      return { kind: "num", text: String(v.v), col };
+    case "ref":
+      return { kind: "ref", text: String(v.v), col };
+    case "bool":
+    case "tab":
+      return { kind: "word", text: String(v.v), col };
+    case "regex": {
+      const r = v.v as { re: string; flags: string };
+      return { kind: "re", text: r.flags ? `${r.re}\u0000${r.flags}` : r.re, col };
+    }
+    case "json":
+      return { kind: "json", text: JSON.stringify(v.v), col };
+    default:
+      return { kind: "str", text: String(v.v), col };
+  }
+}
+
+/** Flag values that are literal-bound parameters, as their literals (--unless and --since take steps). */
+function bindFlags(sc: Scope, s: Split): Split {
+  for (const [name, f] of s.flags)
+    if (f.value && name !== "unless" && name !== "since")
+      s.flags.set(name, { tok: f.tok, value: litTok(sc, f.value) });
+  return s;
 }
 
 /** The line's tokens, flags taken out by what they take (`bool` none, the rest one value). */
@@ -203,16 +262,19 @@ function expandLine(
   const params: readonly ParamSpec[] = kernel ? kernel.params : entry!.def.params.map(toSpec);
   const refParam = cmd === "find" ? undefined : params.find((p) => p.type === "ref");
   const opFlags = kernel?.flags ?? {};
-  const s = split(
-    line.toks,
-    (name) => {
-      if (name === "unless" || name === "settle") return true;
-      if (name === "no-settle") return false;
-      if (refParam && (name === "find" || name === "role")) return true;
-      const f = (opFlags as Record<string, unknown>)[name];
-      return f === undefined ? null : f !== "bool";
-    },
-    cmd,
+  const s = bindFlags(
+    sc,
+    split(
+      line.toks,
+      (name) => {
+        if (name === "unless" || name === "settle") return true;
+        if (name === "no-settle") return false;
+        if (refParam && (name === "find" || name === "role")) return true;
+        const f = (opFlags as Record<string, unknown>)[name];
+        return f === undefined ? null : f !== "bool";
+      },
+      cmd,
+    ),
   );
   const usage = usageOf(cmd, params, opFlags);
 
@@ -338,11 +400,15 @@ function expandLine(
 }
 
 function expandExpect(st: State, sc: Scope, line: Line): Val | null | "predicated" {
-  const s = split(
-    line.toks,
-    (name) => (name === "within" || name === "since" || name === "unless" ? true : null),
-    "expect",
+  const s = bindFlags(
+    sc,
+    split(
+      line.toks,
+      (name) => (name === "within" || name === "since" || name === "unless" ? true : null),
+      "expect",
+    ),
   );
+  s.positional = s.positional.map((t, i) => (i === 0 ? t : litTok(sc, t)));
   const pred = (() => {
     try {
       return parsePred(s.positional, {
@@ -423,13 +489,7 @@ function tokVal(st: State, sc: Scope, t: Tok): Val {
     }
     case "param": {
       const v = sc.params.get(t.text.slice(1));
-      if (!v)
-        throw new ExpandErr(
-          t.col,
-          sc.def
-            ? `${sc.def.name} has no parameter ${t.text}`
-            : `${t.text}: parameters exist only in a def`,
-        );
+      if (!v) throw noParam(sc, t);
       return v;
     }
     case "ref":
@@ -656,6 +716,14 @@ function emit(
   if (op === "close" && !o.args.tab) st.tab = null;
   return id;
 }
+
+const noParam = (sc: Scope, t: Tok) =>
+  new ExpandErr(
+    t.col,
+    sc.def
+      ? `${sc.def.name} has no parameter ${t.text}`
+      : `${t.text}: no such argument; pass it in args, or use it inside a def`,
+  );
 
 const noTab = (col: number) =>
   new ExpandErr(col, "no current tab: start with -t, open a page, or pick one with tab");

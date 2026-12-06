@@ -95,6 +95,21 @@ export const ERRORS = {
     retriable: false,
     when: "`eval` threw in the page; the message is the exception text",
   },
+  UNKNOWN_LEASE: {
+    http: 404,
+    retriable: false,
+    when: "v5: the lease was released, ran out its TTL with no run, or belongs to an earlier daemon process",
+  },
+  DAEMON_RESTARTED: {
+    http: 409,
+    retriable: false,
+    when: "v5: a cursor (`since`) from an earlier daemon process; its tabs and leases are gone too",
+  },
+  CANCELLED: {
+    http: 409,
+    retriable: false,
+    when: "v5: the caller closed the request; the run stopped at a line boundary, never mid-dispatch",
+  },
   EXPECT_FAILED: {
     http: 422,
     retriable: false,

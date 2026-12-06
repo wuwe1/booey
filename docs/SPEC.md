@@ -1005,6 +1005,9 @@ its status and `retriable` from its code, so the two cannot disagree.
 | `DIALOG_OPEN` | 409 | ✓ | a JS dialog blocks the page and the command needs the page; the message names the dialog; answer it, then retry |
 | `CDP_ERROR` | 422 |  | Chrome refused the command; the message is Chrome's reason |
 | `PAGE_ERROR` | 422 |  | `eval` threw in the page; the message is the exception text |
+| `UNKNOWN_LEASE` | 404 |  | v5: the lease was released, ran out its TTL with no run, or belongs to an earlier daemon process |
+| `DAEMON_RESTARTED` | 409 |  | v5: a cursor (`since`) from an earlier daemon process; its tabs and leases are gone too |
+| `CANCELLED` | 409 |  | v5: the caller closed the request; the run stopped at a line boundary, never mid-dispatch |
 | `EXPECT_FAILED` | 422 |  | v5 `expect`: the predicate did not hold (a value at once, a state or an event within its window); the message says what was expected, the window, and the closest thing seen |
 | `PAUSED` | 423 |  | v5: the person paused booey in this browser (popup); nothing runs until they resume it |
 | `STOPPED` | 409 |  | v5: the person stopped booey on this tab (popup) while the step ran |

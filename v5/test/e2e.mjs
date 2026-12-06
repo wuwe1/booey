@@ -10,8 +10,11 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { ANSWERS_DURING_DIALOG } from "../../daemon/sched.ts";
-import { createDaemon } from "../daemon/server.ts";
+
+// Short enough to see TAB_BUSY; set before the daemon's config is read.
+process.env.BOOEY_LEASE_WAIT_MS ??= "1500";
+const { ANSWERS_DURING_DIALOG } = await import("../../daemon/sched.ts");
+const { createDaemon } = await import("../daemon/server.ts");
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 let PASS = 0;
@@ -66,6 +69,7 @@ const PAGES = {
     <button onclick="location.href='/shop'">Assign location</button>
     <button>Plain</button>
     <input id=q aria-label=Query>
+    <textarea aria-label=Notes></textarea>
     <button onclick="Promise.all(['r1','r2','r3'].map(i=>fetch('/api/'+i)))">Fetch</button>`,
 };
 const fixtures = http.createServer((req, res) => {
@@ -112,7 +116,7 @@ const api = async (method, path, body) => {
   return { status: r.status, body: await r.json() };
 };
 const run = (script, tab) => api("POST", "/run", { script, ...(tab ? { tab } : {}) });
-const facts = async (since = 0) =>
+const facts = async (since = "") =>
   (await api("GET", `/log?since=${since}&limit=100000`)).body.facts;
 
 try {
@@ -937,6 +941,160 @@ try {
     );
   }
 
+  // ---- the SDK's wire: args, values, lib, cursors, leases, cancellation ----
+  {
+    const post = (body) => api("POST", "/run", body);
+    const tricky = 'a"b\nclick e1 # not a line';
+    const bound = await post({
+      tab: nav,
+      script: `goto ${site}/nav\nfind $label\nfill $2 $text\ngetvalue $2`,
+      args: { label: "Notes", text: tricky },
+    });
+    ok(
+      "args are bound as values: a quote, a newline and a # stay text, never script",
+      bound.status === 200 &&
+        bound.body.steps.length === 4 &&
+        bound.body.steps[3]?.value === tricky,
+      bound.body.text,
+    );
+    ok(
+      "each line's value is data: a find's refs, a read's string",
+      Array.isArray(bound.body.steps[1]?.value) && /^e\d+$/.test(bound.body.steps[1].value[0]),
+      JSON.stringify(bound.body.steps[1]),
+    );
+    const flagArg = await post({
+      tab: nav,
+      script: "click --find $name\nexpect text $want",
+      args: { name: "Plain", want: "To the shop" },
+    });
+    ok(
+      "an argument works as a flag's value and in an expect predicate",
+      flagArg.status === 200,
+      flagArg.body.text,
+    );
+    const badArg = await post({ tab: nav, script: "snap", args: { "1x": 1, r: { ref: "nope" } } });
+    ok(
+      "a bad argument is 400 BAD_SCRIPT naming it",
+      badArg.status === 400 &&
+        /args\.1x/.test(badArg.body.error) &&
+        /args\.r/.test(badArg.body.error),
+      badArg.body.error,
+    );
+
+    const lib = [{ name: "site.booey", text: 'def alert\n  click --find "Alert"\n  accept\n' }];
+    const withLib = await post({ tab: nav, script: `goto ${site}/nav\nalert`, lib });
+    ok("a def from the caller's lib runs", withLib.status === 200, withLib.body.text);
+    const shadow = await post({
+      tab: nav,
+      script: "snap",
+      lib: [{ name: "site.booey", text: "def click el:ref\n  pointer $el down\n" }],
+    });
+    ok(
+      "a lib cannot shadow a shipped definition, and says which file",
+      shadow.status === 400 && /site\.booey: click is a shipped definition/.test(shadow.body.error),
+      shadow.body.error,
+    );
+
+    // The window an event expect looks at spans calls: the next call passes `since`.
+    const clickOnly = await post({ tab: nav, script: `goto ${site}/nav\nclick --find Fetch` });
+    const fresh = await post({ tab: nav, script: "expect response /api\\/r3/ --within 300" });
+    ok(
+      "without since, a new call's window starts at the call (the response is not in it)",
+      fresh.status === 422 && fresh.body.steps[0]?.error?.code === "EXPECT_FAILED",
+      fresh.body.text,
+    );
+    const carried = await post({
+      tab: nav,
+      script: "expect response /api\\/r3/",
+      since: clickOnly.body.mark,
+    });
+    ok(
+      "with the previous call's mark as since, the click's response is in the window",
+      carried.status === 200 && /^held at once: 200/.test(carried.body.steps[0]?.result ?? ""),
+      carried.body.text,
+    );
+    const stale = await post({ tab: nav, script: "snap", since: "deadbeef.1" });
+    ok(
+      "a cursor from another daemon process is 409 DAEMON_RESTARTED",
+      stale.status === 409 && stale.body.code === "DAEMON_RESTARTED",
+      JSON.stringify(stale.body),
+    );
+    const reset = await api("GET", "/log?since=deadbeef.5&limit=3");
+    ok(
+      "GET /log with another process's cursor reads from the start, reset",
+      reset.body.reset === true && reset.body.facts[0]?.seq === 1 && /\.\d+$/.test(reset.body.head),
+      JSON.stringify(reset.body).slice(0, 200),
+    );
+
+    // A lease holds a tab across calls; another caller waits, then TAB_BUSY.
+    const held = await post({ tab: nav, lease: true, script: "" });
+    const id = held.body.lease?.id;
+    ok(
+      "lease: true takes a lease on the tab",
+      held.status === 200 && !!id,
+      JSON.stringify(held.body),
+    );
+    const inside = await post({ tab: nav, lease: id, script: "snap" });
+    ok("a run inside the lease goes at once", inside.status === 200, inside.body.text);
+    const t1 = Date.now();
+    const busy = await post({ tab: nav, script: "snap" });
+    ok(
+      `another caller waits, then 409 TAB_BUSY (${Date.now() - t1}ms)`,
+      busy.status === 409 &&
+        busy.body.steps[0]?.error?.code === "TAB_BUSY" &&
+        Date.now() - t1 >= 1400,
+      busy.body.text,
+    );
+    const t2 = Date.now();
+    const waiting = post({ tab: nav, script: "snap" });
+    await sleep(300);
+    await post({ lease: id, release: true, script: "" });
+    const after = await waiting;
+    ok(
+      "...and goes once the lease is released",
+      after.status === 200 && Date.now() - t2 >= 280,
+      `${Date.now() - t2}ms ${after.body.text?.slice(0, 80)}`,
+    );
+    const gone = await post({ tab: nav, lease: id, script: "snap" });
+    ok(
+      "a released lease is 404 UNKNOWN_LEASE",
+      gone.status === 404 && gone.body.code === "UNKNOWN_LEASE",
+    );
+    const short = await post({ tab: nav, lease: true, leaseMs: 300, script: "" });
+    await sleep(600);
+    const t3 = Date.now();
+    const free = await post({ tab: nav, script: "snap" });
+    ok(
+      "a lease nobody uses ends after its TTL (a crashed caller holds nothing)",
+      free.status === 200 && Date.now() - t3 < 1000 && !!short.body.lease,
+      `${Date.now() - t3}ms`,
+    );
+
+    // The caller going away: the run stops at the next line, never mid-dispatch.
+    const ac = new AbortController();
+    const cancelled = fetch(`http://127.0.0.1:${port}/run`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        tab: nav,
+        script: 'eval new Promise((r) => setTimeout(() => r("slept"), 600))\nsnap --all',
+      }),
+      signal: ac.signal,
+    }).catch(() => null);
+    await sleep(150);
+    ac.abort();
+    await cancelled;
+    await sleep(900);
+    const steps = (await facts()).filter((f) => f.k === "step");
+    const first = steps.findLast((f) => f.text.startsWith("eval new Promise"));
+    const later = steps.filter((f) => f.run === first?.run);
+    ok(
+      "a caller that went away: the line in flight ends, the next never starts",
+      later.some((f) => f.phase === "end" && f.ok) && !later.some((f) => f.text === "snap --all"),
+      JSON.stringify(later),
+    );
+  }
+
   // ---- the log ----
   const all = await facts();
   const kinds = new Set(all.map((f) => f.k));
@@ -952,7 +1110,7 @@ try {
     all.every((f, i) => f.seq === i + 1),
   );
   const t0 = Date.now();
-  const head = all.at(-1).seq;
+  const head = (await api("GET", "/status")).body.browsers[0].head;
   setTimeout(() => void run("snap", t), 100);
   const polled = await api("GET", `/log?since=${head}&wait=5000`);
   ok(

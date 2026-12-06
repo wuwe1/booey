@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { argVals } from "../lang/args.ts";
 import type { Program } from "../lang/ir.ts";
 import { compileScript, PRELUDE } from "../lang/prelude.ts";
 import { readSource } from "../lang/syntax.ts";
@@ -162,7 +163,7 @@ test("definitions: typed parameters, earlier defs only, no shadowing, hygiene at
   assert.match(err("def a x:float\n  snap\nsnap"), /x: no type float/);
   assert.match(err("  click e1"), /an indented line belongs to a def/);
   assert.match(err("def a x:ref\nsnap"), /def a has no body/);
-  assert.match(err("click $el"), /parameters exist only in a def/);
+  assert.match(err("click $el"), /no such argument/);
 });
 
 test("call: the element is optional, typed by its value; --read makes it a read; --as types the result", () => {
@@ -181,4 +182,102 @@ test("call: the element is optional, typed by its value; --read makes it a read;
     type: "string",
     v: "1 + 2",
   });
+});
+
+const withArgs = (
+  script: string,
+  args: Record<string, unknown>,
+  lib?: { name: string; text: string }[],
+) => {
+  const a = argVals(args);
+  if ("errors" in a) return a;
+  return compileScript(script, { tab: true, params: a.params, ...(lib ? { lib } : {}) });
+};
+
+test("args: typed by their JSON, three object shapes for ref, tab and regex", () => {
+  const a = argVals({
+    s: "x",
+    n: 2,
+    b: true,
+    j: [1],
+    r: { ref: "f1e3" },
+    t: { tab: "t2" },
+    re: { re: "a.c", flags: "i" },
+  });
+  assert.ok("params" in a);
+  assert.deepEqual(
+    [...a.params].map(([k, v]) => `${k}:${v.type}`),
+    ["s:string", "n:num", "b:bool", "j:json", "r:ref", "t:tab", "re:regex"],
+  );
+  const bad = argVals({ "1x": 1, r: { ref: "nope" }, re: { re: "(" } });
+  assert.ok("errors" in bad);
+  assert.deepEqual(
+    bad.errors.map((e) => e.message.split(":")[0]),
+    ["args.1x", "args.r", "args.re"],
+  );
+});
+
+test("an argument is a value, never text: a newline or a quote in it adds no line", () => {
+  const r = withArgs("fill e3 $text", { text: 'a"\nclick e1' });
+  assert.ok("program" in r);
+  assert.equal(r.program.units.length, 1);
+  assert.deepEqual(r.program.units[0]!.ops[1]!.args.text, {
+    k: "lit",
+    type: "string",
+    v: 'a"\nclick e1',
+  });
+});
+
+test("an argument bound to a literal works as a flag's value and in a predicate", () => {
+  const r = withArgs("click --find $name --role $role\nexpect text $want\nexpect url $re", {
+    name: "Add to cart",
+    role: "button",
+    want: "1 item",
+    re: { re: "cart$", flags: "" },
+  });
+  assert.ok("program" in r);
+  const [find] = r.program.units[0]!.ops;
+  assert.deepEqual(find!.args.text, { k: "lit", type: "string", v: "Add to cart" });
+  assert.deepEqual(find!.flags, { role: "button" });
+  assert.deepEqual(r.program.units[1]!.ops[0]!.pred, {
+    kind: "state",
+    not: false,
+    what: "text",
+    text: "1 item",
+  });
+  assert.deepEqual(r.program.units[2]!.ops[0]!.pred, {
+    kind: "state",
+    not: false,
+    what: "url",
+    match: { re: "cart$", flags: "" },
+  });
+  const missing = withArgs("click --find $nope", {});
+  assert.ok(
+    "errors" in missing &&
+      /\$nope: no such argument; pass it in args/.test(missing.errors[0]!.message),
+  );
+});
+
+test("a lib's defs are callable, cannot shadow, and errors name the file", () => {
+  const lib = [{ name: "site.booey", text: 'def addb\n  click --find "Add B"\n' }];
+  const r = withArgs("addb", {}, lib);
+  assert.ok("program" in r);
+  assert.deepEqual(
+    r.program.units[0]!.ops.map((o) => o.op),
+    ["find", "pointer"],
+  );
+  const shadow = withArgs("snap", {}, [{ name: "site.booey", text: "def click el:ref\n  snap\n" }]);
+  assert.ok(
+    "errors" in shadow &&
+      /site\.booey: click is a shipped definition/.test(shadow.errors[0]!.message),
+  );
+  const again = withArgs("def addb\n  snap\naddb", {}, lib);
+  assert.ok(
+    "errors" in again && /addb is already defined in site\.booey/.test(again.errors[0]!.message),
+  );
+  const line = withArgs("snap", {}, [{ name: "x.booey", text: "snap\n" }]);
+  assert.ok(
+    "errors" in line &&
+      /x\.booey: a library holds def and fn lines only/.test(line.errors[0]!.message),
+  );
 });

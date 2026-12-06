@@ -5,7 +5,7 @@
 // file only moves facts and commands.
 
 import type { WebSocket } from "ws";
-import { BASE_EVENTS, CMD_TIMEOUT_MS, compileFilter } from "../../daemon/config.ts";
+import { BASE_EVENTS, CMD_TIMEOUT_MS, compileFilter, LEASE_WAIT_MS } from "../../daemon/config.ts";
 import { BooeyError, fromExtErr } from "../../daemon/errors.ts";
 import type { CdpCall as PageCdp } from "../../daemon/page/capture.ts";
 import { loadersOf } from "../../daemon/page/capture.ts";
@@ -262,18 +262,36 @@ export class Browser {
     return (method, params, session) => this.cdp(tab, method, params, session);
   }
 
-  /** Hold `tabs` for one run: another run's actions on them wait until it ends. */
-  async lease(tabs: TabId[]): Promise<() => void> {
+  /**
+   * Hold `tabs` for one run or one caller's lease: another holder's turn waits
+   * until it ends, at most `waitMs`, then 409 TAB_BUSY.
+   */
+  async lease(tabs: TabId[], waitMs = LEASE_WAIT_MS): Promise<() => void> {
     let release!: () => void;
     const held = new Promise<void>((r) => {
       release = r;
     });
-    const before = tabs.map((t) => this.leases.get(t) ?? Promise.resolve());
+    const before = Promise.all(tabs.map((t) => this.leases.get(t) ?? Promise.resolve()));
     for (const t of tabs) this.leases.set(t, held);
-    await Promise.all(before);
-    return () => {
+    const free = () => {
       for (const t of tabs) if (this.leases.get(t) === held) this.leases.delete(t);
       release();
     };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"late">((r) => {
+      timer = setTimeout(() => r("late"), waitMs);
+    });
+    const got = await Promise.race([before, late]);
+    clearTimeout(timer);
+    if (got === "late") {
+      // Our turn is in the queue already: it passes straight through once the
+      // holder ends, so whoever waits behind us does not wait for us too.
+      void before.then(free);
+      throw new BooeyError(
+        "TAB_BUSY",
+        `another caller holds this tab (a run or a lease); waited ${waitMs}ms`,
+      );
+    }
+    return free;
   }
 }

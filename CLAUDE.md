@@ -144,6 +144,7 @@ v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v
   lang/            the language (docs/design.md §6–§8): syntax.ts (tokens, def/fn blocks), kernel.ts
                    (every primitive's signature, result type, effect), predicate.ts (expect's three kinds),
                    expand.ts (hygienic macro expansion + every static check → the IR), ir.ts,
+                   args.ts (the caller's `args` as typed literals: values never enter the text),
                    prelude.booey (the verbs, written in the language), prelude.ts
   wire.ts          protocol 9 (gen-wire.mjs copies it into extension/wire.gen.js)
   test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e),
@@ -421,7 +422,7 @@ is optional.
 Distribution. It also checks that the client's published `.d.ts` closure (heal
 included) never imports `ws`, that `@wuwe1/booey/heal` imports, and that `booey run` from node_modules on a free port starts the
 packaged daemon and runs once a browser joins. `npm run test:unit` runs the
-pure-function unit tests (110, v5's 24 among them, and among
+pure-function unit tests (114, v5's 28 among them, and among
 them heal.ts against a scripted tab (an exact replay, a fuzzy one that migrates,
 twins and a failed step that stop, an element a previous step brought in), the
 event-log cursors and the long-poll `readEvents`, `planReconcile`, `wait --idle`'s quiet
@@ -435,7 +436,7 @@ generated `wire.gen.js` is loaded in a vm and checked against `wire.ts`). The
 capture tests run on real Chromium output recorded into `test/fixtures/capture`
 (`node test/record-capture.mjs` re-records them; the mock's capture answers are
 checked against that shape).
-`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=101`, scripts in the new language: open in an agent window
+`npm run test:e2e` then runs `v5/test/e2e.mjs` (`PASS=118`, scripts in the new language: open in an agent window
 that leaves the person's window alone, snap, click receipts, `expect text` (held at once, held
 after N ms, 422 `EXPECT_FAILED` saying what and how long), `expect response` already in the
 window since the click's mark (a window from the expect itself fails it), `expect no request`,
@@ -460,7 +461,14 @@ grace, an alert ending the click at once and `accept`, `expect` text / not text 
 across a navigation / `visible` / `value` on an input event, `query requests --bodies` and an
 earlier document's dropped bodies, `cdp --frame` and a frame-ref click in a cross-site frame,
 derived names equal to Chrome's AX names, `--find` on aria.html, `ANSWERS_DURING_DIALOG`
-measured, and the toolbar button's three looks. The `Page.enable` barrier has no check with
+measured, and the toolbar button's three looks; and the SDK's wire (docs/design.md §13): `args`
+bound as values (a quote, a newline and a `#` stay text), each line's `value`, an argument as a
+flag's value and in a predicate, a `lib` def and its no-shadowing, `since` carrying the event
+window across calls (and without it the response is not in the window), 409 `DAEMON_RESTARTED`
+and `/log`'s `reset` for another process's cursor, a lease held across runs (another caller waits,
+then 409 `TAB_BUSY`; goes once released; 404 `UNKNOWN_LEASE` after; a TTL that ends an unused
+one), and a caller that went away stopping the run at the next line. A lease released at each
+run's end fails the `TAB_BUSY` check; no line-boundary cancel fails the last. The `Page.enable` barrier has no check with
 teeth on real Chrome (issue #12).
 Before that it drives real headless Chromium with the repo's extension
 (`PASS=84`). The Chromium is the build of the pinned `playwright-core`
