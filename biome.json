@@ -6,6 +6,7 @@
       "clients/ts/**/*.ts",
       "cli/**/*.ts",
       "v5/**/*.ts",
+      "v5/**/*.mjs",
       "test/**/*.mjs",
       "test/**/*.ts",
       "scripts/**/*.mjs",

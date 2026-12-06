@@ -140,7 +140,8 @@ v5/                 the v5 core, built beside v4 (design doc §17, issue #10); v
   extension/       v5's copy: forwards tab/window changes as facts, a closed chrome.* list, pause/stop;
                    popup.{html,js} for the browser's owner (state + one fix, label, Show/Stop per tab, Pause)
   wire.ts          protocol 9 (gen-wire.mjs copies it into extension/wire.gen.js)
-  test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e)
+  test/            core.test.ts (facts only, no browser), e2e.mjs (real Chromium, part of test:e2e),
+                   measure-log.mjs (by hand: the log's bytes per fact kind on request-heavy pages)
 docs/SPEC.md        protocol contract (authoritative)
 docs/booey-design.md  why it is shaped this way + measured numbers (Chinese)
 .github/workflows/  ci (checks on push) + release (tag → GH release + ext zip)

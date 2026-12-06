@@ -69,19 +69,26 @@ const ctx = await chromium.launchPersistentContext(join(scratch, "profile"), {
 const api = async (method, path, body) => {
   const r = await fetch(`http://127.0.0.1:${port}${path}`, {
     method,
-    ...(body ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } } : {}),
+    ...(body
+      ? { body: JSON.stringify(body), headers: { "content-type": "application/json" } }
+      : {}),
   });
   return { status: r.status, body: await r.json() };
 };
 const run = (script, tab) => api("POST", "/run", { script, ...(tab ? { tab } : {}) });
-const facts = async (since = 0) => (await api("GET", `/log?since=${since}&limit=100000`)).body.facts;
+const facts = async (since = 0) =>
+  (await api("GET", `/log?since=${since}&limit=100000`)).body.facts;
 
 try {
   // The person's window: one tab showing their own page.
   const person = ctx.pages()[0] ?? (await ctx.newPage());
   await person.goto(`${site}/next`);
-  for (let i = 0; i < 100 && !(await api("GET", "/status")).body.browsers?.[0]?.up; i++) await sleep(100);
-  ok("the extension connects and says hello", (await api("GET", "/status")).body.browsers?.[0]?.up === true);
+  for (let i = 0; i < 100 && !(await api("GET", "/status")).body.browsers?.[0]?.up; i++)
+    await sleep(100);
+  ok(
+    "the extension connects and says hello",
+    (await api("GET", "/status")).body.browsers?.[0]?.up === true,
+  );
 
   const worker = () => ctx.serviceWorkers().find((w) => w.url().endsWith("/background.js"));
   const windows = () =>
@@ -98,10 +105,22 @@ try {
   // ---- open: a tab in the agent window, the person's window untouched ----
   const opened = await run(`open ${site}/shop`);
   const t = opened.body.tab;
-  ok("open answers with a handle", opened.status === 200 && /^t\d+$/.test(t ?? ""), opened.body.text);
-  ok("open waits for the page (navigated →)", /navigated → .*\/shop/.test(opened.body.text), opened.body.text);
+  ok(
+    "open answers with a handle",
+    opened.status === 200 && /^t\d+$/.test(t ?? ""),
+    opened.body.text,
+  );
+  ok(
+    "open waits for the page (navigated →)",
+    /navigated → .*\/shop/.test(opened.body.text),
+    opened.body.text,
+  );
   const after = await windows();
-  ok("open makes an agent window of its own", after.length === before.length + 1, JSON.stringify(after));
+  ok(
+    "open makes an agent window of its own",
+    after.length === before.length + 1,
+    JSON.stringify(after),
+  );
   const personNow = after.find((w) => w.id === personWindow);
   ok(
     "the person's window keeps its active tab",
@@ -114,13 +133,25 @@ try {
   const ref = (name) => new RegExp(`(e\\d+)[^\\n]*${name}`).exec(snap.body.text)?.[1];
   ok("snap shows the buttons with refs", ref("Add to cart") && ref("Load"), snap.body.text);
   const add = await run(`click ${ref("Add to cart")}\nwait --text "1 item"`, t);
-  ok("click, then wait --text sees its effect", add.status === 200 && /"1 item" shown/.test(add.body.text), add.body.text);
+  ok(
+    "click, then wait --text sees its effect",
+    add.status === 200 && /"1 item" shown/.test(add.body.text),
+    add.body.text,
+  );
   const quiet = add.body.steps[0]?.result;
   ok("a click that starts nothing settles quiet", quiet === "quiet", quiet);
 
   const load = await run(`click ${ref("Load")}\nwait --response /api/3`, t);
-  ok("a click that fetches waits for its requests (+3 req)", /\+3 req/.test(load.body.steps[0]?.result ?? ""), load.body.text);
-  ok("wait --response finds the click's request", /200 GET .*\/api\/3/.test(load.body.steps[1]?.result ?? ""), load.body.text);
+  ok(
+    "a click that fetches waits for its requests (+3 req)",
+    /\+3 req/.test(load.body.steps[0]?.result ?? ""),
+    load.body.text,
+  );
+  ok(
+    "wait --response finds the click's request",
+    /200 GET .*\/api\/3/.test(load.body.steps[1]?.result ?? ""),
+    load.body.text,
+  );
 
   const later = await run(`click ${ref("Later")}\nwait --text Thanks!`, t);
   ok("wait --text for text added 300ms later", later.status === 200, later.body.text);
@@ -136,33 +167,70 @@ try {
     terms.body.text,
   );
   const created = (await facts(mark)).filter((f) => f.k === "tab.created");
-  ok("one tab opened, by booey (no opener: the page never opened it)", created.length === 1 && created[0].opener === undefined, JSON.stringify(created));
+  ok(
+    "one tab opened, by booey (no opener: the page never opened it)",
+    created.length === 1 && created[0].opener === undefined,
+    JSON.stringify(created),
+  );
   const status = (await api("GET", "/status")).body.browsers[0];
-  ok("the background tab is the agent's", status.tabs.some((x) => /\/terms/.test(x.url)), JSON.stringify(status.tabs));
+  ok(
+    "the background tab is the agent's",
+    status.tabs.some((x) => /\/terms/.test(x.url)),
+    JSON.stringify(status.tabs),
+  );
   const agentWin = (await windows()).find((w) => w.tabs.some((x) => x.url.endsWith("/terms")));
-  ok("the agent window keeps the agent's tab in front", agentWin?.tabs.find((x) => x.active)?.url.endsWith("/shop"), JSON.stringify(agentWin));
-  const focusFacts = (await facts(mark)).filter((f) => f.k === "window.focused" || f.k === "tab.activated");
-  ok("no window took focus and no tab was activated", focusFacts.length === 0, JSON.stringify(focusFacts));
+  ok(
+    "the agent window keeps the agent's tab in front",
+    agentWin?.tabs.find((x) => x.active)?.url.endsWith("/shop"),
+    JSON.stringify(agentWin),
+  );
+  const focusFacts = (await facts(mark)).filter(
+    (f) => f.k === "window.focused" || f.k === "tab.activated",
+  );
+  ok(
+    "no window took focus and no tab was activated",
+    focusFacts.length === 0,
+    JSON.stringify(focusFacts),
+  );
 
   const mark2 = (await api("GET", "/status")).body.browsers[0].head;
   const spa = await run(`click ${ref("Routed")}\nwait --text routed`, t);
-  ok("a link the page handles itself is left to the page", spa.status === 200 && !/opened/.test(spa.body.text), spa.body.text);
+  ok(
+    "a link the page handles itself is left to the page",
+    spa.status === 200 && !/opened/.test(spa.body.text),
+    spa.body.text,
+  );
   ok("...and opens no tab", (await facts(mark2)).filter((f) => f.k === "tab.created").length === 0);
 
   const up = await run(`click ${ref("Upload")}`, t);
-  ok("a file input opens no dialog; the receipt says a chooser opened", /file chooser opened \(selectSingle/.test(up.body.steps[0]?.result ?? ""), up.body.text);
+  ok(
+    "a file input opens no dialog; the receipt says a chooser opened",
+    /file chooser opened \(selectSingle/.test(up.body.steps[0]?.result ?? ""),
+    up.body.text,
+  );
   const w2 = await windows();
   ok(
     "the person's window still shows their tab",
-    w2.find((w) => w.id === personWindow)?.tabs.find((x) => x.active)?.url.endsWith("/next"),
+    w2
+      .find((w) => w.id === personWindow)
+      ?.tabs.find((x) => x.active)
+      ?.url.endsWith("/next"),
     JSON.stringify(w2),
   );
 
   // ---- refs fail closed across a navigation ----
   const next = await run(`click ${ref("Next page")}`, t);
-  ok("a link click reports navigated →", /navigated → .*\/next/.test(next.body.steps[0]?.result ?? ""), next.body.text);
+  ok(
+    "a link click reports navigated →",
+    /navigated → .*\/next/.test(next.body.steps[0]?.result ?? ""),
+    next.body.text,
+  );
   const stale = await run(`click ${ref("Add to cart")}`, t);
-  ok("a ref from before the navigation is 409 STALE_REF", stale.status === 409 && stale.body.steps[0]?.error?.code === "STALE_REF", stale.body.text);
+  ok(
+    "a ref from before the navigation is 409 STALE_REF",
+    stale.status === 409 && stale.body.steps[0]?.error?.code === "STALE_REF",
+    stale.body.text,
+  );
   const never = await run("click e99999", t);
   ok("a ref no snapshot showed is 404 UNKNOWN_REF", never.status === 404, never.body.text);
 
@@ -171,18 +239,31 @@ try {
   const kinds = new Set(all.map((f) => f.k));
   ok(
     "the log holds Chrome's facts, the link's and booey's own",
-    ["link.up", "cdp", "tab.created", "owned", "attached", "snap", "step"].every((k) => kinds.has(k)),
+    ["link.up", "cdp", "tab.created", "owned", "attached", "snap", "step"].every((k) =>
+      kinds.has(k),
+    ),
     [...kinds].join(","),
   );
-  ok("seqs are 1, 2, 3, ... with no gap", all.every((f, i) => f.seq === i + 1));
+  ok(
+    "seqs are 1, 2, 3, ... with no gap",
+    all.every((f, i) => f.seq === i + 1),
+  );
   const t0 = Date.now();
   const head = all.at(-1).seq;
   setTimeout(() => void run("snap", t), 100);
   const polled = await api("GET", `/log?since=${head}&wait=5000`);
-  ok("GET /log?wait= answers when the next fact lands", polled.body.facts.length > 0 && Date.now() - t0 < 1000, `${Date.now() - t0}ms`);
+  ok(
+    "GET /log?wait= answers when the next fact lands",
+    polled.body.facts.length > 0 && Date.now() - t0 < 1000,
+    `${Date.now() - t0}ms`,
+  );
 
   const bad = await run("goto https://example.com", t);
-  ok("a command v5 does not have yet is 400 BAD_SCRIPT", bad.status === 400 && /not in v5 yet/.test(bad.body.error), JSON.stringify(bad.body));
+  ok(
+    "a command v5 does not have yet is 400 BAD_SCRIPT",
+    bad.status === 400 && /not in v5 yet/.test(bad.body.error),
+    JSON.stringify(bad.body),
+  );
 
   // ---- the popup: what booey does here, and the person's stop ----
   const extId = new URL(worker().url()).host;
@@ -195,31 +276,49 @@ try {
     tabs: [...document.querySelectorAll("#tabs li .title")].map((x) => x.textContent),
   }));
   ok("the popup says connected", shown.state === "connected", JSON.stringify(shown));
-  ok("the popup lists the tab booey works on", /Working on [1-9]/.test(shown.working ?? "") && shown.tabs.includes("next"), JSON.stringify(shown));
+  ok(
+    "the popup lists the tab booey works on",
+    /Working on [1-9]/.test(shown.working ?? "") && shown.tabs.includes("next"),
+    JSON.stringify(shown),
+  );
 
   const t1 = Date.now();
   const waiting = run("wait --text never-there --timeout 8000", t);
   await sleep(500);
   await popup.evaluate(() => {
-    const li = [...document.querySelectorAll("#tabs li")].find((x) => x.querySelector(".title")?.textContent === "next");
+    const li = [...document.querySelectorAll("#tabs li")].find(
+      (x) => x.querySelector(".title")?.textContent === "next",
+    );
     [...(li?.querySelectorAll("button") ?? [])].find((b) => b.textContent === "Stop")?.click();
   });
   const stoppedRun = await waiting;
   ok(
     "Stop in the popup ends the run's wait at once: 409 STOPPED",
-    stoppedRun.status === 409 && stoppedRun.body.steps[0]?.error?.code === "STOPPED" && Date.now() - t1 < 3000,
+    stoppedRun.status === 409 &&
+      stoppedRun.body.steps[0]?.error?.code === "STOPPED" &&
+      Date.now() - t1 < 3000,
     `${Date.now() - t1}ms ${stoppedRun.body.text}`,
   );
   const again = await run("snap", t);
-  ok("a later run may use the tab again (stop is not pause)", again.status === 200, again.body.text);
+  ok(
+    "a later run may use the tab again (stop is not pause)",
+    again.status === 200,
+    again.body.text,
+  );
   await popup.close();
 
   // ---- the person's pause: the extension refuses, whatever the daemon wants ----
   await worker().evaluate(() => setPaused(true));
   await sleep(200);
   const refused = await run("snap", t);
-  ok("paused: a step is 423 PAUSED", refused.status === 423 && refused.body.steps[0]?.error?.code === "PAUSED", refused.body.text);
-  const detached = (await facts(head)).filter((f) => f.k === "debugger.detached" && f.reason === "stopped by the person");
+  ok(
+    "paused: a step is 423 PAUSED",
+    refused.status === 423 && refused.body.steps[0]?.error?.code === "PAUSED",
+    refused.body.text,
+  );
+  const detached = (await facts(head)).filter(
+    (f) => f.k === "debugger.detached" && f.reason === "stopped by the person",
+  );
   ok("pause detaches every tab booey held", detached.length >= 1, JSON.stringify(detached));
   const title = await worker().evaluate(() => chrome.action.getTitle({}));
   ok("the toolbar button says paused", /paused/.test(title), title);
