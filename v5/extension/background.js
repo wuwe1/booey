@@ -418,5 +418,6 @@ chrome.runtime.onConnect.addListener((p) => {
 chrome.runtime.onStartup.addListener(() => void ensureHeartbeat());
 
 void ensureHeartbeat();
-void pausedLoaded.then(() => setLink("down"));
+// Draw whatever the link is by now: the socket may have opened first.
+void pausedLoaded.then(() => setLink(linkState));
 connect();
